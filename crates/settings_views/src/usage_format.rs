@@ -55,37 +55,46 @@ pub fn usage_notice(usage: &ProviderUsage) -> Option<String> {
 }
 
 /// dayjs `fromNow` with its default thresholds, the wording EkkoOS shows after "Updated".
+/// Like dayjs, each threshold compares the rounded count, and a count of one reads singular.
 pub(crate) fn from_now(then: Timestamp, now: Timestamp) -> String {
-    let delta = (now.as_second() - then.as_second()) as f64;
-    let seconds = delta.abs();
-    let minutes = seconds / 60.0;
-    let hours = minutes / 60.0;
-    let days = hours / 24.0;
-    let months = days / 30.4;
-    let amount = if seconds < 45.0 {
+    let delta = now.as_second() - then.as_second();
+    let seconds = delta.unsigned_abs() as f64;
+    let minutes = (seconds / 60.0).round();
+    let hours = (seconds / 3600.0).round();
+    let days = (seconds / 86400.0).round();
+    let months = (seconds / 86400.0 / 30.4).round();
+    let years = (seconds / 86400.0 / 30.4 / 12.0).round();
+    let counted = |count: f64, one: &str, many: &str| {
+        if count <= 1.0 {
+            one.to_string()
+        } else {
+            format!("{} {many}", count as u64)
+        }
+    };
+    let amount = if seconds <= 44.0 {
         "a few seconds".to_string()
-    } else if seconds < 90.0 {
+    } else if seconds <= 89.0 {
         "a minute".to_string()
-    } else if minutes < 45.0 {
-        format!("{} minutes", minutes.round())
-    } else if minutes < 90.0 {
+    } else if minutes <= 44.0 {
+        counted(minutes, "a minute", "minutes")
+    } else if minutes <= 89.0 {
         "an hour".to_string()
-    } else if hours < 22.0 {
-        format!("{} hours", hours.round())
-    } else if hours < 36.0 {
+    } else if hours <= 21.0 {
+        counted(hours, "an hour", "hours")
+    } else if hours <= 35.0 {
         "a day".to_string()
-    } else if days < 26.0 {
-        format!("{} days", days.round())
-    } else if days < 45.0 {
+    } else if days <= 25.0 {
+        counted(days, "a day", "days")
+    } else if days <= 45.0 {
         "a month".to_string()
-    } else if months < 11.0 {
-        format!("{} months", months.round())
-    } else if months < 18.0 {
+    } else if months <= 10.0 {
+        counted(months, "a month", "months")
+    } else if months <= 17.0 {
         "a year".to_string()
     } else {
-        format!("{} years", (months / 12.0).round())
+        counted(years, "a year", "years")
     };
-    if delta < 0.0 {
+    if delta < 0 {
         format!("in {amount}")
     } else {
         format!("{amount} ago")
@@ -169,13 +178,39 @@ mod tests {
 
     #[test]
     fn from_now_uses_dayjs_thresholds() {
-        assert_eq!(from_now(ts(0), ts(10)), "a few seconds ago");
-        assert_eq!(from_now(ts(0), ts(60)), "a minute ago");
-        assert_eq!(from_now(ts(0), ts(5 * 60)), "5 minutes ago");
-        assert_eq!(from_now(ts(0), ts(3600)), "an hour ago");
-        assert_eq!(from_now(ts(0), ts(3 * 3600)), "3 hours ago");
-        assert_eq!(from_now(ts(0), ts(26 * 3600)), "a day ago");
-        assert_eq!(from_now(ts(0), ts(3 * 86400)), "3 days ago");
+        const M: i64 = 60;
+        const H: i64 = 60 * M;
+        const D: i64 = 24 * H;
+        let cases = [
+            (0, "a few seconds ago"),
+            (44, "a few seconds ago"),
+            (45, "a minute ago"),
+            (89, "a minute ago"),
+            (90, "2 minutes ago"),
+            (5 * M, "5 minutes ago"),
+            (44 * M + 29, "44 minutes ago"),
+            (44 * M + 30, "an hour ago"),
+            (89 * M + 29, "an hour ago"),
+            (89 * M + 30, "an hour ago"),
+            (90 * M, "2 hours ago"),
+            (21 * H + 29 * M, "21 hours ago"),
+            (21 * H + 30 * M, "a day ago"),
+            (35 * H + 30 * M, "a day ago"),
+            (36 * H, "2 days ago"),
+            (25 * D + 11 * H, "25 days ago"),
+            (25 * D + 12 * H, "a month ago"),
+            (45 * D, "a month ago"),
+            (45 * D + 12 * H, "a month ago"),
+            (46 * D, "2 months ago"),
+            (319 * D, "10 months ago"),
+            (320 * D, "a year ago"),
+            (532 * D, "a year ago"),
+            (548 * D, "2 years ago"),
+        ];
+        for (elapsed, expected) in cases {
+            assert_eq!(from_now(ts(0), ts(elapsed)), expected, "{elapsed}s");
+        }
         assert_eq!(from_now(ts(100), ts(0)), "in 2 minutes");
+        assert_eq!(from_now(ts(45 * D), ts(0)), "in a month");
     }
 }

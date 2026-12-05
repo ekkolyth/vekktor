@@ -8,15 +8,15 @@ use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::{WindowExt as _, h_flex, v_flex};
 use gpui_kit::{
     App, AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, SharedString,
-    Styled as _, Subscription, Task, Window, prelude::FluentBuilder as _, px,
+    Styled as _, Subscription, Window, prelude::FluentBuilder as _, px,
 };
 use protocol::{AttachmentId, ProjectId, Provider, ThreadId, Worktree, WorktreeChoice};
 use runner_client::Runner;
-use runner_client::commands::{CreateThreadCmd, ListWorktrees, RemoveWorktree};
+use runner_client::commands::{CreateThreadCmd, RemoveWorktree};
 use runner_client::runner_list::RunnerList;
 use thread_list::OpenThread;
 
-use crate::project_settings::{ProjectItem, project_items, project_list, setup_tag};
+use crate::project_settings::{ProjectItem, project_items, project_list, setup_tag, worktree_list};
 
 #[derive(Clone)]
 struct WorktreeItem {
@@ -57,8 +57,9 @@ pub struct NewThread {
     /// The project list the Select shows, so store changes rebuild it only when it changed.
     projects: Vec<(ProjectId, String)>,
     project: Option<ProjectId>,
+    /// The worktree list the Select shows, so store changes rebuild it only when it changed.
+    worktrees: Vec<Worktree>,
     worktree: WorktreeChoice,
-    _worktree_fetch: Option<Task<()>>,
     _composer_subscription: Subscription,
     _subscriptions: Vec<Subscription>,
 }
@@ -86,7 +87,8 @@ impl NewThread {
         let composer_subscription = cx.subscribe_in(&composer, window, Self::on_composer_event);
         let subscriptions = vec![
             cx.observe_in(&store, window, |this, _, window, cx| {
-                this.sync_projects(window, cx)
+                this.sync_projects(window, cx);
+                this.sync_worktrees(window, cx);
             }),
             cx.subscribe_in(
                 &project_select,
@@ -115,8 +117,8 @@ impl NewThread {
             composer,
             projects,
             project: None,
+            worktrees: Vec::new(),
             worktree: WorktreeChoice::New,
-            _worktree_fetch: None,
             _composer_subscription: composer_subscription,
             _subscriptions: subscriptions,
         };
@@ -136,8 +138,7 @@ impl NewThread {
         self.project_select.update(cx, |select, cx| {
             select.set_selected_value(&project, window, cx)
         });
-        self.set_worktrees(&[], window, cx);
-        self.fetch_worktrees(window, cx);
+        self.sync_worktrees(window, cx);
         cx.notify();
     }
 
@@ -158,36 +159,20 @@ impl NewThread {
         }
     }
 
-    fn fetch_worktrees(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(project_id) = self.project else {
-            self._worktree_fetch = None;
+    fn sync_worktrees(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let worktrees = self
+            .project
+            .map(|project| worktree_list(&self.runner, project, cx))
+            .unwrap_or_default();
+        if worktrees == self.worktrees {
             return;
-        };
-        let request = self.runner.update(cx, |runner, cx| {
-            runner.send(ListWorktrees { project_id }, cx)
-        });
-        self._worktree_fetch = Some(cx.spawn_in(window, async move |this, cx| {
-            let result = request.await;
-            this.update_in(cx, |this, window, cx| match result {
-                Ok(worktrees) if this.project == Some(project_id) => {
-                    this.set_worktrees(&worktrees, window, cx)
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    window.push_notification(Notification::error(error.user_message()), cx)
-                }
-            })
-            .ok();
-        }));
+        }
+        self.worktrees = worktrees;
+        self.set_worktrees(window, cx);
     }
 
-    fn set_worktrees(
-        &mut self,
-        worktrees: &[Worktree],
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let items = worktree_items(worktrees);
+    fn set_worktrees(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let items = worktree_items(&self.worktrees);
         if items.position(&self.worktree).is_none() {
             self.worktree = WorktreeChoice::New;
         }
@@ -206,16 +191,16 @@ impl NewThread {
         let request = self.runner.update(cx, |runner, cx| {
             runner.send(RemoveWorktree::new(worktree_id), cx)
         });
-        cx.spawn_in(window, async move |this, cx| {
+        cx.spawn_in(window, async move |_, cx| {
             let result = request.await;
-            this.update_in(cx, |this, window, cx| match result {
-                Ok(_) => this.fetch_worktrees(window, cx),
-                // the daemon refuses while a turn or setup runs in the worktree
-                Err(error) => {
+            // the daemon refuses while a turn or setup runs in the worktree; a removal
+            // arrives as a worktree change in the store
+            if let Err(error) = result {
+                cx.update(|window, cx| {
                     window.push_notification(Notification::error(error.user_message()), cx)
-                }
-            })
-            .ok();
+                })
+                .ok();
+            }
         })
         .detach();
     }
@@ -385,7 +370,9 @@ mod tests {
     use gpui_kit::component::theme::{Theme, ThemeMode};
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{AnyWindowHandle, TestAppContext};
-    use runner_client::test_support::{FakeConnector, FakeDaemon, connect, sample_value};
+    use runner_client::test_support::{
+        FakeConnector, FakeDaemon, connect, sample, sample_value, sse_change,
+    };
     use std::{cell::RefCell, rc::Rc, sync::Arc};
 
     struct Fixture {
@@ -396,7 +383,7 @@ mod tests {
         opened: Rc<RefCell<Vec<ThreadId>>>,
         project: ProjectId,
         _dir: tempfile::TempDir,
-        _stream: futures::channel::mpsc::UnboundedSender<String>,
+        stream: futures::channel::mpsc::UnboundedSender<String>,
     }
 
     fn open(cx: &mut TestAppContext) -> Fixture {
@@ -415,11 +402,6 @@ mod tests {
         let project: ProjectId =
             serde_json::from_value(snapshot["projects"][0]["id"].clone()).unwrap();
         let daemon = FakeDaemon::paired_with(snapshot);
-        daemon.respond(
-            &format!("GET /api/projects/{}/worktrees", project.0),
-            200,
-            serde_json::json!([]),
-        );
         daemon.respond("POST /api/threads", 204, serde_json::Value::Null);
         let stream = daemon.open_stream();
         let runner = connect(
@@ -447,8 +429,18 @@ mod tests {
             opened,
             project,
             _dir: dir,
-            _stream: stream,
+            stream,
         }
+    }
+
+    /// `change-worktree.json` carrying `row`, applied after the snapshot's sequence 42.
+    fn push_worktree(fixture: &Fixture, sequence: i64, row: Worktree, cx: &mut TestAppContext) {
+        let mut change: protocol::Change = sample("change-worktree.json");
+        change.sequence = sequence;
+        change.entity_id = row.id.0.to_string();
+        change.row = Some(protocol::Entity::Worktree(row));
+        fixture.stream.unbounded_send(sse_change(&change)).unwrap();
+        cx.run_until_parked();
     }
 
     fn created(fixture: &Fixture) -> protocol::CreateThread {
@@ -480,11 +472,12 @@ mod tests {
         assert_eq!(body.provider, protocol::Provider::Claude);
         assert_eq!(body.content, "Add a health check");
         assert!(
-            fixture
+            !fixture
                 .daemon
                 .requests()
                 .iter()
-                .any(|r| r.0 == format!("GET /api/projects/{}/worktrees", fixture.project.0))
+                .any(|r| r.0.starts_with("GET /api/projects/")),
+            "worktrees come from the store"
         );
         assert_eq!(*fixture.opened.borrow(), vec![body.id]);
         cx.update(|cx| {
@@ -567,11 +560,6 @@ mod tests {
         let snapshot = sample_value("snapshot.json");
         let worktree: Worktree = serde_json::from_value(snapshot["worktrees"][0].clone()).unwrap();
         fixture.daemon.respond(
-            &format!("GET /api/projects/{}/worktrees", fixture.project.0),
-            200,
-            serde_json::json!([worktree.clone()]),
-        );
-        fixture.daemon.respond(
             &format!("DELETE /api/worktrees/{}", worktree.id.0),
             204,
             serde_json::Value::Null,
@@ -583,6 +571,11 @@ mod tests {
         })
         .unwrap();
         cx.run_until_parked();
+        assert_eq!(
+            fixture.view.read_with(cx, |view, _| view.worktrees.clone()),
+            vec![worktree.clone()],
+            "the snapshot's worktree is offered"
+        );
         cx.update_window(fixture.window, |_, window, cx| {
             fixture.view.update(cx, |view, cx| {
                 view.worktree = WorktreeChoice::Existing(worktree.id);
@@ -603,6 +596,60 @@ mod tests {
                 .requests()
                 .iter()
                 .any(|r| r.0 == format!("DELETE /api/worktrees/{}", worktree.id.0))
+        );
+    }
+
+    #[gpui_kit::test]
+    fn worktree_changes_update_the_picker_live(cx: &mut TestAppContext) {
+        let fixture = open(cx);
+        let snapshot = sample_value("snapshot.json");
+        let ready: Worktree = serde_json::from_value(snapshot["worktrees"][0].clone()).unwrap();
+        cx.update_window(fixture.window, |_, window, cx| {
+            fixture.view.update(cx, |view, cx| {
+                view.select_project(Some(fixture.project), window, cx);
+                view.worktree = WorktreeChoice::Existing(ready.id);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        let mut running = ready.clone();
+        running.id = protocol::WorktreeId(ulid::Ulid::new());
+        running.name = "EKK-T/02ab0000".into();
+        running.setup_status = protocol::SetupStatus::Running;
+        push_worktree(&fixture, 43, running.clone(), cx);
+        let mut failed = running;
+        failed.setup_status = protocol::SetupStatus::Failed;
+        push_worktree(&fixture, 44, failed.clone(), cx);
+        let statuses = fixture.view.read_with(cx, |view, _| {
+            view.worktrees
+                .iter()
+                .map(|worktree| (worktree.id, worktree.setup_status))
+                .collect::<Vec<_>>()
+        });
+        assert!(statuses.contains(&(failed.id, protocol::SetupStatus::Failed)));
+
+        let mut removed = ready.clone();
+        removed.removed_at = Some(jiff::Timestamp::from_second(1_800_000_000).unwrap());
+        push_worktree(&fixture, 45, removed, cx);
+        fixture.view.read_with(cx, |view, _| {
+            assert!(
+                view.worktrees
+                    .iter()
+                    .all(|worktree| worktree.id != ready.id)
+            );
+            assert_eq!(
+                view.worktree,
+                WorktreeChoice::New,
+                "a removed worktree falls back to a new one"
+            );
+        });
+        assert!(
+            !fixture
+                .daemon
+                .requests()
+                .iter()
+                .any(|r| r.0.starts_with("GET /api/projects/"))
         );
     }
 }

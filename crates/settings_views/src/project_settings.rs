@@ -14,15 +14,14 @@ use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, IntoElement, ParentElement as _,
-    PathPromptOptions, Render, SharedString, Styled as _, Subscription, Task, Window,
+    PathPromptOptions, Render, SharedString, Styled as _, Subscription, Window,
     prelude::FluentBuilder as _, px,
 };
 use protocol::{ProjectId, SetupStatus, Worktree, WorktreeId};
 use runner_client::commands::{
-    Command, CreateProjectCmd, DeleteProject, ListWorktrees, RemoveWorktree, RetrySetup,
-    UpdateProjectCmd,
+    Command, CreateProjectCmd, DeleteProject, RemoveWorktree, RetrySetup, UpdateProjectCmd,
 };
-use runner_client::{Runner, RunnerKind, StoreEvent};
+use runner_client::{Runner, RunnerKind};
 
 pub(crate) fn setup_tag(status: SetupStatus) -> impl IntoElement {
     let (tag, label) = match status {
@@ -64,6 +63,27 @@ pub(crate) fn project_list(runner: &Entity<Runner>, cx: &App) -> Vec<(ProjectId,
         .collect();
     projects.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
     projects
+}
+
+/// The project's live worktrees, most recently used first, the way
+/// `GET /projects/{id}/worktrees` lists them. A removal arrives as a row with `removed_at`
+/// set, which the store keeps.
+pub(crate) fn worktree_list(
+    runner: &Entity<Runner>,
+    project: ProjectId,
+    cx: &App,
+) -> Vec<Worktree> {
+    let mut worktrees: Vec<Worktree> = runner
+        .read(cx)
+        .store()
+        .read(cx)
+        .worktrees_for(project)
+        .into_iter()
+        .filter(|worktree| worktree.removed_at.is_none())
+        .cloned()
+        .collect();
+    worktrees.sort_by(|a, b| b.last_used_at.cmp(&a.last_used_at).then(b.id.cmp(&a.id)));
+    worktrees
 }
 
 pub(crate) fn project_items(
@@ -122,8 +142,6 @@ struct ProjectSettings {
     path: Entity<InputState>,
     setup: Entity<TextareaState>,
     env: Entity<TextareaState>,
-    worktrees: Vec<Worktree>,
-    _worktree_fetch: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -142,13 +160,10 @@ impl ProjectSettings {
         let setup = cx.new(|cx| TextareaState::new(window, cx).auto_grow(3, 10));
         let env = cx.new(|cx| TextareaState::new(window, cx).auto_grow(3, 10));
         let subscriptions = vec![
+            // the worktree rows render straight from the store, so any change repaints them
             cx.observe_in(&store, window, |this, _, window, cx| {
-                this.sync_projects(window, cx)
-            }),
-            cx.subscribe_in(&store, window, |this, _, event: &StoreEvent, window, cx| {
-                if matches!(event, StoreEvent::ThreadUpdated(_)) {
-                    this.fetch_worktrees(window, cx);
-                }
+                this.sync_projects(window, cx);
+                cx.notify();
             }),
             cx.subscribe_in(
                 &project_select,
@@ -170,8 +185,6 @@ impl ProjectSettings {
             path,
             setup,
             env,
-            worktrees: Vec::new(),
-            _worktree_fetch: None,
             _subscriptions: subscriptions,
         }
     }
@@ -207,8 +220,6 @@ impl ProjectSettings {
             .update(cx, |input, cx| input.set_value(setup, window, cx));
         self.env
             .update(cx, |input, cx| input.set_value(env, window, cx));
-        self.worktrees.clear();
-        self.fetch_worktrees(window, cx);
         cx.notify();
     }
 
@@ -226,30 +237,6 @@ impl ProjectSettings {
         {
             self.select_project(None, window, cx);
         }
-    }
-
-    fn fetch_worktrees(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(project_id) = self.selected else {
-            self._worktree_fetch = None;
-            return;
-        };
-        let request = self.runner.update(cx, |runner, cx| {
-            runner.send(ListWorktrees { project_id }, cx)
-        });
-        self._worktree_fetch = Some(cx.spawn_in(window, async move |this, cx| {
-            let result = request.await;
-            this.update_in(cx, |this, window, cx| match result {
-                Ok(worktrees) if this.selected == Some(project_id) => {
-                    this.worktrees = worktrees;
-                    cx.notify();
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    window.push_notification(Notification::error(error.user_message()), cx)
-                }
-            })
-            .ok();
-        }));
     }
 
     /// Sends `command`; success runs `then`, a failure shows the daemon's message.
@@ -365,9 +352,8 @@ impl ProjectSettings {
     ) where
         C::Response: Send + 'static,
     {
-        self.send(command, window, cx, |this, window, cx| {
-            this.fetch_worktrees(window, cx)
-        });
+        // the result arrives as a worktree change in the store
+        self.send(command, window, cx, |_, _, _| {});
     }
 
     fn render_worktree(&self, worktree: &Worktree, cx: &mut Context<Self>) -> AnyElement {
@@ -427,7 +413,9 @@ impl Render for ProjectSettings {
                 .on_click(cx.listener(|this, _, window, cx| this.browse(window, cx)))
         });
         let worktrees: Vec<_> = self
-            .worktrees
+            .selected
+            .map(|project| worktree_list(&self.runner, project, cx))
+            .unwrap_or_default()
             .iter()
             .map(|worktree| self.render_worktree(worktree, cx))
             .collect();
@@ -575,11 +563,6 @@ mod tests {
         let project: ProjectId =
             serde_json::from_value(snapshot["projects"][0]["id"].clone()).unwrap();
         let daemon = FakeDaemon::paired_with(snapshot);
-        daemon.respond(
-            &format!("GET /api/projects/{}/worktrees", project.0),
-            200,
-            serde_json::json!([]),
-        );
         script(&daemon);
         let stream = daemon.open_stream();
         let runner = connect(
@@ -630,6 +613,24 @@ mod tests {
 
     fn textarea_id(id: EntityId) -> gpui_kit::ElementId {
         ("input", id).into()
+    }
+
+    /// `change-worktree.json` carrying `row`, applied after the snapshot's sequence 42.
+    fn push_worktree(fixture: &Fixture, sequence: i64, row: Worktree, cx: &mut TestAppContext) {
+        let mut change: protocol::Change = sample("change-worktree.json");
+        change.sequence = sequence;
+        change.entity_id = row.id.0.to_string();
+        change.row = Some(protocol::Entity::Worktree(row));
+        fixture.stream.unbounded_send(sse_change(&change)).unwrap();
+        cx.run_until_parked();
+    }
+
+    fn sent_no_worktree_list(fixture: &Fixture) -> bool {
+        !fixture
+            .daemon
+            .requests()
+            .iter()
+            .any(|r| r.0.starts_with("GET /api/projects/"))
     }
 
     fn select(fixture: &Fixture, project: Option<ProjectId>, cx: &mut TestAppContext) {
@@ -845,11 +846,7 @@ mod tests {
         failed.name = "EKK-T/02ab0000".into();
         failed.setup_status = protocol::SetupStatus::Failed;
         failed.setup_error = Some("bun install exited with status 1".into());
-        fixture.daemon.respond_once(
-            &format!("GET /api/projects/{}/worktrees", fixture.project.0),
-            200,
-            serde_json::json!([ready.clone(), failed.clone()]),
-        );
+        push_worktree(&fixture, 43, failed.clone(), cx);
         let retry = format!("POST /api/worktrees/{}/setup", failed.id.0);
         let remove = format!("DELETE /api/worktrees/{}", ready.id.0);
         fixture.daemon.respond(&retry, 204, serde_json::Value::Null);
@@ -877,5 +874,55 @@ mod tests {
         cx.run_until_parked();
         let _: protocol::CommandOnly = body(&fixture, &retry);
         let _: protocol::CommandOnly = body(&fixture, &remove);
+        assert!(
+            sent_no_worktree_list(&fixture),
+            "worktrees come from the store"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn setup_status_updates_live(cx: &mut TestAppContext) {
+        let fixture = open_with(cx, |_| {});
+        let ready: protocol::Worktree =
+            serde_json::from_value(sample_value("snapshot.json")["worktrees"][0].clone()).unwrap();
+        select(&fixture, Some(fixture.project), cx);
+        let mut running = ready.clone();
+        running.setup_status = protocol::SetupStatus::Running;
+        push_worktree(&fixture, 43, running.clone(), cx);
+        let retry = format!("worktree-retry-{}", ready.id.0);
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(painted(window).iter().any(|t| t == "Setting up"));
+            assert!(window.try_find(retry.clone()).is_none());
+        })
+        .unwrap();
+
+        let mut failed = running;
+        failed.setup_status = protocol::SetupStatus::Failed;
+        failed.setup_error = Some("bun install exited with status 1".into());
+        push_worktree(&fixture, 44, failed.clone(), cx);
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.render_frame(cx);
+            let text = painted(window);
+            assert!(text.iter().any(|t| t == "Setup failed"), "{text:?}");
+            assert!(!text.iter().any(|t| t == "Setting up"));
+            assert!(window.try_find(retry.clone()).is_some());
+        })
+        .unwrap();
+
+        let mut removed = failed;
+        removed.removed_at = Some(jiff::Timestamp::from_second(1_800_000_000).unwrap());
+        push_worktree(&fixture, 45, removed, cx);
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window
+                    .try_find(format!("worktree-remove-{}", ready.id.0))
+                    .is_none(),
+                "a removed worktree leaves the list"
+            );
+        })
+        .unwrap();
+        assert!(sent_no_worktree_list(&fixture));
     }
 }
