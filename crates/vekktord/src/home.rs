@@ -17,14 +17,18 @@ pub enum HomeFlagError {
     MissingValue,
 }
 
-// strips `--home <dir>` and `--home=<dir>` before Laravel's parser sees the arguments
+// strips `--home <dir>` and `--home=<dir>` before Laravel's parser sees the arguments; nothing
+// after `--` is an option, so it passes through untouched
 pub fn take_home_flag(arguments: Vec<OsString>) -> Result<HomeArgs, HomeFlagError> {
     let inline_prefix = format!("{HOME_FLAG}=");
     let mut home = None;
     let mut kept = Vec::with_capacity(arguments.len());
     let mut arguments = arguments.into_iter();
     while let Some(argument) = arguments.next() {
-        if argument == HOME_FLAG {
+        if argument == "--" {
+            kept.push(argument);
+            kept.extend(arguments.by_ref());
+        } else if argument == HOME_FLAG {
             let value = arguments
                 .next()
                 .filter(|value| !value.is_empty())
@@ -96,6 +100,24 @@ mod tests {
         assert_eq!(
             take_home_flag(arguments(["vekktord", "--home="])).unwrap_err(),
             HomeFlagError::MissingValue
+        );
+    }
+
+    #[test]
+    fn arguments_after_a_double_dash_pass_through() {
+        let split = take_home_flag(arguments([
+            "vekktord",
+            "--home=/x",
+            "run",
+            "--",
+            "--home",
+            "/y",
+        ]))
+        .unwrap();
+        assert_eq!(split.home, Some(PathBuf::from("/x")));
+        assert_eq!(
+            split.arguments,
+            arguments(["vekktord", "run", "--", "--home", "/y"])
         );
     }
 

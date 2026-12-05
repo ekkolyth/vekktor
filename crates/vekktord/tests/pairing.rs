@@ -64,6 +64,29 @@ async fn a_pairing_token_pairs_once(app: Application) {
     );
     let paired: PairResponse = serde_json::from_value(response.json()).unwrap();
     assert_eq!(paired.session_token.len(), 64);
+    let pairing = app::models::PairingToken::query()
+        .first()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pairing.label, "lab");
+    assert_eq!(pairing.token_hash, app::auth::hash_token(&issued.token));
+    let session = app::models::RunnerSession::query()
+        .first()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(session.label, "MacBook");
+    // tokens are stored only as their SHA-256 hex
+    assert_eq!(
+        app::auth::hash_token("abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert_eq!(
+        session.token_hash,
+        app::auth::hash_token(&paired.session_token)
+    );
+    assert_ne!(session.token_hash, paired.session_token);
 
     let again = app
         .post("/api/pair")
@@ -79,6 +102,16 @@ async fn a_pairing_token_pairs_once(app: Application) {
 async fn an_expired_pairing_token_is_refused(app: Application) {
     let result = app.command("pair:create --json").await;
     let issued = pairing_token(result.output());
+    assert_eq!(
+        app::models::PairingToken::query()
+            .first()
+            .await
+            .unwrap()
+            .unwrap()
+            .label,
+        "",
+        "no --label stores an empty label"
+    );
     app.travel(6.minutes());
     let response = app
         .post("/api/pair")
@@ -167,6 +200,13 @@ async fn a_client_on_another_protocol_version_is_refused(app: Application) -> la
             message: app::http::middleware::VERSION_MISMATCH.to_owned()
         }
     );
+
+    // the version check runs before authentication, so a client without a session still learns
+    // it needs an update rather than a new pairing
+    app.get("/api/probe")
+        .header(PROTOCOL_HEADER, &other)
+        .await
+        .assert_status(409);
 
     let unpaired = app
         .post("/api/pair")

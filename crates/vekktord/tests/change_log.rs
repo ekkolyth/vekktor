@@ -20,49 +20,77 @@ async fn change_for(kind: EntityKind, id: &str) -> Change {
 
 #[laravel::test]
 async fn every_change_row_decodes_and_matches_its_sample(_app: Application) -> laravel::Result<()> {
+    use app::models::*;
+
     let seeded = support::seed().await?;
+    let mut turn = seeded.turn.clone();
+    laravel::model::update!(turn {
+        process_identity: Some(laravel::db::Json(providers::ProcessIdentity {
+            pgid: 4242,
+            started: "start".to_owned(),
+        }))
+    })
+    .await?;
+    // every row read back from its table, so the enum, JSON and key columns are decoded too
+    let turn = Turn::find_or_fail(turn.id).await?;
+    assert_eq!(
+        turn.process_identity
+            .as_ref()
+            .map(|identity| identity.0.pgid),
+        Some(4242)
+    );
+    let provider_status = ProviderStatus::find(protocol::Provider::Claude.as_str().to_owned())
+        .await?
+        .expect("the claude status row");
     let expected: Vec<(&str, Entity)> = vec![
         (
             "change-project.json",
-            Entity::Project((&seeded.project).into()),
+            Entity::Project((&Project::find_or_fail(seeded.project.id).await?).into()),
         ),
         (
             "change-worktree.json",
-            Entity::Worktree((&seeded.worktree).into()),
+            Entity::Worktree((&Worktree::find_or_fail(seeded.worktree.id).await?).into()),
         ),
         (
             "change-thread.json",
-            Entity::Thread((&seeded.thread).into()),
+            Entity::Thread((&Thread::find_or_fail(seeded.thread.id).await?).into()),
         ),
-        ("change-turn.json", Entity::Turn((&seeded.turn).into())),
+        ("change-turn.json", Entity::Turn((&turn).into())),
         (
             "change-message.json",
-            Entity::Message((&seeded.assistant_message).into()),
+            Entity::Message((&Message::find_or_fail(seeded.assistant_message.id).await?).into()),
         ),
         (
             "change-tool-event.json",
-            Entity::ToolEvent((&seeded.tool_event).into()),
+            Entity::ToolEvent((&ToolEvent::find_or_fail(seeded.tool_event.id).await?).into()),
         ),
-        ("change-task.json", Entity::Task((&seeded.task).into())),
+        (
+            "change-task.json",
+            Entity::Task((&Task::find_or_fail(seeded.task.id).await?).into()),
+        ),
         (
             "change-queued-message.json",
-            Entity::QueuedMessage((&seeded.queued_message).into()),
+            Entity::QueuedMessage(
+                (&QueuedMessage::find_or_fail(seeded.queued_message.id).await?).into(),
+            ),
         ),
         (
             "change-attachment.json",
-            Entity::Attachment((&seeded.attachment).into()),
+            Entity::Attachment((&Attachment::find_or_fail(seeded.attachment.id).await?).into()),
         ),
         (
             "change-secret.json",
-            Entity::Secret((&seeded.secret).into()),
+            Entity::Secret((&Secret::find_or_fail(seeded.secret.id).await?).into()),
         ),
         (
             "change-provider-status.json",
-            Entity::ProviderStatus((&seeded.provider_status).try_into()?),
+            Entity::ProviderStatus((&provider_status).try_into()?),
         ),
         (
             "change-provider-task.json",
-            Entity::ProviderTask((&seeded.provider_task).into()),
+            Entity::ProviderTask(
+                (&ProviderTask::find_or_fail(seeded.provider_task.id).await?).into(),
+            ),
         ),
     ];
     for (file, entity) in expected {
@@ -156,10 +184,19 @@ async fn a_failed_command_can_be_retried_with_the_same_id(
 ) -> laravel::Result<()> {
     let command_id = CommandId::new();
     let failed = commands::once(command_id, async {
+        app::changes::record_delete(EntityKind::Thread, "rolled-back").await?;
         Err::<(), _>(ApiError::Conflict("busy".into()).into())
     })
     .await;
     assert!(failed.is_err());
+    assert!(
+        ChangeRow::query()
+            .filter(ChangeRow::entity_id.eq("rolled-back"))
+            .first()
+            .await?
+            .is_none(),
+        "writes made inside the failed command roll back with its receipt"
+    );
     assert_eq!(
         commands::once(command_id, async { Ok(()) }).await?,
         Some(())

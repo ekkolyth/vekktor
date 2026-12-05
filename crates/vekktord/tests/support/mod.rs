@@ -151,7 +151,8 @@ pub struct Seeded {
 /// One row of every non-checklist table, each with its change row, in one transaction.
 pub async fn seed() -> laravel::Result<Seeded> {
     db::transaction(async |_tx| {
-        let now = laravel::now().timestamp();
+        // what the database keeps, so a change row equals the row read back
+        let now = app::worktrees::stored_precision(laravel::now().timestamp());
 
         let project = create!(Project {
             key: "EKK",
