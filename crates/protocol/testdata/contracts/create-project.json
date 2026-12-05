@@ -1,0 +1,1 @@
+{"command_id":"01JF000000000000000000000E","key":"EKK","name":"EkkoOS","path":"/home/ekko/Development/ekko-os","setup_commands":["bun install"],"env_globs":["apps/*/.env.local"]}

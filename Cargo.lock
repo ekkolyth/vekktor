@@ -2648,6 +2648,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "protocol"
+version = "0.1.0"
+dependencies = [
+ "jiff 1.1.0",
+ "serde",
+ "serde_json",
+ "ulid",
+]
+
+[[package]]
 name = "quote"
 version = "1.0.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3906,6 +3916,7 @@ version = "0.1.0"
 dependencies = [
  "laravel-rust",
  "mimalloc",
+ "protocol",
  "serde",
  "serde_json",
  "thiserror",

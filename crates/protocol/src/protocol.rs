@@ -1,0 +1,19 @@
+pub mod attachments;
+mod entities;
+pub mod home;
+mod ids;
+mod requests;
+mod stream;
+pub mod text;
+
+pub use entities::*;
+pub use ids::*;
+pub use requests::*;
+pub use stream::*;
+
+pub const PROTOCOL_VERSION: u32 = 1;
+/// Every client request carries this header with `PROTOCOL_VERSION`; the daemon answers a
+/// different version with `409 version_mismatch` and its own version in the same header.
+pub const PROTOCOL_HEADER: &str = "x-vekktor-protocol";
+
+pub type Timestamp = jiff::Timestamp;

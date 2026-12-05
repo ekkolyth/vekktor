@@ -5,6 +5,7 @@ use std::process::{Command, ExitCode};
 
 use app::home::{self, HomeArgs};
 use laravel::config::Env;
+use protocol::home::{HOME_ENV, resolve};
 
 // the scaffold's allocator, kept so the `mimalloc` dependency is used
 #[global_allocator]
@@ -25,7 +26,7 @@ fn main() -> ExitCode {
         return reexec(flag, arguments);
     }
 
-    let home = match std::path::absolute(home::resolve(None, std::env::var_os(home::HOME_ENV))) {
+    let home = match std::path::absolute(resolve(None, std::env::var_os(HOME_ENV))) {
         Ok(home) => home,
         Err(error) => {
             eprintln!("vekktord: {error}");
@@ -69,7 +70,7 @@ fn reexec(flag: PathBuf, arguments: Vec<OsString>) -> ExitCode {
     let error = Command::new(executable)
         .arg0(program)
         .args(arguments)
-        .env(home::HOME_ENV, flag)
+        .env(HOME_ENV, flag)
         .exec();
     eprintln!("vekktord: {error}");
     ExitCode::FAILURE

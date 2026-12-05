@@ -1,0 +1,19 @@
+[package]
+name = "protocol"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/protocol.rs"
+
+[dependencies]
+jiff.workspace = true
+serde.workspace = true
+ulid.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
