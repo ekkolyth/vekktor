@@ -117,8 +117,8 @@ fn every_sample_round_trips() {
     round_trip_all();
 }
 
-/// Files only: a subfolder holds samples that aren't one wire type each (Task 13's keyed
-/// checklist containers in `checklist/`), and the test that owns the subfolder loads them.
+/// Files only: a subfolder holds samples that aren't one wire type each (the keyed checklist
+/// containers in `checklist/`), and the test that owns the subfolder loads them.
 #[test]
 fn every_sample_file_is_listed() {
     let mut on_disk: Vec<String> = std::fs::read_dir(contracts())

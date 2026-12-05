@@ -10,9 +10,10 @@ pub fn strip_terminal_codes(text: &str) -> String {
     }
     let chars: Vec<char> = text.chars().collect();
     let mut kept = String::with_capacity(text.len());
+    let mut unterminated_from = None;
     let mut index = 0;
     while index < chars.len() {
-        match sequence_end(&chars, index) {
+        match sequence_end(&chars, index, &mut unterminated_from) {
             Some(end) => index = end,
             None => {
                 kept.push(chars[index]);
@@ -31,14 +32,18 @@ pub fn last_chars(text: &str, limit: usize) -> String {
 
 /// Where the sequence starting at `start` ends, tried in the pattern's order: an OSC up to its
 /// first terminator, else a CSI-style sequence.
-fn sequence_end(chars: &[char], start: usize) -> Option<usize> {
+fn sequence_end(
+    chars: &[char],
+    start: usize,
+    unterminated_from: &mut Option<usize>,
+) -> Option<usize> {
     let introducer = *chars.get(start)?;
     if introducer != ESC && introducer != CSI {
         return None;
     }
     if introducer == ESC
         && chars.get(start + 1) == Some(&']')
-        && let Some(end) = string_terminator_end(chars, start + 2)
+        && let Some(end) = string_terminator_end(chars, start + 2, unterminated_from)
     {
         return Some(end);
     }
@@ -59,12 +64,25 @@ fn sequence_end(chars: &[char], start: usize) -> Option<usize> {
     final_end(chars, position)
 }
 
-fn string_terminator_end(chars: &[char], from: usize) -> Option<usize> {
-    (from..chars.len()).find_map(|index| match chars[index] {
+// once a search finds no terminator, no later start can find one either, so a run of
+// unterminated OSC introducers stays linear instead of rescanning to the end each time
+fn string_terminator_end(
+    chars: &[char],
+    from: usize,
+    unterminated_from: &mut Option<usize>,
+) -> Option<usize> {
+    if unterminated_from.is_some_and(|known| from >= known) {
+        return None;
+    }
+    let end = (from..chars.len()).find_map(|index| match chars[index] {
         BEL | ST => Some(index + 1),
         ESC if chars.get(index + 1) == Some(&'\\') => Some(index + 2),
         _ => None,
-    })
+    });
+    if end.is_none() {
+        *unterminated_from = Some(from);
+    }
+    end
 }
 
 /// `(?:[;:]\d{0,4})*` then the final character, longest first like the regex's greedy loop.
@@ -152,6 +170,18 @@ mod tests {
             .join()
             .unwrap();
         assert_eq!(stripped, ";x");
+    }
+
+    #[test]
+    fn many_unterminated_osc_introducers_strip_in_linear_time() {
+        let input = "\u{1b}]".repeat(100_000);
+        let started = std::time::Instant::now();
+        assert_eq!(strip_terminal_codes(&input), input);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "took {elapsed:?}"
+        );
     }
 
     #[test]

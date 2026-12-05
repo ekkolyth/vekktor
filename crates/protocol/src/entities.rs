@@ -363,7 +363,7 @@ pub struct ProviderStatus {
 }
 
 /// `response` (the single-use paste) is deliberately absent: EkkoOS never returns it to
-/// clients (`EK:apps/web/convex/db/code.ts:1001-1026`).
+/// clients.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ProviderTask {
     pub id: ProviderTaskId,
