@@ -109,7 +109,14 @@ routed_models!(Project, Worktree, Thread, QueuedMessage, Secret);
 
 pub fn register(errors: &mut Errors) {
     errors.render(|error: &ApiError, _request, status| {
-        Some((status, Json(error.to_command_error())).into_response())
+        let response = (status, Json(error.to_command_error())).into_response();
+        Some(match error {
+            ApiError::VersionMismatch(_) => response.with_header(
+                protocol::PROTOCOL_HEADER,
+                protocol::PROTOCOL_VERSION.to_string(),
+            ),
+            _ => response,
+        })
     });
     errors.render(|error: &ModelNotFound, _request, status| {
         let body = CommandError {

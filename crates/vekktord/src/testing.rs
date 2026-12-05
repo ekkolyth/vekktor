@@ -27,3 +27,8 @@ pub fn configure() -> ApplicationBuilder {
         ])
         .refresh_database()
 }
+
+/// A fresh session's bearer token, for tests that call guarded routes.
+pub async fn session_token() -> laravel::Result<String> {
+    crate::auth::issue_session("tests").await
+}

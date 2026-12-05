@@ -1,4 +1,5 @@
 mod inspire;
+mod pair_create;
 
 use laravel::schedule::{self, Schedule};
 
