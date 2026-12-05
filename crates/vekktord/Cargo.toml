@@ -17,6 +17,8 @@ name = "vekktord"
 path = "src/main.rs"
 
 [dependencies]
+anyhow.workspace = true
+codex_app_server.workspace = true
 futures.workspace = true
 hex.workspace = true
 laravel-rust.workspace = true
@@ -35,5 +37,4 @@ tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-codex_app_server.workspace = true
 tempfile.workspace = true

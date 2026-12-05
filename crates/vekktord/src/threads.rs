@@ -78,6 +78,21 @@ pub fn placeholder_title(message: &str) -> String {
         .collect()
 }
 
+/// A provider's suggested title or a rename: collapsed whitespace, no wrapping quotes or
+/// trailing period.
+pub fn normalize_title(title: &str) -> String {
+    title
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .trim_start_matches(['"', '\'', '`'])
+        .trim_end_matches(['"', '\'', '`', '.'])
+        .trim()
+        .chars()
+        .take(MAX_THREAD_TITLE_LENGTH)
+        .collect()
+}
+
 pub(crate) async fn live_thread(id: Ulid) -> laravel::Result<Thread> {
     match Thread::find(id).await? {
         Some(thread) if thread.deleted_at.is_none() => Ok(thread),

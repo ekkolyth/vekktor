@@ -1,12 +1,14 @@
 use laravel::http::{Json, NoContent, Query, Request};
 use laravel::routing::Params;
 use laravel::str::Ulid;
-use protocol::{CommandOnly, CreateThread, MessageId, MessagePage, SendMessage, ThreadId};
+use protocol::{
+    CommandOnly, CreateThread, MessageId, MessagePage, SendMessage, ThreadId, UpdateThread,
+};
 
 use crate::errors::ApiError;
 use crate::http::input;
 use crate::models::Thread;
-use crate::threads;
+use crate::{thread_lifecycle, threads};
 
 pub async fn store(request: Request) -> laravel::Result<NoContent> {
     let input: CreateThread = input::body(&request)?;
@@ -23,6 +25,18 @@ pub async fn messages(Params(id): Params<Ulid>, request: Request) -> laravel::Re
 pub async fn interrupt(Params(id): Params<Ulid>, request: Request) -> laravel::Result<NoContent> {
     let input: CommandOnly = input::body(&request)?;
     threads::interrupt(ThreadId(id), input.command_id).await?;
+    Ok(NoContent)
+}
+
+pub async fn update(Params(id): Params<Ulid>, request: Request) -> laravel::Result<NoContent> {
+    let input: UpdateThread = input::body(&request)?;
+    thread_lifecycle::update(ThreadId(id), input).await?;
+    Ok(NoContent)
+}
+
+pub async fn destroy(Params(id): Params<Ulid>, request: Request) -> laravel::Result<NoContent> {
+    let input: CommandOnly = input::body(&request)?;
+    thread_lifecycle::delete(ThreadId(id), input.command_id).await?;
     Ok(NoContent)
 }
 
