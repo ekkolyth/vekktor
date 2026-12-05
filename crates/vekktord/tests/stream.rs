@@ -2,11 +2,13 @@ mod support;
 
 use app::changes;
 use app::models::CommandReceipt;
+use futures::StreamExt;
 use laravel::db;
 use laravel::model::{create, update};
 use laravel::testing::prelude::*;
 use laravel::time::ToSpan;
-use protocol::{EntityKind, PROTOCOL_VERSION, Snapshot};
+use protocol::{EntityKind, PROTOCOL_VERSION, Snapshot, StreamFrame};
+use std::time::Duration;
 
 fn recorded(file: &str) -> String {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -230,5 +232,69 @@ async fn a_cursor_ahead_of_the_log_gets_snapshot_required(app: Application) -> l
     let token = app::auth::issue_session("tests").await?;
     let response = app.get("/api/changes/stream?after=999").token(&token).await;
     assert!(response.text().contains("event: snapshot_required"));
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_step_whose_cursor_was_pruned_past_asks_for_a_snapshot(
+    _app: Application,
+) -> laravel::Result<()> {
+    let (first, _) = record_many(5).await?;
+    assert!(matches!(
+        app::http::handlers::changes::step(first).await?,
+        app::http::handlers::changes::Step::Changes(batch) if batch.len() == 4
+    ));
+
+    record_many(changes::WINDOW + changes::PRUNE_EVERY).await?;
+    assert!(
+        matches!(
+            app::http::handlers::changes::step(first).await?,
+            app::http::handlers::changes::Step::SnapshotRequired
+        ),
+        "rows exist after the cursor, but the gap before them is gone"
+    );
+    Ok(())
+}
+
+#[laravel::test]
+async fn the_frame_stream_sends_changes_then_ends_on_a_pruned_gap(
+    _app: Application,
+) -> laravel::Result<()> {
+    let (first, last) = record_many(3).await?;
+    let mut frames = Box::pin(app::http::handlers::changes::frames(first - 1));
+    for sequence in first..=last {
+        match frames.next().await {
+            Some(StreamFrame::Change(change)) => assert_eq!(change.sequence, sequence),
+            other => panic!("expected change {sequence}, got {other:?}"),
+        }
+    }
+
+    record_many(changes::WINDOW + changes::PRUNE_EVERY).await?;
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), frames.next()).await,
+        Ok(Some(StreamFrame::SnapshotRequired))
+    );
+    assert!(frames.next().await.is_none(), "the stream ends after it");
+    Ok(())
+}
+
+#[laravel::test]
+async fn an_idle_frame_stream_polls_only_while_it_is_polled(
+    _app: Application,
+) -> laravel::Result<()> {
+    let (_, last) = record_many(1).await?;
+    let mut frames = Box::pin(app::http::handlers::changes::frames(last));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), frames.next())
+            .await
+            .is_err(),
+        "nothing new, so the stream waits"
+    );
+    record_many(1).await?;
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(5), frames.next()).await,
+        Ok(Some(StreamFrame::Change(_)))
+    ));
+    drop(frames);
     Ok(())
 }

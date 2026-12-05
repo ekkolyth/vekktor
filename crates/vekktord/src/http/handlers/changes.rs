@@ -1,9 +1,10 @@
+use std::collections::VecDeque;
 use std::time::Duration;
 
-use futures::stream;
+use futures::{Stream, StreamExt, stream};
 use laravel::http::Query;
 use laravel::http::sse::{Event, EventStream};
-use protocol::StreamFrame;
+use protocol::{Change, StreamFrame};
 
 use crate::changes;
 
@@ -22,26 +23,72 @@ pub async fn stream(Query(query): Query<StreamQuery>) -> laravel::Result<EventSt
         return Ok(EventStream::new(stream::iter([event])).without_end_event());
     }
 
-    let after = query.after;
-    Ok(EventStream::channel(move |sender| async move {
-        let mut cursor = after;
+    let events = frames(query.after).filter_map(|frame| async move {
+        match frame_event(&frame) {
+            Ok(event) => Some(event),
+            Err(error) => {
+                tracing::error!(%error, "could not encode a stream frame");
+                None
+            }
+        }
+    });
+    Ok(EventStream::new(events).without_end_event())
+}
+
+pub enum Step {
+    Changes(Vec<Change>),
+    SnapshotRequired,
+}
+
+/// Reads the changes after `cursor`, then checks that the log still reaches back to `cursor`.
+/// The check comes second and uses the cursor the read started from, so a prune that lands
+/// between the two calls is caught instead of leaving a gap in what the client receives.
+pub async fn step(cursor: i64) -> laravel::Result<Step> {
+    let batch = changes::after(cursor, BATCH).await?;
+    if changes::needs_snapshot(cursor).await? {
+        return Ok(Step::SnapshotRequired);
+    }
+    Ok(Step::Changes(batch))
+}
+
+struct FrameState {
+    cursor: i64,
+    queued: VecDeque<Change>,
+    finished: bool,
+}
+
+/// The frames a client resuming after `cursor` receives. Polling happens only while the response
+/// body polls this stream, so it stops when the client disconnects. A database error is logged
+/// and ends the stream.
+pub fn frames(cursor: i64) -> impl Stream<Item = StreamFrame> {
+    let state = FrameState {
+        cursor,
+        queued: VecDeque::new(),
+        finished: false,
+    };
+    stream::unfold(state, |mut state| async move {
         loop {
-            for change in changes::after(cursor, BATCH).await? {
-                cursor = change.sequence;
-                sender
-                    .send(frame_event(&StreamFrame::Change(change))?)
-                    .await?;
+            if let Some(change) = state.queued.pop_front() {
+                state.cursor = change.sequence;
+                return Some((StreamFrame::Change(change), state));
             }
-            if changes::needs_snapshot(cursor).await? {
-                sender
-                    .send(frame_event(&StreamFrame::SnapshotRequired)?)
-                    .await?;
-                return Ok(());
+            if state.finished {
+                return None;
             }
-            tokio::time::sleep(POLL).await;
+            match step(state.cursor).await {
+                Ok(Step::Changes(batch)) if batch.is_empty() => tokio::time::sleep(POLL).await,
+                Ok(Step::Changes(batch)) => state.queued = batch.into(),
+                Ok(Step::SnapshotRequired) => {
+                    state.finished = true;
+                    return Some((StreamFrame::SnapshotRequired, state));
+                }
+                Err(error) => {
+                    tracing::error!(%error, "change stream read failed");
+                    return None;
+                }
+            }
         }
     })
-    .without_end_event())
 }
 
 fn frame_event(frame: &StreamFrame) -> laravel::Result<Event> {
