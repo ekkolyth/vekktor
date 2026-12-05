@@ -4,6 +4,7 @@ use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::{App, Entity, FocusHandle, IntoElement};
 use runner_client::Runner;
 use runner_client::runner_list::RunnerList;
+use settings_views::{OpenProjects, OpenProviders};
 
 use crate::{OpenRunners, SwitchRunner};
 
@@ -25,6 +26,8 @@ pub fn render(active: &Entity<Runner>, workspace: FocusHandle, cx: &App) -> impl
                 );
             }
             menu.separator()
+                .menu("Projects…", Box::new(OpenProjects))
+                .menu("Providers", Box::new(OpenProviders))
                 .menu("Runners…", Box::new(OpenRunners))
                 .action_context(workspace.clone())
         })

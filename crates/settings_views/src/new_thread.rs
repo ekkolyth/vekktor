@@ -1,0 +1,563 @@
+use composer::{Composer, ComposerEvent, models};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::searchable_list::{
+    SearchableListDelegate as _, SearchableListItem, SearchableVec,
+};
+use gpui_kit::component::select::{Select, SelectEvent, SelectState};
+use gpui_kit::component::{WindowExt as _, h_flex, v_flex};
+use gpui_kit::{
+    App, AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, SharedString,
+    Styled as _, Subscription, Task, Window, prelude::FluentBuilder as _, px,
+};
+use protocol::{AttachmentId, ProjectId, Provider, ThreadId, Worktree, WorktreeChoice};
+use runner_client::Runner;
+use runner_client::commands::{CreateThreadCmd, ListWorktrees, RemoveWorktree};
+use runner_client::runner_list::RunnerList;
+use thread_list::OpenThread;
+
+use crate::project_settings::{ProjectItem, project_items, project_list, setup_tag};
+
+#[derive(Clone)]
+struct WorktreeItem {
+    label: SharedString,
+    choice: WorktreeChoice,
+    worktree: Option<Worktree>,
+}
+
+impl SearchableListItem for WorktreeItem {
+    type Value = WorktreeChoice;
+
+    fn title(&self) -> SharedString {
+        self.label.clone()
+    }
+
+    fn render(&self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        h_flex()
+            .gap_2()
+            .child(self.label.clone())
+            .when_some(self.worktree.as_ref(), |row, worktree| {
+                row.child(setup_tag(worktree.setup_status))
+            })
+    }
+
+    fn value(&self) -> &Self::Value {
+        &self.choice
+    }
+}
+
+type ProjectSelect = SelectState<SearchableVec<ProjectItem>>;
+type WorktreeSelect = SelectState<SearchableVec<WorktreeItem>>;
+
+pub struct NewThread {
+    runner: Entity<Runner>,
+    project_select: Entity<ProjectSelect>,
+    worktree_select: Entity<WorktreeSelect>,
+    composer: Entity<Composer>,
+    /// The project list the Select shows, so store changes rebuild it only when it changed.
+    projects: Vec<(ProjectId, String)>,
+    project: Option<ProjectId>,
+    worktree: WorktreeChoice,
+    _worktree_fetch: Option<Task<()>>,
+    _composer_subscription: Subscription,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl NewThread {
+    pub fn new(runner: Entity<Runner>, window: &mut Window, cx: &mut Context<Self>) -> NewThread {
+        let store = runner.read(cx).store();
+        let runner_id = runner.read(cx).config().id;
+        let projects = project_list(&runner, cx);
+        let project = RunnerList::global(cx)
+            .read(cx)
+            .last_project(runner_id)
+            .filter(|last| projects.iter().any(|(id, _)| id == last));
+        let project_select = cx.new(|cx| {
+            let items = project_items("Chats", &projects);
+            let selected = items.position(&project);
+            SelectState::new(items, selected, window, cx)
+        });
+        let worktree_select = cx.new(|cx| {
+            let items = worktree_items(&[]);
+            let selected = items.position(&WorktreeChoice::New);
+            SelectState::new(items, selected, window, cx)
+        });
+        let composer = new_composer(&runner, window, cx);
+        let composer_subscription = cx.subscribe_in(&composer, window, Self::on_composer_event);
+        let subscriptions = vec![
+            cx.observe_in(&store, window, |this, _, window, cx| {
+                this.sync_projects(window, cx)
+            }),
+            cx.subscribe_in(
+                &project_select,
+                window,
+                |this, _, event: &SelectEvent<SearchableVec<ProjectItem>>, window, cx| {
+                    let SelectEvent::Confirm(Some(project)) = event else {
+                        return;
+                    };
+                    this.select_project(*project, window, cx);
+                },
+            ),
+            cx.subscribe(
+                &worktree_select,
+                |this, _, event: &SelectEvent<SearchableVec<WorktreeItem>>, cx| {
+                    if let SelectEvent::Confirm(Some(choice)) = event {
+                        this.worktree = choice.clone();
+                        cx.notify();
+                    }
+                },
+            ),
+        ];
+        let mut view = NewThread {
+            runner,
+            project_select,
+            worktree_select,
+            composer,
+            projects,
+            project: None,
+            worktree: WorktreeChoice::New,
+            _worktree_fetch: None,
+            _composer_subscription: composer_subscription,
+            _subscriptions: subscriptions,
+        };
+        if project.is_some() {
+            view.select_project(project, window, cx);
+        }
+        view
+    }
+
+    pub fn select_project(
+        &mut self,
+        project: Option<ProjectId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.project = project;
+        self.project_select.update(cx, |select, cx| {
+            select.set_selected_value(&project, window, cx)
+        });
+        self.set_worktrees(&[], window, cx);
+        self.fetch_worktrees(window, cx);
+        cx.notify();
+    }
+
+    fn sync_projects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let projects = project_list(&self.runner, cx);
+        if projects == self.projects {
+            return;
+        }
+        self.projects = projects;
+        let items = project_items("Chats", &self.projects);
+        self.project_select
+            .update(cx, |select, cx| select.set_items(items, window, cx));
+        // a removed project falls back to Chats
+        if let Some(project) = self.project
+            && !self.projects.iter().any(|(id, _)| *id == project)
+        {
+            self.select_project(None, window, cx);
+        }
+    }
+
+    fn fetch_worktrees(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(project_id) = self.project else {
+            self._worktree_fetch = None;
+            return;
+        };
+        let request = self.runner.update(cx, |runner, cx| {
+            runner.send(ListWorktrees { project_id }, cx)
+        });
+        self._worktree_fetch = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = request.await;
+            this.update_in(cx, |this, window, cx| match result {
+                Ok(worktrees) if this.project == Some(project_id) => {
+                    this.set_worktrees(&worktrees, window, cx)
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    window.push_notification(Notification::error(error.user_message()), cx)
+                }
+            })
+            .ok();
+        }));
+    }
+
+    fn set_worktrees(
+        &mut self,
+        worktrees: &[Worktree],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let items = worktree_items(worktrees);
+        if items.position(&self.worktree).is_none() {
+            self.worktree = WorktreeChoice::New;
+        }
+        let choice = self.worktree.clone();
+        self.worktree_select.update(cx, |select, cx| {
+            select.set_items(items, window, cx);
+            select.set_selected_value(&choice, window, cx);
+        });
+        cx.notify();
+    }
+
+    fn remove_worktree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let WorktreeChoice::Existing(worktree_id) = self.worktree else {
+            return;
+        };
+        let request = self.runner.update(cx, |runner, cx| {
+            runner.send(RemoveWorktree::new(worktree_id), cx)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = request.await;
+            this.update_in(cx, |this, window, cx| match result {
+                Ok(_) => this.fetch_worktrees(window, cx),
+                // the daemon refuses while a turn or setup runs in the worktree
+                Err(error) => {
+                    window.push_notification(Notification::error(error.user_message()), cx)
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn on_composer_event(
+        &mut self,
+        composer: &Entity<Composer>,
+        event: &ComposerEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ComposerEvent::Submit {
+            content,
+            model,
+            attachment_ids,
+        } = event
+        else {
+            return;
+        };
+        self.create(
+            composer.clone(),
+            content.clone(),
+            model.clone(),
+            attachment_ids.clone(),
+            window,
+            cx,
+        );
+    }
+
+    fn create(
+        &mut self,
+        composer: Entity<Composer>,
+        content: String,
+        model: String,
+        attachment_ids: Vec<AttachmentId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = composer.read(cx).thread_id();
+        let project_id = self.project;
+        let worktree = if project_id.is_some() {
+            self.worktree.clone()
+        } else {
+            WorktreeChoice::New
+        };
+        let provider = models::provider_of(&model).unwrap_or(Provider::Claude);
+        let command = CreateThreadCmd::new(
+            id,
+            project_id,
+            worktree,
+            provider,
+            model,
+            content.clone(),
+            attachment_ids,
+        );
+        let request = self
+            .runner
+            .update(cx, |runner, cx| runner.send(command, cx));
+        let runner_id = self.runner.read(cx).config().id;
+        cx.spawn_in(window, async move |this, cx| {
+            let result = request.await;
+            this.update_in(cx, |this, window, cx| match result {
+                Ok(_) => {
+                    RunnerList::global(cx).update(cx, |list, cx| {
+                        list.set_last_project(runner_id, project_id, cx)
+                    });
+                    window.dispatch_action(Box::new(OpenThread { thread_id: id }), cx);
+                    this.replace_composer(window, cx);
+                }
+                Err(error) => {
+                    window.push_notification(Notification::error(error.user_message()), cx);
+                    // the composer cleared on submit; a failed create keeps the draft
+                    composer.update(cx, |composer, cx| composer.restore(content, window, cx));
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Each thread gets a new id, and attachments upload under the id they will belong to.
+    fn replace_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer = new_composer(&self.runner, window, cx);
+        self._composer_subscription =
+            cx.subscribe_in(&self.composer, window, Self::on_composer_event);
+        cx.notify();
+    }
+}
+
+fn new_composer(runner: &Entity<Runner>, window: &mut Window, cx: &mut App) -> Entity<Composer> {
+    let runner = runner.clone();
+    cx.new(|cx| {
+        Composer::new(
+            runner,
+            ThreadId::new(),
+            None,
+            models::default_model().into(),
+            window,
+            cx,
+        )
+    })
+}
+
+fn worktree_items(worktrees: &[Worktree]) -> SearchableVec<WorktreeItem> {
+    let new = WorktreeItem {
+        label: "New worktree".into(),
+        choice: WorktreeChoice::New,
+        worktree: None,
+    };
+    SearchableVec::new(
+        std::iter::once(new)
+            .chain(worktrees.iter().map(|worktree| WorktreeItem {
+                label: worktree.name.clone().into(),
+                choice: WorktreeChoice::Existing(worktree.id),
+                worktree: Some(worktree.clone()),
+            }))
+            .collect::<Vec<_>>(),
+    )
+}
+
+impl Render for NewThread {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let existing = matches!(self.worktree, WorktreeChoice::Existing(_));
+        v_flex()
+            .w_full()
+            .max_w(px(720.))
+            .mx_auto()
+            .p_4()
+            .gap_3()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        Select::new(&self.project_select)
+                            .id("new-thread-project")
+                            .accessibility_label("Project"),
+                    )
+                    .when(self.project.is_some(), |row| {
+                        row.child(
+                            Select::new(&self.worktree_select)
+                                .id("new-thread-worktree")
+                                .accessibility_label("Worktree"),
+                        )
+                        .when(existing, |row| {
+                            row.child(
+                                Button::new("new-thread-remove-worktree")
+                                    .ghost()
+                                    .label("Remove")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.remove_worktree(window, cx)
+                                    })),
+                            )
+                        })
+                    }),
+            )
+            .child(self.composer.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::component::theme::{Theme, ThemeMode};
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{AnyWindowHandle, TestAppContext};
+    use runner_client::test_support::{FakeConnector, FakeDaemon, connect, sample_value};
+    use std::{cell::RefCell, rc::Rc, sync::Arc};
+
+    struct Fixture {
+        daemon: Arc<FakeDaemon>,
+        window: AnyWindowHandle,
+        view: Entity<NewThread>,
+        input: gpui_kit::ElementId,
+        opened: Rc<RefCell<Vec<ThreadId>>>,
+        project: ProjectId,
+        _dir: tempfile::TempDir,
+        _stream: futures::channel::mpsc::UnboundedSender<String>,
+    }
+
+    fn open(cx: &mut TestAppContext) -> Fixture {
+        let dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            composer::init(cx);
+            crate::init(cx);
+            runner_client::runner_list::RunnerList::init(
+                dir.path().join("client.json"),
+                Arc::new(|_| FakeConnector::never()),
+                cx,
+            );
+        });
+        let snapshot = sample_value("snapshot.json");
+        let project: ProjectId =
+            serde_json::from_value(snapshot["projects"][0]["id"].clone()).unwrap();
+        let daemon = FakeDaemon::paired_with(snapshot);
+        daemon.respond(
+            &format!("GET /api/projects/{}/worktrees", project.0),
+            200,
+            serde_json::json!([]),
+        );
+        daemon.respond("POST /api/threads", 204, serde_json::Value::Null);
+        let stream = daemon.open_stream();
+        let runner = connect(
+            &daemon,
+            FakeConnector::with(vec![Ok(4000)], vec!["p".into()]),
+            cx,
+        );
+        let opened = Rc::new(RefCell::new(Vec::new()));
+        cx.update(|cx| {
+            let opened = opened.clone();
+            cx.on_action(move |a: &OpenThread, _| opened.borrow_mut().push(a.thread_id));
+        });
+        let (window, view) = cx.update(|cx| {
+            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                cx.new(|cx| NewThread::new(runner.clone(), window, cx))
+            })
+            .unwrap()
+        });
+        let input = view.read_with(cx, |view, cx| view.composer.read(cx).input_element_id());
+        Fixture {
+            daemon,
+            window,
+            view,
+            input,
+            opened,
+            project,
+            _dir: dir,
+            _stream: stream,
+        }
+    }
+
+    fn created(fixture: &Fixture) -> protocol::CreateThread {
+        let (_, _, body) = fixture
+            .daemon
+            .requests()
+            .into_iter()
+            .find(|r| r.0 == "POST /api/threads")
+            .expect("create sent");
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    #[gpui_kit::test]
+    fn a_project_thread_with_a_new_worktree_is_created_and_opened(cx: &mut TestAppContext) {
+        let fixture = open(cx);
+        cx.update_window(fixture.window, |_, window, cx| {
+            fixture.view.update(cx, |view, cx| {
+                view.select_project(Some(fixture.project), window, cx)
+            });
+            window.click(fixture.input.clone(), cx);
+            window.input("Add a health check", cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let body = created(&fixture);
+        assert_eq!(body.project_id, Some(fixture.project));
+        assert_eq!(body.worktree, protocol::WorktreeChoice::New);
+        assert_eq!(body.provider, protocol::Provider::Claude);
+        assert_eq!(body.content, "Add a health check");
+        assert!(
+            fixture
+                .daemon
+                .requests()
+                .iter()
+                .any(|r| r.0 == format!("GET /api/projects/{}/worktrees", fixture.project.0))
+        );
+        assert_eq!(*fixture.opened.borrow(), vec![body.id]);
+        cx.update(|cx| {
+            let list = runner_client::runner_list::RunnerList::global(cx).read(cx);
+            assert_eq!(
+                list.last_project(ulid::Ulid::nil()),
+                Some(fixture.project),
+                "last project is remembered"
+            );
+        });
+        let next = fixture
+            .view
+            .read_with(cx, |view, cx| view.composer.read(cx).thread_id());
+        assert_ne!(next, body.id, "the next thread gets a new id");
+    }
+
+    #[gpui_kit::test]
+    fn a_chat_has_no_project_and_no_worktree_picker(cx: &mut TestAppContext) {
+        let fixture = open(cx);
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("new-thread-worktree").is_none(),
+                "Chats default when no last project"
+            );
+            window.click(fixture.input.clone(), cx);
+            window.input("What does this error mean?", cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(created(&fixture).project_id, None);
+    }
+
+    #[gpui_kit::test]
+    fn an_existing_worktree_is_offered_with_remove_in_light_and_dark(cx: &mut TestAppContext) {
+        let fixture = open(cx);
+        let snapshot = sample_value("snapshot.json");
+        let worktree: Worktree = serde_json::from_value(snapshot["worktrees"][0].clone()).unwrap();
+        fixture.daemon.respond(
+            &format!("GET /api/projects/{}/worktrees", fixture.project.0),
+            200,
+            serde_json::json!([worktree.clone()]),
+        );
+        fixture.daemon.respond(
+            &format!("DELETE /api/worktrees/{}", worktree.id.0),
+            204,
+            serde_json::Value::Null,
+        );
+        cx.update_window(fixture.window, |_, window, cx| {
+            fixture.view.update(cx, |view, cx| {
+                view.select_project(Some(fixture.project), window, cx)
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(fixture.window, |_, window, cx| {
+            fixture.view.update(cx, |view, cx| {
+                view.worktree = WorktreeChoice::Existing(worktree.id);
+                cx.notify();
+            });
+            for mode in [ThemeMode::Dark, ThemeMode::Light] {
+                Theme::change(mode, None, cx);
+                window.render_frame(cx);
+                assert!(window.try_find("new-thread-worktree").is_some());
+            }
+            window.click("new-thread-remove-worktree", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(
+            fixture
+                .daemon
+                .requests()
+                .iter()
+                .any(|r| r.0 == format!("DELETE /api/worktrees/{}", worktree.id.0))
+        );
+    }
+}

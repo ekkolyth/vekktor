@@ -18,6 +18,7 @@ jiff.workspace = true
 protocol.workspace = true
 runner_client.workspace = true
 serde.workspace = true
+settings_views.workspace = true
 thread_list.workspace = true
 thread_view.workspace = true
 ulid.workspace = true

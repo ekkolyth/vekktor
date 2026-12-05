@@ -8701,6 +8701,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "settings_views"
+version = "0.1.0"
+dependencies = [
+ "composer",
+ "futures",
+ "gpui-kit",
+ "jiff 1.1.0",
+ "protocol",
+ "runner_client",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thread_list",
+ "ulid",
+]
+
+[[package]]
 name = "sha1"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8758,6 +8775,7 @@ dependencies = [
  "protocol",
  "runner_client",
  "serde",
+ "settings_views",
  "tempfile",
  "thread_list",
  "thread_view",
@@ -10340,6 +10358,7 @@ dependencies = [
  "runner_client",
  "serde",
  "serde_json",
+ "settings_views",
  "shell",
  "tempfile",
  "thread_list",

@@ -13,6 +13,7 @@ use gpui_kit::{
 };
 use runner_client::StoreEvent;
 use runner_client::runner_list::RunnerList;
+use settings_views::{OpenProjects, OpenProviders, project_settings, providers_settings};
 use thread_list::{OpenThread, ThreadList};
 use thread_view::ThreadView;
 use ulid::Ulid;
@@ -107,8 +108,31 @@ impl Workspace {
         cx.notify();
     }
 
+    fn new_thread(&mut self, _: &NewThread, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(runner) = self.runners.read(cx).active() else {
+            return;
+        };
+        let view = cx.new(|cx| settings_views::NewThread::new(runner, window, cx));
+        self.center = Center::NewThread(view.into());
+        self.thread_list
+            .update(cx, |list, cx| list.set_selected(None, cx));
+        cx.notify();
+    }
+
     fn open_runners(&mut self, _: &OpenRunners, window: &mut Window, cx: &mut Context<Self>) {
         runners_dialog::open(window, cx);
+    }
+
+    fn open_projects(&mut self, _: &OpenProjects, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(runner) = self.runners.read(cx).active() {
+            project_settings::open(runner, window, cx);
+        }
+    }
+
+    fn open_providers(&mut self, _: &OpenProviders, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(runner) = self.runners.read(cx).active() {
+            providers_settings::open(runner, window, cx);
+        }
     }
 
     fn render_center(&self, has_runners: bool) -> gpui_kit::AnyElement {
@@ -166,7 +190,10 @@ impl Render for Workspace {
             .size_full()
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::switch_runner))
+            .on_action(cx.listener(Self::new_thread))
             .on_action(cx.listener(Self::open_runners))
+            .on_action(cx.listener(Self::open_projects))
+            .on_action(cx.listener(Self::open_providers))
             .on_action(cx.listener(Self::open_thread))
             .child(
                 Sidebar::<SidebarGroup<SidebarMenu>>::new("sidebar")
@@ -409,6 +436,22 @@ pub(crate) mod tests {
             window.render_frame(cx);
             // the runner never connects, so the thread isn't in its store yet
             assert!(painted(window).iter().any(|t| t == "Loading..."));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn new_thread_action_shows_the_new_thread_view(cx: &mut TestAppContext) {
+        let (window, workspace, _dir) = open_workspace(cx, &["lab"]);
+        show_thread(cx, &workspace);
+        cx.update_window(window, |_, window, cx| {
+            window.dispatch_action(Box::new(NewThread), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("new-thread-project").is_some());
         })
         .unwrap();
     }
