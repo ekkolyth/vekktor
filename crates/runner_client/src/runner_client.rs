@@ -186,12 +186,12 @@ impl Runner {
         cx: &mut Context<Runner>,
     ) -> Task<Result<(), ClientError>> {
         let store = self.store.clone();
-        let before = match store.read(cx).transcript(thread) {
+        let (before, first_page) = match store.read(cx).transcript(thread) {
             Some(transcript) if transcript.loading_older || !transcript.has_more => {
                 return Task::ready(Ok(()));
             }
-            Some(transcript) => transcript.messages.first().map(|message| message.id),
-            None => None,
+            Some(transcript) => (transcript.messages.first().map(|message| message.id), false),
+            None => (None, true),
         };
         let request = self.send(
             GetMessages {
@@ -200,12 +200,21 @@ impl Runner {
             },
             cx,
         );
-        set_loading_older(&store, thread, true, cx);
+        if first_page {
+            store.update(cx, |store, cx| {
+                store.start_transcript(thread);
+                cx.notify();
+            });
+        } else {
+            set_loading_older(&store, thread, true, cx);
+        }
         cx.spawn(async move |_, cx| {
             let result = request.await;
             store.update(cx, |store, cx| {
-                if let Ok(page) = &result {
-                    store.apply_page(thread, page.clone(), cx);
+                match &result {
+                    Ok(page) => store.apply_page(thread, page.clone(), cx),
+                    Err(_) if first_page => store.drop_transcript(thread),
+                    Err(_) => {}
                 }
                 if let Some(transcript) = store.transcript_mut(thread) {
                     transcript.loading_older = false;
@@ -1041,6 +1050,179 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    fn upsert(sequence: i64, row: protocol::Entity) -> protocol::Change {
+        protocol::Change {
+            sequence,
+            op: protocol::ChangeOp::Upsert,
+            entity: row.kind(),
+            entity_id: row.id(),
+            row: Some(row),
+            occurred_at: sample::<protocol::Change>("change-message.json").occurred_at,
+        }
+    }
+
+    /// A change the stream applies while page one is in flight is newer than the page,
+    /// so the page must not overwrite it.
+    #[gpui_kit::test]
+    async fn a_message_change_during_the_first_page_load_survives_the_page(
+        cx: &mut TestAppContext,
+    ) {
+        let snapshot: protocol::Snapshot = sample("snapshot.json");
+        let page: protocol::MessagePage = sample("message-page.json");
+        let thread = page.messages[0].thread_id;
+        let daemon = FakeDaemon::paired_with(sample_value("snapshot.json"));
+        let _stream = daemon.open_stream();
+        daemon.respond(
+            &format!("GET /api/threads/{thread}/messages"),
+            200,
+            sample_value("message-page.json"),
+        );
+        let runner = connect(
+            &daemon,
+            FakeConnector::with(vec![Ok(4000)], vec!["pairing".into()]),
+            cx,
+        );
+
+        let load = runner.update(cx, |runner, cx| runner.load_older(thread, cx));
+        let mut completed = page.messages.last().unwrap().clone();
+        completed.content = "completed after the page was built".into();
+        let store = runner.read_with(cx, |runner, _| runner.store());
+        store.update(cx, |store, cx| {
+            store.apply_change(
+                upsert(
+                    snapshot.sequence + 1,
+                    protocol::Entity::Message(completed.clone()),
+                ),
+                cx,
+            )
+        });
+        load.await.unwrap();
+
+        store.read_with(cx, |store, _| {
+            let transcript = store.transcript(thread).unwrap();
+            assert_eq!(transcript.messages.len(), page.messages.len());
+            let row = transcript
+                .messages
+                .iter()
+                .find(|row| row.id == completed.id)
+                .unwrap();
+            assert_eq!(row.content, completed.content);
+            assert!(!transcript.loading_older);
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn a_checklist_change_during_the_first_page_load_keeps_the_newer_row(
+        cx: &mut TestAppContext,
+    ) {
+        let snapshot: protocol::Snapshot = sample("snapshot.json");
+        let page: protocol::MessagePage = sample("message-page.json");
+        let thread = page.messages[0].thread_id;
+        let daemon = FakeDaemon::paired_with(sample_value("snapshot.json"));
+        let _stream = daemon.open_stream();
+        daemon.respond(
+            &format!("GET /api/threads/{thread}/messages"),
+            200,
+            sample_value("message-page.json"),
+        );
+        let runner = connect(
+            &daemon,
+            FakeConnector::with(vec![Ok(4000)], vec!["pairing".into()]),
+            cx,
+        );
+
+        let load = runner.update(cx, |runner, cx| runner.load_older(thread, cx));
+        let mut checklist = page.checklist.clone().expect("sample page has a checklist");
+        checklist.title = "Renamed after the page was built".into();
+        let mut task = page.checklist_tasks[0].clone();
+        task.title = "Retitled after the page was built".into();
+        let store = runner.read_with(cx, |runner, _| runner.store());
+        store.update(cx, |store, cx| {
+            store.apply_change(
+                upsert(
+                    snapshot.sequence + 1,
+                    protocol::Entity::Checklist(checklist.clone()),
+                ),
+                cx,
+            );
+            store.apply_change(
+                upsert(
+                    snapshot.sequence + 2,
+                    protocol::Entity::ChecklistTask(task.clone()),
+                ),
+                cx,
+            );
+        });
+        load.await.unwrap();
+
+        store.read_with(cx, |store, _| {
+            let (loaded, tasks, _) = store.checklist_for(thread).unwrap();
+            assert_eq!(loaded.title, checklist.title);
+            assert_eq!(tasks.len(), page.checklist_tasks.len());
+            let row = tasks.iter().find(|row| row.id == task.id).unwrap();
+            assert_eq!(row.title, task.title);
+        });
+    }
+
+    /// A session refused on the resume stream (not only on the snapshot) is dropped, so
+    /// the next attempt pairs again instead of retrying the dead token forever.
+    #[gpui_kit::test]
+    async fn a_401_on_the_stream_re_pairs_and_resumes_with_the_new_token(cx: &mut TestAppContext) {
+        let snapshot: protocol::Snapshot = sample("snapshot.json");
+        let first_session = sample::<protocol::PairResponse>("pair-response.json").session_token;
+        let mut second_pair = sample_value("pair-response.json");
+        second_pair["session_token"] = serde_json::json!("second-session");
+        let daemon = FakeDaemon::paired_with(sample_value("snapshot.json"));
+        daemon.respond("POST /api/pair", 200, second_pair);
+        let stream_key = format!("GET /api/changes/stream?after={}", snapshot.sequence);
+        daemon.respond_once(
+            &stream_key,
+            401,
+            sample_value("command-error-unauthorized.json"),
+        );
+        let _stream = daemon.open_stream();
+        let connector = FakeConnector::with(
+            vec![Ok(4000), Ok(4000)],
+            vec!["first".into(), "second".into()],
+        );
+        let runner = connect(&daemon, connector, cx);
+        assert!(matches!(
+            state(&runner, cx),
+            ConnectionState::Reconnecting { attempt: 1 }
+        ));
+
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+
+        let pairs: Vec<protocol::Pair> = daemon
+            .requests()
+            .into_iter()
+            .filter(|request| request.0 == "POST /api/pair")
+            .map(|request| serde_json::from_slice(&request.2).unwrap())
+            .collect();
+        assert_eq!(
+            pairs
+                .iter()
+                .map(|pair| pair.token.as_str())
+                .collect::<Vec<_>>(),
+            ["first", "second"]
+        );
+        let streams: Vec<Option<String>> = daemon
+            .requests()
+            .into_iter()
+            .filter(|request| request.0 == stream_key)
+            .map(|request| request.1)
+            .collect();
+        assert_eq!(
+            streams,
+            [
+                Some(format!("Bearer {first_session}")),
+                Some("Bearer second-session".to_string())
+            ]
+        );
+        assert!(matches!(state(&runner, cx), ConnectionState::Connected));
     }
 
     #[gpui_kit::test]

@@ -101,6 +101,7 @@ type Answer = (u16, serde_json::Value, Option<(String, String)>);
 
 #[derive(Default)]
 struct Script {
+    once: VecDeque<Answer>,
     queue: VecDeque<Answer>,
     last: Option<Answer>,
 }
@@ -130,6 +131,18 @@ impl FakeDaemon {
             .entry(key.to_string())
             .or_default()
             .queue
+            .push_back((status, body, None));
+    }
+
+    /// Answers the next request for `key` ahead of any `respond` answer, and is never
+    /// repeated: the request after it falls through to the other answers or a stream.
+    pub fn respond_once(&self, key: &str, status: u16, body: serde_json::Value) {
+        self.responses
+            .lock()
+            .unwrap()
+            .entry(key.to_string())
+            .or_default()
+            .once
             .push_back((status, body, None));
     }
 
@@ -217,6 +230,9 @@ impl FakeDaemon {
 
     fn scripted(&self, key: &str) -> Option<Answer> {
         if let Some(script) = self.responses.lock().unwrap().get_mut(key) {
+            if let Some(answer) = script.once.pop_front() {
+                return Some(answer);
+            }
             if let Some(answer) = script.queue.pop_front() {
                 script.last = Some(answer.clone());
                 return Some(answer);

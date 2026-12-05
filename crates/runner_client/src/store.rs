@@ -62,6 +62,8 @@ impl Transcript {
             .ok()
     }
 
+    /// A row already here came from a change applied while the page was in flight, so it
+    /// is newer than the page's copy and wins.
     fn merge_page(&mut self, page: MessagePage) {
         for message in page.messages {
             if let Err(ix) = self
@@ -72,14 +74,14 @@ impl Transcript {
             }
         }
         for event in page.tool_events {
-            replace_or_push(
+            push_if_absent(
                 self.tool_events.entry(event.message_id).or_default(),
                 event,
                 |row| row.id,
             );
         }
         for task in page.tasks {
-            replace_or_push(
+            push_if_absent(
                 self.tasks.entry(task.message_id).or_default(),
                 task,
                 |row| row.id,
@@ -87,7 +89,7 @@ impl Transcript {
         }
         for attachment in page.attachments {
             if let Some(message_id) = attachment.message_id {
-                replace_or_push(
+                push_if_absent(
                     self.attachments.entry(message_id).or_default(),
                     attachment,
                     |row| row.id,
@@ -102,6 +104,12 @@ fn replace_or_push<T, K: PartialEq>(rows: &mut Vec<T>, row: T, key: impl Fn(&T) 
     match rows.iter_mut().find(|existing| key(existing) == key(&row)) {
         Some(existing) => *existing = row,
         None => rows.push(row),
+    }
+}
+
+fn push_if_absent<T, K: PartialEq>(rows: &mut Vec<T>, row: T, key: impl Fn(&T) -> K) {
+    if !rows.iter().any(|existing| key(existing) == key(&row)) {
+        rows.push(row);
     }
 }
 
@@ -176,17 +184,23 @@ impl RunnerStore {
     }
 
     /// Creates the thread's transcript, or merges an older page into it. Only a thread's
-    /// first page carries checklist rows; they replace the thread's checklist.
+    /// first page carries checklist rows; they fill only rows the store doesn't hold, since
+    /// a held row came from a change newer than the page.
     pub fn apply_page(&mut self, thread: ThreadId, mut page: MessagePage, cx: &mut Context<Self>) {
         if let Some(checklist) = page.checklist.take() {
-            self.remove_checklists(thread);
-            self.checklist_tasks.extend(
-                page.checklist_tasks
-                    .drain(..)
-                    .map(|row| (Entity::ChecklistTask(row.clone()).id(), row)),
-            );
-            self.checklist_runs.append(&mut page.checklist_agent_runs);
-            self.checklists.insert(checklist.id.clone(), checklist);
+            for row in page.checklist_tasks.drain(..) {
+                self.checklist_tasks
+                    .entry(Entity::ChecklistTask(row.clone()).id())
+                    .or_insert(row);
+            }
+            for run in page.checklist_agent_runs.drain(..) {
+                push_if_absent(&mut self.checklist_runs, run, |row| {
+                    (row.checklist_id.clone(), row.id.clone())
+                });
+            }
+            self.checklists
+                .entry(checklist.id.clone())
+                .or_insert(checklist);
         }
         self.transcripts.entry(thread).or_default().merge_page(page);
         cx.emit(StoreEvent::ThreadUpdated(thread));
@@ -692,6 +706,24 @@ impl RunnerStore {
 
     pub(crate) fn transcript_mut(&mut self, thread: ThreadId) -> Option<&mut Transcript> {
         self.transcripts.get_mut(&thread)
+    }
+
+    /// An empty transcript while page one loads, so message changes for the thread land in
+    /// it instead of being dropped.
+    pub(crate) fn start_transcript(&mut self, thread: ThreadId) {
+        self.transcripts.insert(
+            thread,
+            Transcript {
+                loading_older: true,
+                ..Transcript::default()
+            },
+        );
+    }
+
+    /// Back to "not loaded" after page one failed, so the next `load_older` asks for page
+    /// one again.
+    pub(crate) fn drop_transcript(&mut self, thread: ThreadId) {
+        self.transcripts.remove(&thread);
     }
 }
 
