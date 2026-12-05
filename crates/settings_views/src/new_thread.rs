@@ -5,7 +5,7 @@ use gpui_kit::component::searchable_list::{
     SearchableListDelegate as _, SearchableListItem, SearchableVec,
 };
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
-use gpui_kit::component::{WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::{
     App, AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, SharedString,
     Styled as _, Subscription, Window, prelude::FluentBuilder as _, px,
@@ -60,6 +60,8 @@ pub struct NewThread {
     /// The worktree list the Select shows, so store changes rebuild it only when it changed.
     worktrees: Vec<Worktree>,
     worktree: WorktreeChoice,
+    /// A create is in flight, so its worktree must not be removed under it.
+    creating: bool,
     _composer_subscription: Subscription,
     _subscriptions: Vec<Subscription>,
 }
@@ -119,6 +121,7 @@ impl NewThread {
             project: None,
             worktrees: Vec::new(),
             worktree: WorktreeChoice::New,
+            creating: false,
             _composer_subscription: composer_subscription,
             _subscriptions: subscriptions,
         };
@@ -263,20 +266,26 @@ impl NewThread {
             .runner
             .update(cx, |runner, cx| runner.send(command, cx));
         let runner_id = self.runner.read(cx).config().id;
+        self.creating = true;
+        cx.notify();
         cx.spawn_in(window, async move |this, cx| {
             let result = request.await;
-            this.update_in(cx, |this, window, cx| match result {
-                Ok(_) => {
-                    RunnerList::global(cx).update(cx, |list, cx| {
-                        list.set_last_project(runner_id, project_id, cx)
-                    });
-                    window.dispatch_action(Box::new(OpenThread { thread_id: id }), cx);
-                    this.replace_composer(window, cx);
-                }
-                Err(error) => {
-                    window.push_notification(Notification::error(error.user_message()), cx);
-                    // the composer cleared on submit; a failed create keeps the draft
-                    composer.update(cx, |composer, cx| composer.restore(draft, window, cx));
+            this.update_in(cx, |this, window, cx| {
+                this.creating = false;
+                cx.notify();
+                match result {
+                    Ok(_) => {
+                        RunnerList::global(cx).update(cx, |list, cx| {
+                            list.set_last_project(runner_id, project_id, cx)
+                        });
+                        window.dispatch_action(Box::new(OpenThread { thread_id: id }), cx);
+                        this.replace_composer(window, cx);
+                    }
+                    Err(error) => {
+                        window.push_notification(Notification::error(error.user_message()), cx);
+                        // the composer cleared on submit; a failed create keeps the draft
+                        composer.update(cx, |composer, cx| composer.restore(draft, window, cx));
+                    }
                 }
             })
             .ok();
@@ -353,6 +362,7 @@ impl Render for NewThread {
                                 Button::new("new-thread-remove-worktree")
                                     .ghost()
                                     .label("Remove")
+                                    .disabled(self.creating)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.remove_worktree(window, cx)
                                     })),
@@ -387,6 +397,10 @@ mod tests {
     }
 
     fn open(cx: &mut TestAppContext) -> Fixture {
+        open_remembering(cx, false)
+    }
+
+    fn open_remembering(cx: &mut TestAppContext, remember_project: bool) -> Fixture {
         let dir = tempfile::tempdir().unwrap();
         cx.update(|cx| {
             gpui_kit::init(cx);
@@ -409,6 +423,14 @@ mod tests {
             FakeConnector::with(vec![Ok(4000)], vec!["p".into()]),
             cx,
         );
+        if remember_project {
+            cx.update(|cx| {
+                let runner_id = runner.read(cx).config().id;
+                RunnerList::global(cx).update(cx, |list, cx| {
+                    list.set_last_project(runner_id, Some(project), cx)
+                });
+            });
+        }
         let opened = Rc::new(RefCell::new(Vec::new()));
         cx.update(|cx| {
             let opened = opened.clone();
@@ -596,6 +618,61 @@ mod tests {
                 .requests()
                 .iter()
                 .any(|r| r.0 == format!("DELETE /api/worktrees/{}", worktree.id.0))
+        );
+    }
+
+    #[gpui_kit::test]
+    fn the_last_project_used_is_selected_on_open(cx: &mut TestAppContext) {
+        let fixture = open_remembering(cx, true);
+        assert_eq!(
+            fixture.view.read_with(cx, |view, _| view.project),
+            Some(fixture.project)
+        );
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("new-thread-worktree").is_some());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn the_worktree_a_create_targets_cannot_be_removed_meanwhile(cx: &mut TestAppContext) {
+        let fixture = open(cx);
+        let snapshot = sample_value("snapshot.json");
+        let worktree: Worktree = serde_json::from_value(snapshot["worktrees"][0].clone()).unwrap();
+        let delete = format!("DELETE /api/worktrees/{}", worktree.id.0);
+        fixture
+            .daemon
+            .respond(&delete, 204, serde_json::Value::Null);
+        cx.update_window(fixture.window, |_, window, cx| {
+            fixture.view.update(cx, |view, cx| {
+                view.select_project(Some(fixture.project), window, cx);
+                view.worktree = WorktreeChoice::Existing(worktree.id);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(fixture.input.clone(), cx);
+            window.input("Fix the flaky test", cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        // the submit event lands when the first update ends, before the create answers
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("new-thread-remove-worktree", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            created(&fixture).worktree,
+            WorktreeChoice::Existing(worktree.id)
+        );
+        assert!(
+            !fixture.daemon.requests().iter().any(|r| r.0 == delete),
+            "Remove is disabled while the create is in flight"
         );
     }
 

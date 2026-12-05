@@ -11,7 +11,7 @@ use gpui_kit::component::searchable_list::{
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::separator::Separator;
 use gpui_kit::component::tag::Tag;
-use gpui_kit::component::{ActiveTheme as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, IntoElement, ParentElement as _,
     PathPromptOptions, Render, SharedString, Styled as _, Subscription, Window,
@@ -370,6 +370,7 @@ impl ProjectSettings {
                     .when(failed, |row| {
                         row.child(
                             Button::new(SharedString::from(format!("worktree-retry-{}", id.0)))
+                                .small()
                                 .label("Retry setup")
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.worktree_action(RetrySetup::new(id), window, cx)
@@ -379,6 +380,7 @@ impl ProjectSettings {
                     .child(
                         Button::new(SharedString::from(format!("worktree-remove-{}", id.0)))
                             .ghost()
+                            .small()
                             .label("Remove")
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.worktree_action(RemoveWorktree::new(id), window, cx)
@@ -409,6 +411,7 @@ impl Render for ProjectSettings {
         let local = matches!(self.runner.read(cx).config().kind, RunnerKind::Local);
         let browse = (local && existing.is_none()).then(|| {
             Button::new("project-path-browse")
+                .small()
                 .label("Choose folder…")
                 .on_click(cx.listener(|this, _, window, cx| this.browse(window, cx)))
         });

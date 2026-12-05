@@ -1,5 +1,5 @@
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use composer::models::PROVIDER_NAMES;
@@ -14,7 +14,8 @@ use gpui_kit::component::progress::Progress;
 use gpui_kit::component::separator::Separator;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, StyledExt as _, WindowExt as _, h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, WindowExt as _, h_flex,
+    v_flex,
 };
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render,
@@ -50,9 +51,18 @@ struct ProvidersSettings {
     /// Providers whose usage was requested, with the usage they showed then; a different
     /// usage row means the read landed.
     checking: HashMap<Provider, Option<ProviderUsage>>,
-    responses: HashMap<ProviderTaskId, Entity<InputState>>,
+    /// The paste field of each waiting sign-in, dropped when the task stops waiting.
+    responses: HashMap<ProviderTaskId, Response>,
+    /// Sign-ins whose response is in flight; a second submit would be refused as gone.
+    responding: HashSet<ProviderTaskId>,
     _usage_wait: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
+}
+
+struct Response {
+    provider: Provider,
+    input: Entity<InputState>,
+    _subscription: Subscription,
 }
 
 impl ProvidersSettings {
@@ -99,12 +109,20 @@ impl ProvidersSettings {
             this.checking.retain(|provider, requested| {
                 store.provider(*provider).map(|status| &status.usage) == Some(requested)
             });
+            this.responses.retain(|task_id, response| {
+                store
+                    .latest_provider_task(response.provider)
+                    .is_some_and(|task| {
+                        task.id == *task_id && task.status == ProviderTaskStatus::Waiting
+                    })
+            });
             cx.notify();
         })];
         ProvidersSettings {
             runner,
             checking,
             responses: HashMap::new(),
+            responding: HashSet::new(),
             _usage_wait: Some(usage_wait),
             _subscriptions: subscriptions,
         }
@@ -116,42 +134,57 @@ impl ProvidersSettings {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<InputState> {
-        if let Some(input) = self.responses.get(&task.id) {
-            return input.clone();
+        if let Some(response) = self.responses.get(&task.id) {
+            return response.input.clone();
         }
         let placeholder = match task.provider {
             Provider::Codex => "Paste the callback URL",
             Provider::Claude => "Paste the sign-in code",
         };
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
-        self._subscriptions
-            .push(cx.subscribe(&input, |_, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
-                    cx.notify();
-                }
-            }));
-        self.responses.insert(task.id, input.clone());
+        let subscription = cx.subscribe(&input, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        });
+        self.responses.insert(
+            task.id,
+            Response {
+                provider: task.provider,
+                input: input.clone(),
+                _subscription: subscription,
+            },
+        );
         input
     }
 
     fn submit(&mut self, task_id: ProviderTaskId, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(input) = self.responses.get(&task_id).cloned() else {
+        let Some(input) = self
+            .responses
+            .get(&task_id)
+            .map(|response| response.input.clone())
+        else {
             return;
         };
         let response = input.read(cx).value().trim().to_string();
-        if response.is_empty() {
+        if response.is_empty() || !self.responding.insert(task_id) {
             return;
         }
+        cx.notify();
         let request = self.runner.update(cx, |runner, cx| {
             runner.send(RespondProviderTaskCmd::new(task_id, response), cx)
         });
-        cx.spawn_in(window, async move |_, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let result = request.await;
-            cx.update(|window, cx| match result {
-                Ok(_) => input.update(cx, |input, cx| input.set_value("", window, cx)),
-                Err(error) => {
-                    window.push_notification(Notification::error(error.user_message()), cx)
+            this.update_in(cx, |this, window, cx| {
+                this.responding.remove(&task_id);
+                match result {
+                    Ok(_) => input.update(cx, |input, cx| input.set_value("", window, cx)),
+                    Err(error) => {
+                        window.push_notification(Notification::error(error.user_message()), cx)
+                    }
                 }
+                cx.notify();
             })
             .ok();
         })
@@ -198,6 +231,7 @@ impl ProvidersSettings {
                 let runner = runner.clone();
                 row.child(
                     Button::new(SharedString::from(format!("provider-sign-in-{slug}")))
+                        .small()
                         .label("Sign in")
                         .disabled(busy)
                         .on_click(move |_, window, cx| {
@@ -209,6 +243,7 @@ impl ProvidersSettings {
                 let runner = runner.clone();
                 row.child(
                     Button::new(SharedString::from(format!("provider-update-{slug}")))
+                        .small()
                         .label("Update")
                         .disabled(busy)
                         .on_click(move |_, window, cx| {
@@ -321,6 +356,7 @@ impl ProvidersSettings {
         let task_id = task.id;
         let runner = self.runner.clone();
         let cancel = Button::new(SharedString::from(format!("provider-cancel-{}", task_id.0)))
+            .small()
             .label("Cancel")
             .on_click(move |_, window, cx| {
                 send(&runner, CancelProviderTask::new(task_id), window, cx)
@@ -329,23 +365,31 @@ impl ProvidersSettings {
             ProviderTaskKind::SignIn => "Signing in…",
             ProviderTaskKind::Update => "Updating…",
         };
-        let progress = h_flex()
-            .gap_2()
-            .items_center()
-            .child(Spinner::new())
-            .child(Label::new(working).text_color(cx.theme().muted_foreground));
+        // a waiting task is on the user, so it shows no progress
+        let progress = matches!(
+            task.status,
+            ProviderTaskStatus::Pending | ProviderTaskStatus::Running
+        )
+        .then(|| {
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(Spinner::new())
+                .child(Label::new(working).text_color(cx.theme().muted_foreground))
+        });
         let waiting_sign_in =
             task.kind == ProviderTaskKind::SignIn && task.status == ProviderTaskStatus::Waiting;
         if !waiting_sign_in {
             return v_flex()
                 .gap_2()
-                .child(progress)
+                .children(progress)
                 .child(h_flex().child(cancel))
                 .into_any_element();
         }
 
         let input = self.response_input(task, window, cx);
         let empty = input.read(cx).value().trim().is_empty();
+        let responding = self.responding.contains(&task_id);
         let codex = task.provider == Provider::Codex;
         let link = task
             .url
@@ -366,13 +410,17 @@ impl ProvidersSettings {
                     )
                 })
             })
-            .child(Input::new(&input).id(SharedString::from(format!(
-                "provider-response-{}",
-                task_id.0
-            ))));
+            .child(
+                Input::new(&input)
+                    .id(SharedString::from(format!(
+                        "provider-response-{}",
+                        task_id.0
+                    )))
+                    .disabled(responding),
+            );
         v_flex()
             .gap_2()
-            .child(progress)
+            .children(progress)
             .children(link.map(|link| h_flex().child(link)))
             .child(field)
             .child(
@@ -381,8 +429,9 @@ impl ProvidersSettings {
                     .child(
                         Button::new(SharedString::from(format!("provider-submit-{}", task_id.0)))
                             .primary()
+                            .small()
                             .label("Submit")
-                            .disabled(empty)
+                            .disabled(empty || responding)
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.submit(task_id, window, cx)
                             })),
@@ -693,8 +742,11 @@ mod tests {
             .respond(&cancel, 204, serde_json::Value::Null);
         push(&fixture, 43, &codex, cx);
         let text = shown(&fixture, cx);
+        assert!(
+            !text.iter().any(|t| t == "Signing in…"),
+            "a waiting sign-in is on the user: {text:?}"
+        );
         for expected in [
-            "Signing in…",
             "Open sign-in link",
             "Callback URL",
             "When the Codex callback page fails to load, copy the URL from the address bar.",
@@ -743,6 +795,43 @@ mod tests {
             );
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_running_sign_in_shows_progress(cx: &mut TestAppContext) {
+        let fixture = open_with(cx, snapshot("0.100.0"));
+        let running = task(protocol::Provider::Codex, ProviderTaskStatus::Running, None);
+        push(&fixture, 43, &running, cx);
+        let text = shown(&fixture, cx);
+        assert!(text.iter().any(|t| t == "Signing in…"), "{text:?}");
+    }
+
+    #[gpui_kit::test]
+    fn a_double_submit_sends_one_response(cx: &mut TestAppContext) {
+        let fixture = open_with(cx, snapshot("0.100.0"));
+        let codex = task(protocol::Provider::Codex, ProviderTaskStatus::Waiting, None);
+        let respond = format!("POST /api/provider-tasks/{}/respond", codex.id.0);
+        fixture
+            .daemon
+            .respond(&respond, 204, serde_json::Value::Null);
+        push(&fixture, 43, &codex, cx);
+        let submit = format!("provider-submit-{}", codex.id.0);
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.click(format!("provider-response-{}", codex.id.0), cx);
+            window.input("http://localhost:1455/auth/callback?code=abc", cx);
+            window.click(submit.clone(), cx);
+            window.render_frame(cx);
+            window.click(submit.clone(), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let sends = fixture
+            .daemon
+            .requests()
+            .into_iter()
+            .filter(|r| r.0 == respond)
+            .count();
+        assert_eq!(sends, 1);
     }
 
     #[gpui_kit::test]
