@@ -13,7 +13,7 @@ use providers::{ChecklistTurn, McpConfig, ProcessIdentity, Prompt, SessionConfig
 
 use crate::attachments;
 use crate::changes;
-use crate::checklist;
+use crate::checklist::{self, CloseReason};
 use crate::commands::WRITE_ATTEMPTS;
 use crate::git;
 use crate::jobs::{GenerateTitle, RunTurn, dispatch_held_turns};
@@ -390,12 +390,26 @@ async fn set_process_identity(
     Ok(())
 }
 
-/// Finishes a pending or running turn as failed; a finished or missing turn is left alone.
+/// Finishes a pending or running turn as failed, closing the checklist writer it opened and
+/// forgetting its provider process; a finished or missing turn is left alone.
 pub async fn fail(turn_id: TurnId, message: &str) -> laravel::Result<()> {
-    match Turn::find(turn_id.0).await? {
-        Some(turn) => threads::finish_turn(turn, failed(message)).await,
-        None => Ok(()),
+    let Some(turn) = Turn::find(turn_id.0).await? else {
+        return Ok(());
+    };
+    if !matches!(turn.status, TurnStatus::Pending | TurnStatus::Running) {
+        return Ok(());
     }
+    let thread = ThreadId(turn.thread_id);
+    Box::pin(db::transaction_with_attempts(
+        WRITE_ATTEMPTS,
+        async |_tx| match checklist::open_writer(&turn).await? {
+            Some(writer_id) => checklist::close(thread, &writer_id, CloseReason::Failed).await,
+            None => Ok(()),
+        },
+    ))
+    .await?;
+    set_process_identity(turn.id, None).await?;
+    threads::finish_turn(turn, failed(message)).await
 }
 
 /// Fails what a dead `queue:work` was running: its turns (after ending their provider process

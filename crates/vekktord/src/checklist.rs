@@ -434,6 +434,17 @@ pub async fn close(thread: ThreadId, writer_id: &str, reason: CloseReason) -> la
     Ok(())
 }
 
+/// The writer `turn` opened, while it still holds the thread's cursor.
+pub async fn open_writer(turn: &Turn) -> laravel::Result<Option<String>> {
+    let turn_id = turn.id.to_string();
+    Ok(header_row(turn.thread_id).await?.and_then(|header| {
+        let opened = header.opened_root?.0;
+        let cursor = header.cursor?.0;
+        (opened.turn_id == turn_id && cursor.writer_id == opened.writer_id)
+            .then_some(opened.writer_id)
+    }))
+}
+
 pub async fn view(
     thread: ThreadId,
 ) -> laravel::Result<Option<(Checklist, Vec<ChecklistTask>, Vec<ChecklistAgentRun>)>> {

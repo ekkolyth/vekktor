@@ -442,3 +442,40 @@ async fn codex_sample_replay_persists_the_projected_state(_app: Application) {
         ]
     );
 }
+
+#[laravel::test]
+async fn a_turn_failed_by_its_job_closes_its_writer_and_forgets_its_process(_app: Application) {
+    let (thread, mut turn) = claimed_turn().await;
+    let state = app::checklist::open(ThreadId(thread.id), TurnId(turn.id), "writer")
+        .await
+        .unwrap();
+    for update in tracker(&thread, &turn, state).take_updates() {
+        app::checklist::write(&update).await.unwrap();
+    }
+    update!(turn {
+        process_identity: Some(laravel::db::Json(providers::ProcessIdentity {
+            pgid: 4242,
+            started: "start".into(),
+        }))
+    })
+    .await
+    .unwrap();
+
+    app::turns::fail(TurnId(turn.id), "Failed to run turn.")
+        .await
+        .unwrap();
+
+    let saved = app::checklist::load(ThreadId(thread.id)).await.unwrap();
+    assert!(saved.cursor.is_none(), "the writer is closed");
+    assert!(
+        saved
+            .runs
+            .iter()
+            .all(|run| run.execution_state == ExecutionState::Failed),
+        "the turn's runs end failed: {:?}",
+        saved.runs
+    );
+    let turn = Turn::find(turn.id).await.unwrap().unwrap();
+    assert_eq!(turn.status, TurnStatus::Failed);
+    assert!(turn.process_identity.is_none());
+}
