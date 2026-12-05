@@ -213,6 +213,59 @@ async fn upload(
     serde_json::from_value(response.json()).expect("an Attachment body")
 }
 
+#[laravel::test(app = support::in_temp_home)]
+async fn an_upload_to_a_deleted_thread_is_refused(app: Application) -> laravel::Result<()> {
+    let token = support::token().await;
+    let now = laravel::now().timestamp();
+    let thread = laravel::model::create!(app::models::Thread {
+        title: "Gone",
+        provider: app::models::Provider::Claude,
+        model: "claude-sonnet-5-5",
+        created_at: now,
+        last_message_at: now,
+        deleted_at: Some(now),
+    })
+    .await?;
+    app.post(&format!(
+        "/api/attachments?thread_id={}&name=a.txt",
+        thread.id
+    ))
+    .client(&token)
+    .header("content-type", "text/plain")
+    .body(b"data".to_vec())
+    .await
+    .assert_not_found()
+    .assert_json(serde_json::json!({ "code": "not_found", "message": "Thread not found." }));
+    Ok(())
+}
+
+#[laravel::test(app = support::in_temp_home)]
+async fn an_upload_name_cannot_leave_the_threads_folder(app: Application) -> laravel::Result<()> {
+    let token = support::token().await;
+    let thread = ThreadId(laravel::str::Ulid::new());
+    let folder = app::git::runner_home()
+        .join("attachments")
+        .join(thread.0.to_string());
+    let long = "a".repeat(255);
+    for (name, expected) in [
+        ("..%2F..%2Fx", "x"),
+        ("..", "file"),
+        ("", "file"),
+        (long.as_str(), ""),
+    ] {
+        let staged = upload(&app, &token, thread, name).await;
+        let row = Attachment::find(staged.id.0).await?.unwrap();
+        let path = PathBuf::from(&row.storage_path);
+        assert_eq!(path.parent(), Some(folder.as_path()), "{name}");
+        let file_name = path.file_name().unwrap().to_str().unwrap();
+        assert!(file_name.len() <= 255, "{name}");
+        if !expected.is_empty() {
+            assert_eq!(file_name, format!("{}-{expected}", row.id), "{name}");
+        }
+    }
+    Ok(())
+}
+
 // The upload lands before the thread row exists, so `attachments.thread_id` has no foreign key.
 #[laravel::test(app = support::in_temp_home)]
 async fn sending_claims_staged_uploads(app: Application) -> laravel::Result<()> {
@@ -247,10 +300,13 @@ async fn expired_uploads_are_pruned_with_their_files(app: Application) -> larave
     let token = support::token().await;
     let staged = upload(&app, &token, ThreadId(laravel::str::Ulid::new()), "old.txt").await;
     let path = Attachment::find(staged.id.0).await?.unwrap().storage_path;
+    app.travel(laravel::time::ToSpan::minutes(30));
+    let fresh = upload(&app, &token, ThreadId(laravel::str::Ulid::new()), "new.txt").await;
 
-    app.travel(laravel::time::ToSpan::minutes(61));
+    app.travel(laravel::time::ToSpan::minutes(31));
     assert_eq!(app::attachments::prune_expired().await?, 1);
 
+    assert!(Attachment::find(fresh.id.0).await?.is_some());
     assert!(Attachment::find(staged.id.0).await?.is_none());
     assert!(!std::path::Path::new(&path).exists());
     assert!(
