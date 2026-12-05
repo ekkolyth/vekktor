@@ -1,8 +1,11 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/codex_app_server",
+    "crates/codex_schema_gen",
     "crates/protocol",
     "crates/sandbox",
+    "crates/test_stubs",
     "crates/vekktord",
 ]
 
@@ -12,21 +15,28 @@ publish = false
 
 [workspace.dependencies]
 anyhow = "1"
+codex_app_server = { path = "crates/codex_app_server" }
 futures = "0.3"
 hex = "0.4"
 jiff = { version = "1", features = ["serde"] }
 laravel-rust = { version = "0.2", features = ["database-sqlite"] }
+libc = "0.2"
 mimalloc = "0.1"
+prettyplease = "0.2"
 protocol = { path = "crates/protocol" }
 regex = "1"
 sandbox = { path = "crates/sandbox" }
+schemars = "0.8.22"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
+syn = { version = "2", features = ["full"] }
 tempfile = "3.27"
+test_stubs = { path = "crates/test_stubs" }
 thiserror = "2"
-tokio = { version = "1", features = ["fs", "io-util", "macros", "time"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "process", "rt", "sync", "time"] }
 tracing = "0.1"
+typify = "0.10.2"
 ulid = { version = "1", features = ["serde"] }
 
 [workspace.lints.rust]

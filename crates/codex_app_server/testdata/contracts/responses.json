@@ -1,0 +1,315 @@
+{
+  "initialize": {
+    "userAgent": "ekko-spike/0.172.0 (Debian 13.0.0; x86_64) xterm-256color (ekko-spike; 0.1.0)",
+    "codexHome": "/home/agent/.codex",
+    "platformFamily": "unix",
+    "platformOs": "linux"
+  },
+  "thread/start": {
+    "thread": {
+      "id": "01a2297f-e098-7830-a318-45151fe96024",
+      "environments": [
+        {
+          "environmentId": "local",
+          "cwd": "/home/agent/tmp/spike/repo",
+          "runtimeWorkspaceRoots": [
+            "/home/agent/tmp/spike/repo"
+          ]
+        }
+      ],
+      "extra": null,
+      "sessionId": "01a2297f-e098-7830-a318-45151fe96024",
+      "forkedFromId": null,
+      "attachedToThreadId": null,
+      "parentThreadId": null,
+      "preview": "",
+      "ephemeral": false,
+      "section": null,
+      "sectionEnteredAt": null,
+      "projectId": null,
+      "historyMode": "paginated",
+      "modelProvider": "openai",
+      "model": "gpt-6.2-sol",
+      "reasoningEffort": null,
+      "createdAt": 1795992576,
+      "updatedAt": 1795992576,
+      "recencyAt": 1795992576,
+      "status": {
+        "type": "idle"
+      },
+      "path": "/home/agent/.codex/sessions/2026/11/29/rollout-2026-11-29T17-49-36-01a2297f-e098-7830-a318-45151fe96024.jsonl",
+      "cwd": "/home/agent/tmp/spike/repo",
+      "cliVersion": "0.172.0",
+      "originator": "ekko-spike",
+      "source": "vscode",
+      "canAcceptDirectInput": true,
+      "threadSource": null,
+      "agentNickname": null,
+      "agentRole": null,
+      "gitInfo": null,
+      "name": null,
+      "daybreakEnabled": null,
+      "daybreakProgramPropagationEnrolled": false,
+      "turns": []
+    },
+    "model": "gpt-6.2-sol",
+    "modelProvider": "openai",
+    "serviceTier": null,
+    "disabledPluginIds": [],
+    "cwd": "/home/agent/tmp/spike/repo",
+    "runtimeWorkspaceRoots": [
+      "/home/agent/tmp/spike/repo"
+    ],
+    "instructionSources": [],
+    "approvalPolicy": "never",
+    "approvalsReviewer": "user",
+    "sandbox": {
+      "type": "dangerFullAccess"
+    },
+    "activePermissionProfile": null,
+    "reasoningEffort": null,
+    "multiAgentMode": "explicitRequestOnly"
+  },
+  "turn/start": {
+    "turn": {
+      "id": "01a2297f-e667-74f3-9ef2-a112cfe7fceb",
+      "rootTurnId": "01a2297f-e667-74f3-9ef2-a112cfe7fceb",
+      "items": [],
+      "itemsView": "notLoaded",
+      "status": "inProgress",
+      "error": null,
+      "startedAt": null,
+      "completedAt": null,
+      "durationMs": null
+    }
+  },
+  "turn/interrupt": {},
+  "thread/resume": {
+    "thread": {
+      "id": "01a2297f-c42b-70d3-8d30-3c2036f75ecb",
+      "environments": [
+        {
+          "environmentId": "local",
+          "cwd": "/home/agent/tmp/spike/repo",
+          "runtimeWorkspaceRoots": [
+            "/home/agent/tmp/spike/repo"
+          ]
+        }
+      ],
+      "extra": null,
+      "sessionId": "01a2297f-c42b-70d3-8d30-3c2036f75ecb",
+      "forkedFromId": null,
+      "attachedToThreadId": null,
+      "parentThreadId": null,
+      "preview": "list the files here, then create hello.txt containing hi",
+      "ephemeral": false,
+      "section": null,
+      "sectionEnteredAt": null,
+      "projectId": null,
+      "historyMode": "paginated",
+      "modelProvider": "openai",
+      "model": "gpt-6.2-sol",
+      "reasoningEffort": null,
+      "createdAt": 1795992569,
+      "updatedAt": 1795992575,
+      "recencyAt": 1795992569,
+      "status": {
+        "type": "idle"
+      },
+      "path": "/home/agent/.codex/sessions/2026/11/29/rollout-2026-11-29T17-49-29-01a2297f-c42b-70d3-8d30-3c2036f75ecb.jsonl",
+      "cwd": "/home/agent/tmp/spike/repo",
+      "cliVersion": "0.172.0",
+      "originator": "ekko-spike",
+      "source": "vscode",
+      "canAcceptDirectInput": true,
+      "threadSource": null,
+      "agentNickname": null,
+      "agentRole": null,
+      "gitInfo": null,
+      "name": null,
+      "daybreakEnabled": null,
+      "daybreakProgramPropagationEnrolled": false,
+      "turns": [
+        {
+          "id": "01a2297f-c687-7263-810a-f2d7e26bb494",
+          "rootTurnId": "01a2297f-c687-7263-810a-f2d7e26bb494",
+          "items": [
+            {
+              "type": "userMessage",
+              "id": "01a2297f-cd0d-7cb2-b220-b988fe5f6098",
+              "clientId": null,
+              "content": [
+                {
+                  "type": "text",
+                  "text": "list the files here, then create hello.txt containing hi",
+                  "text_elements": []
+                }
+              ],
+              "startedAtMs": 1795992571151,
+              "completedAtMs": 1795992571151
+            },
+            {
+              "type": "agentMessage",
+              "moderation": null,
+              "id": "msg_013f14feebf7bc56016b0cabfc6e7887d1b0d38af1c271d62f",
+              "text": "I’ll list the current directory, then create `hello.txt`.",
+              "phase": "commentary",
+              "memoryCitation": null,
+              "delivery": null,
+              "questions": null,
+              "startedAtMs": 1795992572460,
+              "completedAtMs": 1795992572929
+            },
+            {
+              "type": "commandExecution",
+              "id": "exec-b5a87a75-279d-4ec4-a051-57bfb2244dd1",
+              "pluginId": null,
+              "scriptPath": null,
+              "command": "/bin/bash -lc \"ls -A1\nprintf 'hi\\\\n' > hello.txt\ncat hello.txt\"",
+              "cwd": "/home/agent/tmp/spike/repo",
+              "processId": "5860",
+              "source": "unifiedExecStartup",
+              "status": "completed",
+              "commandActions": [
+                {
+                  "type": "unknown",
+                  "command": "ls -A1\nprintf 'hi\\n' > hello.txt\ncat hello.txt"
+                }
+              ],
+              "aggregatedOutput": ".git\nREADME.md\nhi\n",
+              "exitCode": 0,
+              "durationMs": 0,
+              "startedAtMs": 1795992573804,
+              "completedAtMs": 1795992573804
+            },
+            {
+              "type": "agentMessage",
+              "moderation": null,
+              "id": "msg_013f14feebf7bc56016b0cabff3e1c87d18faaf823f99dff27",
+              "text": "The directory contained `.git/` and `README.md`.\n\nCreated [hello.txt](/home/agent/tmp/spike/repo/hello.txt) containing `hi`.",
+              "phase": "final_answer",
+              "memoryCitation": null,
+              "delivery": null,
+              "questions": null,
+              "startedAtMs": 1795992575268,
+              "completedAtMs": 1795992575958
+            }
+          ],
+          "itemsView": "full",
+          "status": "completed",
+          "error": null,
+          "startedAt": 1795992569,
+          "completedAt": 1795992575,
+          "durationMs": 6503
+        }
+      ]
+    },
+    "model": "gpt-6.2-sol",
+    "modelProvider": "openai",
+    "serviceTier": null,
+    "disabledPluginIds": [],
+    "cwd": "/home/agent/tmp/spike/repo",
+    "runtimeWorkspaceRoots": [
+      "/home/agent/tmp/spike/repo"
+    ],
+    "instructionSources": [],
+    "approvalPolicy": "never",
+    "approvalsReviewer": "user",
+    "sandbox": {
+      "type": "dangerFullAccess"
+    },
+    "activePermissionProfile": null,
+    "reasoningEffort": null,
+    "collaborationMode": {
+      "mode": "default",
+      "settings": {
+        "model": "gpt-6.2-sol",
+        "reasoning_effort": null,
+        "developer_instructions": null
+      }
+    },
+    "multiAgentMode": "explicitRequestOnly",
+    "initialTurnsPage": null,
+    "turnsBackwardsCursor": "{\"requestedThreadId\":\"01a2297f-c42b-70d3-8d30-3c2036f75ecb\",\"rolloutOrdinal\":1,\"includeAnchor\":true,\"scope\":{\"kind\":\"turns\"}}",
+    "itemsBackwardsCursor": "{\"requestedThreadId\":\"01a2297f-c42b-70d3-8d30-3c2036f75ecb\",\"rolloutOrdinal\":20,\"includeAnchor\":true,\"scope\":{\"kind\":\"itemsByCreatedAtOrdinal\"}}"
+  },
+  "account/rateLimits/read": {
+    "ordinaryUsageAllowed": true,
+    "rateLimits": {
+      "limitId": "codex",
+      "limitName": null,
+      "normalModelSlug": null,
+      "primary": {
+        "usedPercent": 45,
+        "windowDurationMins": 10080,
+        "resetsAt": 1796405099
+      },
+      "secondary": null,
+      "credits": {
+        "hasCredits": false,
+        "unlimited": false,
+        "balance": "0"
+      },
+      "individualLimit": null,
+      "spendControlReached": false,
+      "planType": "prolite",
+      "rateLimitReachedType": null
+    },
+    "rateLimitsByLimitId": {
+      "codex": {
+        "limitId": "codex",
+        "limitName": null,
+        "normalModelSlug": null,
+        "primary": {
+          "usedPercent": 45,
+          "windowDurationMins": 10080,
+          "resetsAt": 1796405099
+        },
+        "secondary": null,
+        "credits": {
+          "hasCredits": false,
+          "unlimited": false,
+          "balance": "0"
+        },
+        "individualLimit": null,
+        "spendControlReached": false,
+        "planType": "prolite",
+        "rateLimitReachedType": null
+      }
+    },
+    "rateLimitResetCredits": {
+      "availableCount": 3,
+      "credits": [
+        {
+          "id": "RateLimitResetCredit_1",
+          "resetType": "codexRateLimits",
+          "status": "available",
+          "grantedAt": 1793572454,
+          "expiresAt": 1796164454,
+          "title": "Full reset",
+          "description": "Thanks for using Codex! You've been granted one free rate limit reset."
+        },
+        {
+          "id": "RateLimitResetCredit_2",
+          "resetType": "codexRateLimits",
+          "status": "available",
+          "grantedAt": 1794522554,
+          "expiresAt": 1797114554,
+          "title": "Full reset",
+          "description": "Thanks for using Codex! You've been granted one free rate limit reset."
+        },
+        {
+          "id": "RateLimitResetCredit_3",
+          "resetType": "codexRateLimits",
+          "status": "available",
+          "grantedAt": 1795672737,
+          "expiresAt": 1798264737,
+          "title": "Full reset",
+          "description": "Thanks for using Codex! You've been granted one free rate limit reset."
+        }
+      ]
+    },
+    "accountId": "00000000-0000-4000-8000-000000000000",
+    "rateLimitUpsell": null
+  }
+}
