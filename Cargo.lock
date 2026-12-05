@@ -2996,6 +2996,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "providers"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "claude_agent_sdk",
+ "futures",
+ "jiff 1.1.0",
+ "libc",
+ "protocol",
+ "sandbox",
+ "serde_json",
+ "tempfile",
+ "test_stubs",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "quote"
 version = "1.0.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"

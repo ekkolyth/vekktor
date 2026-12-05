@@ -5,6 +5,7 @@ members = [
     "crates/codex_app_server",
     "crates/codex_schema_gen",
     "crates/protocol",
+    "crates/providers",
     "crates/sandbox",
     "crates/test_stubs",
     "crates/vekktord",
@@ -16,6 +17,7 @@ publish = false
 
 [workspace.dependencies]
 anyhow = "1"
+base64 = "0.22"
 claude_agent_sdk = { path = "crates/claude_agent_sdk" }
 codex_app_server = { path = "crates/codex_app_server" }
 futures = "0.3"
@@ -26,6 +28,7 @@ libc = "0.2"
 mimalloc = "0.1"
 prettyplease = "0.2"
 protocol = { path = "crates/protocol" }
+providers = { path = "crates/providers" }
 rand = "0.9"
 regex = "1"
 sandbox = { path = "crates/sandbox" }
