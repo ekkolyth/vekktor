@@ -37,9 +37,9 @@ struct Inner {
     callbacks: Callbacks,
     next_request: AtomicU64,
     pid: AtomicU32,
-    /// The child's process group id. Set at spawn and never cleared, so the group can be killed
-    /// after the leader has exited and left descendants behind.
-    process_group: u32,
+    /// The child's process group id. Set at spawn and kept after the leader exits, so the group
+    /// can be killed when the leader has left descendants behind. Cleared by the first kill.
+    process_group: AtomicU32,
     kill: Notify,
     /// `Some(code)` once the child has been reaped; the code is `None` when a signal ended it.
     exit: watch::Receiver<Option<Option<i32>>>,
@@ -48,16 +48,20 @@ struct Inner {
 }
 
 impl Inner {
+    /// Sends SIGKILL to the group once. Later calls do nothing, because after the first kill
+    /// every member dies and the number is free for the kernel to reuse.
     fn kill_process_group(&self) {
-        if self.process_group == 0 {
+        let process_group = self.process_group.swap(0, Ordering::SeqCst);
+        if process_group == 0 {
             return;
         }
         // SAFETY: killpg only sends a signal. The group id is the child's pid because the child
         // was spawned with process_group(0). Linux keeps that number reserved while any member of
-        // the group is alive, so it cannot name an unrelated group; once every member is gone the
-        // call fails with ESRCH, which is ignored.
+        // the group is alive. Once every member is gone the number can be reused, so a kill that
+        // comes after the whole group has exited on its own can reach an unrelated group; that
+        // window lasts until pid wraparound. ESRCH, for a group with no members, is ignored.
         unsafe {
-            libc::killpg(self.process_group as libc::pid_t, libc::SIGKILL);
+            libc::killpg(process_group as libc::pid_t, libc::SIGKILL);
         }
     }
 
@@ -245,7 +249,7 @@ impl Query {
             callbacks,
             next_request: AtomicU64::new(0),
             pid: AtomicU32::new(process_group),
-            process_group,
+            process_group: AtomicU32::new(process_group),
             kill: Notify::new(),
             exit,
             stderr_task: tokio::sync::Mutex::new(None),
@@ -381,5 +385,46 @@ async fn read_frames(stdout: ChildStdout, inner: Arc<Inner>, messages: Messages)
     inner.fail_pending(code);
     if code != Some(0) {
         let _ = messages.unbounded_send(Err(Error::ProcessExited { code }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::PermissionMode;
+    use std::{ffi::OsString, path::PathBuf};
+
+    #[tokio::test]
+    async fn drop_after_close_does_not_signal_the_group_again() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/contracts");
+        let prefix: Vec<OsString> = vec![
+            format!("{dir}/turn.jsonl").into(),
+            format!("{dir}/interrupt.jsonl").into(),
+            "--hang".into(),
+        ];
+        let options = Options {
+            cli_path: test_stubs::bin_path("claude_replay_stub"),
+            cwd: std::env::temp_dir(),
+            model: None,
+            resume: None,
+            append_system_prompt: None,
+            mcp_config: None,
+            hooks: vec![],
+            can_use_tool: None,
+            env: vec![],
+            permission_mode: Some(PermissionMode::BypassPermissions),
+            forward_subagent_text: false,
+            max_buffer_size: 2 * 1024 * 1024,
+            stderr: None,
+            wrap: Some(Box::new(move |program: PathBuf, args: Vec<OsString>| {
+                (program, prefix.iter().cloned().chain(args).collect())
+            })),
+        };
+        let query = Query::start(options).await.unwrap();
+        let inner = Arc::clone(&query.inner);
+        assert_ne!(inner.process_group.load(Ordering::SeqCst), 0);
+        query.close().await;
+        // Drop has run by now; a group number still held here would be signalled by any later kill
+        assert_eq!(inner.process_group.load(Ordering::SeqCst), 0);
     }
 }

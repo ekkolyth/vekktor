@@ -49,24 +49,28 @@ struct Shared {
     pending: Pending,
     oversized_frame: AtomicBool,
     pid: AtomicU32,
-    /// The child's process group id. Set at spawn and never cleared, so the group can be killed
-    /// after the leader has exited and left descendants behind.
-    process_group: u32,
+    /// The child's process group id. Set at spawn and kept after the leader exits, so the group
+    /// can be killed when the leader has left descendants behind. Cleared by the first kill.
+    process_group: AtomicU32,
     kill: Notify,
     stderr_lines: Mutex<VecDeque<String>>,
 }
 
 impl Shared {
+    /// Sends SIGKILL to the group once. Later calls do nothing, because after the first kill
+    /// every member dies and the number is free for the kernel to reuse.
     fn kill_process_group(&self) {
-        if self.process_group == 0 {
+        let process_group = self.process_group.swap(0, Ordering::SeqCst);
+        if process_group == 0 {
             return;
         }
         // SAFETY: killpg only sends a signal. The group id is the child's pid because the child
         // was spawned with process_group(0). Linux keeps that number reserved while any member of
-        // the group is alive, so it cannot name an unrelated group; once every member is gone the
-        // call fails with ESRCH, which is ignored.
+        // the group is alive. Once every member is gone the number can be reused, so a kill that
+        // comes after the whole group has exited on its own can reach an unrelated group; that
+        // window lasts until pid wraparound. ESRCH, for a group with no members, is ignored.
         unsafe {
-            libc::killpg(self.process_group as libc::pid_t, libc::SIGKILL);
+            libc::killpg(process_group as libc::pid_t, libc::SIGKILL);
         }
     }
 }
@@ -119,7 +123,7 @@ impl CodexClient {
             pending: Mutex::new(Some(HashMap::new())),
             oversized_frame: AtomicBool::new(false),
             pid: AtomicU32::new(child.id().unwrap_or(0)),
-            process_group: child.id().unwrap_or(0),
+            process_group: AtomicU32::new(child.id().unwrap_or(0)),
             kill: Notify::new(),
             stderr_lines: Mutex::new(VecDeque::new()),
         });
@@ -435,5 +439,25 @@ async fn skip_rest_of_line(reader: &mut (impl AsyncBufRead + Unpin)) -> std::io:
         if newline.is_some() {
             return Ok(());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn drop_after_shutdown_does_not_signal_the_group_again() {
+        let command = sandbox::WrappedCommand {
+            program: "sleep".into(),
+            args: vec!["30".into()],
+            ..Default::default()
+        };
+        let client = CodexClient::spawn(&command, Path::new("."), &[]).unwrap();
+        let shared = Arc::clone(&client.shared);
+        assert_ne!(shared.process_group.load(Ordering::SeqCst), 0);
+        client.shutdown().await;
+        // Drop has run by now; a group number still held here would be signalled by any later kill
+        assert_eq!(shared.process_group.load(Ordering::SeqCst), 0);
     }
 }
