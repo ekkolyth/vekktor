@@ -121,7 +121,8 @@ async fn finish(worktree: Worktree) -> laravel::Result<Result<(), String>> {
 /// writable path refuses ("Device or resource busy").
 async fn remove_checkout(project: &Project, path: &str) -> Result<(), &'static str> {
     let repository = Path::new(&project.path);
-    let writable = [repository.join(".git"), PathBuf::from(path)];
+    let git_dir = git::common_dir(repository).await.map_err(|_| REFUSED)?;
+    let writable = [git_dir, PathBuf::from(path)];
     let status = git::git_sandboxed(
         Path::new(path),
         &["status", "--porcelain", "--ignore-submodules=none"],
@@ -285,7 +286,7 @@ async fn create_worktree(
     let message = |error: GitError| error.message;
     let branch = worktree.branch.as_str();
     let path_text = path.to_string_lossy();
-    let git_dir = repository.join(".git");
+    let git_dir = git::common_dir(repository).await.map_err(message)?;
     let fetch_writable = [git_dir.clone()];
     let add_writable = [git_dir, path.to_path_buf()];
     git::git_sandboxed(

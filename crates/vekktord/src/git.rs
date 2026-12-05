@@ -135,6 +135,17 @@ pub async fn git_with_timeout(
     succeeded(run(cwd, args, timeout_seconds, None).await?)
 }
 
+/// The repository's git folder, symlinks resolved. `<repository>/.git` can be a file pointing
+/// elsewhere (`clone --separate-git-dir`, a submodule), and a linked worktree shares its folder.
+pub async fn common_dir(repository: &Path) -> Result<PathBuf, GitError> {
+    let common = git(
+        repository,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )
+    .await?;
+    Ok(resolved(Path::new(common.trim())))
+}
+
 /// Runs git inside the sandbox with network access, able to write only to `writable` (the
 /// project's `.git`, the worktree being made) and the user's caches. The runner home is hidden.
 pub async fn git_sandboxed(

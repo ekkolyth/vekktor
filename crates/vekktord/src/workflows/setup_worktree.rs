@@ -153,11 +153,8 @@ async fn prepare(worktree_id: Ulid) -> laravel::Result<Prepared> {
 }
 
 /// Every path is resolved first: the sandbox refuses a path that runs through a symlink.
-fn setup_policy(project: &Project, worktree_path: &Path) -> sandbox::Policy {
-    let mut writable = vec![
-        git::resolved(worktree_path),
-        git::resolved(&Path::new(&project.path).join(".git")),
-    ];
+fn setup_policy(git_dir: PathBuf, worktree_path: &Path) -> sandbox::Policy {
+    let mut writable = vec![git::resolved(worktree_path), git_dir];
     writable.extend(git::user_cache_dirs());
     sandbox::Policy {
         writable,
@@ -172,12 +169,16 @@ async fn run_command(worktree_id: Ulid, command: String) -> laravel::Result<Comm
     let worktree = Worktree::find_or_fail(worktree_id).await?;
     let project = Project::find_or_fail(worktree.project_id).await?;
     let path: PathBuf = git::resolved(&worktrees::path_for(project.id, &worktree.folder));
+    let git_dir = match git::common_dir(Path::new(&project.path)).await {
+        Ok(git_dir) => git_dir,
+        Err(error) => return Ok(CommandOutcome::Failed(error.message)),
+    };
     let arguments = [OsString::from("-c"), OsString::from(command)];
     let wrapped = match sandbox::native().wrap(
         Path::new("/bin/sh"),
         &arguments,
         &path,
-        &setup_policy(&project, &path),
+        &setup_policy(git_dir, &path),
     ) {
         Ok(wrapped) => wrapped,
         Err(error) => return Ok(CommandOutcome::Failed(error.to_string())),

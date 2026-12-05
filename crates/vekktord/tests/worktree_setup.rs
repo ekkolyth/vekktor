@@ -498,3 +498,37 @@ async fn a_woken_run_on_a_recreated_checkout_runs_every_command_again(
         .assert_step_ran("command 1 attempt 1");
     Ok(())
 }
+
+#[laravel::test(app = support::in_temp_home)]
+async fn a_project_whose_git_folder_lives_elsewhere_gets_a_checkout(
+    _app: Application,
+) -> laravel::Result<()> {
+    let clone = support::git_repository().await;
+    let root = clone.parent().expect("fixture root").to_path_buf();
+    // `.git` here is a file naming the real git folder, which sits outside every path the
+    // sandbox would make writable on its own (the fixture root can be under the user's cache)
+    let git_dir = std::env::temp_dir().join(format!("vekktor-git-dir-{}", laravel::str::ulid()));
+    support::fixture_git(
+        &root,
+        &[
+            "clone",
+            &format!("--separate-git-dir={}", git_dir.display()),
+            "origin.git",
+            "linked",
+        ],
+    )
+    .await;
+    let repository = root.join("linked");
+    assert!(repository.join(".git").is_file());
+    let project = project(&repository.to_string_lossy(), vec![], vec![]).await?;
+    let _workflows = workflow::fake();
+    let worktree = db::transaction(async |_tx| worktrees::create(&project).await).await?;
+    let path = worktrees::path_for(project.id, &worktree.folder);
+
+    worktrees::ensure_checkout(&project, &worktree, &path)
+        .await
+        .expect("checkout created");
+
+    assert!(path.join("README.md").exists());
+    Ok(())
+}

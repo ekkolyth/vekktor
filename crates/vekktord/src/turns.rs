@@ -311,12 +311,8 @@ async fn session_config(
                 .as_deref()
                 .ok_or_else(|| laravel::Error::msg("The worktree has no checkout."))?;
             let cwd = git::resolved(Path::new(path));
-            let common = git::git(
-                &cwd,
-                &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-            )
-            .await?;
-            (cwd, Some(git::resolved(Path::new(common.trim()))))
+            let common = git::common_dir(&cwd).await?;
+            (cwd, Some(common))
         }
         None => {
             let chat = home.join("chats").join(thread.id.to_string());
