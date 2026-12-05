@@ -1,6 +1,11 @@
 use super::{normalize::CodexNormalizer, tasks::CodexTasks};
 use crate::{
-    ProviderEvent,
+    ChecklistTurn, ProviderEvent,
+    checklist::{
+        codex::CodexChecklist,
+        instructions::{MISSING_CHECKLIST_REMINDER, Reminder, checklist_context},
+        projection::Projection,
+    },
     messages::{
         CODEX_DIFFERENT_TURN_ID, CODEX_SUBAGENT_ATTACH_FAILED, FAILED_TO_RUN_TURN,
         codex_request_failed,
@@ -13,11 +18,12 @@ use codex_app_server::{
         servernotification::{ServerNotification, Thread},
     },
     params,
-    view::{self, Event},
+    view::{self, Event, Item},
 };
 use jiff::Timestamp;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
+use tracing::warn;
 
 /// What the turn asks its driver to send.
 pub(super) enum Action {
@@ -45,6 +51,7 @@ pub(super) struct Launch {
     /// the Codex thread to continue; `None` starts one
     pub resume: Option<String>,
     pub input: Vec<UserInput>,
+    pub checklist: Option<ChecklistTurn>,
 }
 
 enum Pending {
@@ -54,6 +61,29 @@ enum Pending {
     TurnInterrupt,
     /// a subagent's thread, resumed to read the turns it ran before we subscribed
     ChildResume(String),
+    Steer,
+}
+
+/// The turn's Checklist projection and what it needs to keep the model's context current.
+struct Wire {
+    tracker: CodexChecklist,
+    turn_id: String,
+    reminder: Reminder,
+    native_turn_accepted: bool,
+    early_delegation: bool,
+    /// native turns that are compacting their context
+    compacting: HashSet<String>,
+    /// counts the compactions; the context is stale after each
+    context_version: u64,
+    refused_context_version: Option<u64>,
+    context_dirty: bool,
+    steering: Option<Steering>,
+}
+
+struct Steering {
+    expected_turn_id: String,
+    /// the context version the steer carries; `None` for a reminder
+    context_version: Option<u64>,
 }
 
 /// One Codex turn from handshake to end, as a state machine: the driver feeds it replies and
@@ -78,10 +108,23 @@ pub(super) struct CodexTurn {
     /// the events that end the turn: `UsageLimit` when there is one, then the end event
     terminal: Option<Vec<ProviderEvent>>,
     finished: bool,
+    wire: Option<Wire>,
 }
 
 impl CodexTurn {
-    pub fn new(launch: Launch, usage_resets_at: Option<Timestamp>) -> Self {
+    pub fn new(mut launch: Launch, usage_resets_at: Option<Timestamp>) -> Self {
+        let wire = launch.checklist.take().map(|checklist| Wire {
+            tracker: CodexChecklist::new(Projection::new(&checklist, protocol::Provider::Codex)),
+            turn_id: checklist.turn_id,
+            reminder: Reminder::default(),
+            native_turn_accepted: false,
+            early_delegation: false,
+            compacting: HashSet::new(),
+            context_version: 0,
+            refused_context_version: None,
+            context_dirty: false,
+            steering: None,
+        });
         let mut normalizer = CodexNormalizer::root();
         normalizer.set_usage_resets_at(usage_resets_at);
         Self {
@@ -102,6 +145,7 @@ impl CodexTurn {
             request_failure: None,
             terminal: None,
             finished: false,
+            wire,
         }
     }
 
@@ -119,6 +163,10 @@ impl CodexTurn {
 
     pub fn start(&mut self) -> Output {
         let mut out = Output::default();
+        if let Some(wire) = &mut self.wire {
+            wire.tracker.begin_root(&wire.turn_id);
+            wire.reminder.reset(&wire.turn_id);
+        }
         self.request(
             &mut out,
             "initialize",
@@ -137,6 +185,7 @@ impl CodexTurn {
             self.handle_reply(pending, reply, now, &mut out);
         }
         self.settle(&mut out, now);
+        self.flush_checklist(&mut out);
         out
     }
 
@@ -148,6 +197,7 @@ impl CodexTurn {
         self.route(frame, now, &mut out);
         self.subscribe(&mut out);
         self.settle(&mut out, now);
+        self.flush_checklist(&mut out);
         out
     }
 
@@ -159,6 +209,9 @@ impl CodexTurn {
             return out;
         }
         self.interrupt_requested = true;
+        if let Some(wire) = &mut self.wire {
+            wire.tracker.interrupt();
+        }
         if self.request_failure.is_none() && self.terminal.is_none() {
             if self.tasks.active() || self.awaiting_parent() || self.tasks.has_children() {
                 self.terminal = Some(vec![ProviderEvent::Interrupted]);
@@ -167,6 +220,7 @@ impl CodexTurn {
             }
         }
         self.settle(&mut out, now);
+        self.flush_checklist(&mut out);
         out
     }
 
@@ -177,12 +231,94 @@ impl CodexTurn {
             self.terminal
                 .get_or_insert_with(|| vec![ProviderEvent::Failed(message)]);
             self.settle(&mut out, now);
+            self.flush_checklist(&mut out);
         }
         out
     }
 
     fn awaiting_parent(&self) -> bool {
         self.turn_id.is_none() && (self.parent_idle || self.continuation_starting)
+    }
+
+    /// Puts the Checklist updates the projection produced ahead of the frame's other events.
+    fn flush_checklist(&mut self, out: &mut Output) {
+        let Some(wire) = &mut self.wire else {
+            return;
+        };
+        let updates = wire
+            .tracker
+            .take_updates()
+            .into_iter()
+            .map(ProviderEvent::Checklist);
+        out.events.splice(0..0, updates);
+    }
+
+    /// Sends the model text into the running native turn; false when that is not possible now.
+    fn steer(&mut self, out: &mut Output, text: String, context_version: Option<u64>) -> bool {
+        let (Some(thread_id), Some(turn_id)) = (self.thread_id.clone(), self.turn_id.clone())
+        else {
+            return false;
+        };
+        let blocked =
+            self.interrupt_requested || self.request_failure.is_some() || self.terminal.is_some();
+        let Some(wire) = &mut self.wire else {
+            return false;
+        };
+        if blocked
+            || !wire.native_turn_accepted
+            || !wire.compacting.is_empty()
+            || wire.steering.is_some()
+        {
+            return false;
+        }
+        wire.steering = Some(Steering {
+            expected_turn_id: turn_id.clone(),
+            context_version,
+        });
+        self.request(
+            out,
+            "turn/steer",
+            Pending::Steer,
+            to_value(params::turn_steer(thread_id, turn_id, text)),
+        );
+        true
+    }
+
+    /// Re-sends the Checklist after a compaction dropped it from the model's context.
+    fn deliver_context(&mut self, out: &mut Output) {
+        let Some(wire) = &self.wire else {
+            return;
+        };
+        if !wire.context_dirty || wire.refused_context_version == Some(wire.context_version) {
+            return;
+        }
+        let version = wire.context_version;
+        let context = checklist_context(wire.tracker.state());
+        if !context.is_empty() {
+            self.steer(out, context, Some(version));
+        }
+    }
+
+    /// Reminds the model once per turn to create a Checklist when it delegates without one.
+    fn observe_delegation(&mut self, out: &mut Output) {
+        let (blocked, thread_id) = (
+            self.interrupt_requested || self.request_failure.is_some(),
+            self.thread_id.clone().unwrap_or_default(),
+        );
+        let Some(wire) = &mut self.wire else {
+            return;
+        };
+        if !wire.native_turn_accepted {
+            wire.early_delegation = true;
+            return;
+        }
+        if blocked || wire.tracker.state().checklist.is_some() || !wire.reminder.take(&wire.turn_id)
+        {
+            return;
+        }
+        if !self.steer(out, MISSING_CHECKLIST_REMINDER.to_owned(), None) {
+            warn!(thread_id, "failed to send Checklist reminder");
+        }
     }
 
     fn request(&mut self, out: &mut Output, method: &'static str, pending: Pending, params: Value) {
@@ -214,6 +350,11 @@ impl CodexTurn {
 
     fn bind_turn(&mut self, turn_id: &str, out: &mut Output) {
         self.turn_id = Some(turn_id.to_owned());
+        if let Some(wire) = &mut self.wire
+            && wire.native_turn_accepted
+        {
+            wire.tracker.follow_root(&wire.turn_id, turn_id);
+        }
         self.send_interrupt(out);
     }
 
@@ -285,6 +426,10 @@ impl CodexTurn {
             }
             return;
         }
+        if let Pending::Steer = pending {
+            self.steer_reply(reply, out);
+            return;
+        }
         let value = match reply {
             Ok(value) => value,
             Err(error) => {
@@ -338,7 +483,13 @@ impl CodexTurn {
                     return;
                 }
                 self.turn_start_pending = true;
-                let input = std::mem::take(&mut self.launch.input);
+                let mut input = std::mem::take(&mut self.launch.input);
+                if let Some(wire) = &self.wire {
+                    let context = checklist_context(wire.tracker.state());
+                    if !context.is_empty() {
+                        input.push(params::text(context));
+                    }
+                }
                 self.request(
                     out,
                     "turn/start",
@@ -359,12 +510,69 @@ impl CodexTurn {
                         self.request_failure = Some(CODEX_DIFFERENT_TURN_ID.to_owned());
                         return;
                     }
+                    let first = self
+                        .wire
+                        .as_ref()
+                        .is_some_and(|wire| !wire.native_turn_accepted);
+                    if first
+                        && let (Some(wire), Some(thread_id)) = (&mut self.wire, &self.thread_id)
+                    {
+                        wire.tracker.attach_root(&wire.turn_id, thread_id, turn_id);
+                    }
+                    if let Some(wire) = &mut self.wire {
+                        wire.native_turn_accepted = true;
+                    }
                     self.bind_turn(turn_id, out);
+                    if let Some(wire) = &mut self.wire {
+                        // only the first native turn carried the context in its input
+                        if first && wire.context_version == 0 {
+                            wire.context_dirty = false;
+                        }
+                        if wire.early_delegation {
+                            wire.early_delegation = false;
+                            self.observe_delegation(out);
+                        }
+                    }
+                    let resend = self
+                        .wire
+                        .as_ref()
+                        .is_some_and(|wire| !first || wire.context_version > 0);
+                    if resend {
+                        self.deliver_context(out);
+                    }
                 }
                 self.continuation_starting = false;
                 self.continue_parent(out);
             }
-            Pending::TurnInterrupt | Pending::ChildResume(_) => {}
+            Pending::TurnInterrupt | Pending::ChildResume(_) | Pending::Steer => {}
+        }
+    }
+
+    fn steer_reply(&mut self, reply: Result<Value, RpcError>, out: &mut Output) {
+        let thread_id = self.thread_id.clone().unwrap_or_default();
+        let Some(wire) = &mut self.wire else {
+            return;
+        };
+        let Some(sent) = wire.steering.take() else {
+            return;
+        };
+        if self.interrupt_requested {
+            return;
+        }
+        let accepted = reply
+            .as_ref()
+            .is_ok_and(|value| value["turnId"].as_str() == Some(sent.expected_turn_id.as_str()));
+        if !accepted {
+            wire.refused_context_version = sent.context_version;
+            warn!(thread_id, "Checklist steer refused");
+        } else if sent.context_version == Some(wire.context_version) {
+            wire.context_dirty = false;
+        }
+        if sent
+            .context_version
+            .is_some_and(|version| version != wire.context_version)
+        {
+            self.deliver_context(out);
         }
     }
 
@@ -374,9 +582,15 @@ impl CodexTurn {
             return;
         }
         let Some(root) = self.thread_id.clone() else {
+            if let Some(wire) = &mut self.wire {
+                wire.tracker.accept(frame);
+            }
             return;
         };
         if view::thread_id(frame) != Some(root.as_str()) {
+            if let Some(wire) = &mut self.wire {
+                wire.tracker.accept(frame);
+            }
             let idle = self.awaiting_parent();
             let events = self.tasks.apply(&root, frame, idle, false, now);
             if !events.is_empty() {
@@ -385,7 +599,11 @@ impl CodexTurn {
             }
             return;
         }
-        if !matches!(view::event(frame), Event::ThreadStarted(_)) {
+        if matches!(view::event(frame), Event::ThreadStarted(_)) {
+            if let Some(wire) = &mut self.wire {
+                wire.tracker.accept(frame);
+            }
+        } else {
             let Some(frame_turn) = view::turn_id(frame) else {
                 return;
             };
@@ -402,6 +620,8 @@ impl CodexTurn {
             {
                 self.bind_turn(frame_turn, out);
             }
+            // the Checklist sees the frame after a follow-up turn is bound to its root
+            self.observe_compaction(frame, frame_turn, out);
             if self.old_turns.contains(frame_turn) || self.turn_id.as_deref() != Some(frame_turn) {
                 return;
             }
@@ -409,6 +629,11 @@ impl CodexTurn {
         let idle = self.awaiting_parent();
         out.events
             .extend(self.tasks.collaboration(&root, frame, idle, now));
+        if let Event::ItemCompleted(params) = view::event(frame)
+            && delegates(&params.item, &root)
+        {
+            self.observe_delegation(out);
+        }
         match view::event(frame) {
             Event::Error(params) if !params.will_retry => {
                 let (events, end) = split_end(self.normalizer.apply(frame, false, now));
@@ -437,6 +662,36 @@ impl CodexTurn {
         }
     }
 
+    fn observe_compaction(
+        &mut self,
+        frame: &ServerNotification,
+        frame_turn: &str,
+        out: &mut Output,
+    ) {
+        let Some(wire) = &mut self.wire else {
+            return;
+        };
+        wire.tracker.accept(frame);
+        let compaction_item = match view::event(frame) {
+            Event::ItemStarted(params) => Some(&params.item),
+            Event::ItemCompleted(params) => Some(&params.item),
+            _ => None,
+        };
+        if compaction_item
+            .is_some_and(|item| matches!(view::item(item), Item::ContextCompaction { .. }))
+        {
+            wire.compacting.insert(frame_turn.to_owned());
+            wire.context_version += 1;
+            wire.context_dirty = true;
+        }
+        if let Event::TurnCompleted(_) = view::event(frame)
+            && wire.compacting.remove(frame_turn)
+            && self.turn_id.as_deref() != Some(frame_turn)
+        {
+            self.deliver_context(out);
+        }
+    }
+
     /// Announces whether the parent waits on subagents, or ends the turn once something decided it.
     fn settle(&mut self, out: &mut Output, now: Timestamp) {
         let end = self
@@ -445,6 +700,9 @@ impl CodexTurn {
             .map(|message| vec![ProviderEvent::Failed(message)])
             .or_else(|| self.terminal.take());
         if let Some(end) = end {
+            if let Some(wire) = &mut self.wire {
+                wire.tracker.end_root(&wire.turn_id);
+            }
             let last = end.last().expect("an end holds its end event");
             out.events.extend(self.tasks.terminate(last, now));
             out.events.extend(end);
@@ -456,6 +714,33 @@ impl CodexTurn {
             self.waiting_announced = waiting;
             out.events.push(ProviderEvent::WaitingOnTasks(waiting));
         }
+    }
+}
+
+/// The parent started or finished spawning subagents.
+fn delegates(
+    item: &codex_app_server::generated::servernotification::ThreadItem,
+    root: &str,
+) -> bool {
+    match view::item(item) {
+        Item::SubAgentActivity { kind, .. } => matches!(
+            kind,
+            codex_app_server::generated::servernotification::SubAgentActivityKind::Started
+        ),
+        Item::CollabAgentToolCall {
+            tool,
+            status,
+            sender_thread_id,
+            receiver_thread_ids,
+            ..
+        } => {
+            *tool == codex_app_server::generated::servernotification::CollabAgentTool::SpawnAgent
+                && *status
+                    == codex_app_server::generated::servernotification::CollabAgentToolCallStatus::Completed
+                && sender_thread_id == root
+                && !receiver_thread_ids.is_empty()
+        }
+        _ => false,
     }
 }
 
@@ -528,6 +813,7 @@ mod tests {
                 instructions: None,
                 resume: None,
                 input: Vec::new(),
+                checklist: None,
             },
             None,
         );

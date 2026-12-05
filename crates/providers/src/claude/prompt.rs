@@ -19,6 +19,7 @@ const MAX_MESSAGE_BYTES: usize = MAX_IMAGES_BASE64_BYTES + 1024 * 1024;
 pub(super) fn user_message(
     prompt: &Prompt,
     skills: &[SkillRef],
+    checklist_context: &str,
 ) -> Result<UserMessage, &'static str> {
     let mut blocks: Vec<Value> = Vec::new();
     match plan_claude_dispatch(&prompt.text, skills) {
@@ -28,8 +29,13 @@ pub(super) fn user_message(
             }
             blocks.push(text_block(&plan.command_text));
         }
-        None if !prompt.images.is_empty() => blocks.push(text_block(&prompt.text)),
+        None if !prompt.images.is_empty() || !checklist_context.is_empty() => {
+            blocks.push(text_block(&prompt.text));
+        }
         None => return Ok(UserMessage::text(prompt.text.clone())),
+    }
+    if !checklist_context.is_empty() {
+        blocks.insert(0, text_block(checklist_context));
     }
 
     let mut encoded_bytes = 0;
@@ -95,19 +101,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let png = dir.path().join("a.PNG");
         std::fs::write(&png, [1, 2, 3]).unwrap();
-        assert!(user_message(&image_prompt(&png), &[]).is_ok());
+        assert!(user_message(&image_prompt(&png), &[], "").is_ok());
 
         let bmp = dir.path().join("a.bmp");
         std::fs::write(&bmp, [1]).unwrap();
         assert_eq!(
-            user_message(&image_prompt(&bmp), &[]).err(),
+            user_message(&image_prompt(&bmp), &[], "").err(),
             Some(UNSUPPORTED_IMAGE_MIME)
         );
 
         let big = dir.path().join("big.jpg");
         std::fs::write(&big, vec![0; MAX_IMAGE_BYTES + 1]).unwrap();
         assert_eq!(
-            user_message(&image_prompt(&big), &[]).err(),
+            user_message(&image_prompt(&big), &[], "").err(),
             Some(IMAGE_INPUT_TOO_LARGE)
         );
     }

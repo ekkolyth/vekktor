@@ -1,6 +1,7 @@
 use futures::{future::BoxFuture, stream::BoxStream};
 use std::{path::PathBuf, sync::Arc};
 
+pub mod checklist;
 pub mod claude;
 pub mod codex;
 pub mod fake;
@@ -11,6 +12,8 @@ mod registry;
 pub mod skills;
 mod snapshot;
 
+pub use checklist::ChecklistTurn;
+pub use protocol::checklist::ChecklistUpdate;
 pub use protocol::process::ProcessIdentity;
 pub use registry::{SessionKey, SessionLease, SessionRegistry};
 
@@ -36,6 +39,7 @@ pub struct Prompt {
     pub text: String,
     pub images: Vec<PathBuf>,
     pub files: Vec<PathBuf>,
+    pub checklist: Option<ChecklistTurn>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -56,6 +60,8 @@ pub enum ProviderEvent {
         output: Option<String>,
     },
     TaskUpdated(TaskUpdate),
+    /// a change to the thread's checklist; the daemon numbers and stores it
+    Checklist(ChecklistUpdate),
     /// always immediately followed by `Failed`
     UsageLimit {
         resets_at: Option<protocol::Timestamp>,

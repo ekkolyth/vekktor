@@ -132,6 +132,7 @@ pub struct SystemInit {
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct TaskStarted {
     pub task_id: String,
+    pub session_id: Option<String>,
     pub run_id: Option<String>,
     pub task_type: Option<String>,
     pub tool_use_id: Option<String>,
@@ -167,6 +168,7 @@ pub struct TaskUsage {
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct TaskNotification {
     pub task_id: String,
+    pub session_id: Option<String>,
     pub run_id: Option<String>,
     pub status: String,
     pub summary: Option<String>,
@@ -179,6 +181,7 @@ pub struct TaskNotification {
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct TaskUpdated {
     pub task_id: String,
+    pub session_id: Option<String>,
     pub run_id: Option<String>,
     pub patch: TaskPatch,
     pub timestamp: Option<String>,

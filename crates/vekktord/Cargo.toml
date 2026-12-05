@@ -21,6 +21,7 @@ futures.workspace = true
 hex.workspace = true
 laravel-rust.workspace = true
 mimalloc.workspace = true
+providers.workspace = true
 protocol.workspace = true
 regex.workspace = true
 sandbox.workspace = true
@@ -30,3 +31,6 @@ sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+codex_app_server.workspace = true

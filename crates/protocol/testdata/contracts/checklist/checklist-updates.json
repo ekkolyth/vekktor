@@ -1,0 +1,306 @@
+{
+    "nativeRuntimeVersions": {
+        "codex": "0.172.0",
+        "claudeCode": "2.1.333",
+        "claudeAgentSdk": "0.3.333"
+    },
+    "attachRoot": {
+        "version": 1,
+        "threadId": "thread",
+        "writerId": "edb3c466-5073-4692-a913-2583156cf6cd",
+        "sequence": 1,
+        "sourceRunId": "turn",
+        "change": {
+            "type": "attachRoot",
+            "run": {
+                "id": "turn",
+                "agentId": "root",
+                "checklistId": "checklist",
+                "provider": "codex",
+                "parentAgentId": null,
+                "assignedTaskId": null,
+                "executionState": "running"
+            },
+            "agent": {
+                "key": {
+                    "provider": "codex",
+                    "rootSessionId": "session",
+                    "nativeAgentId": "session"
+                },
+                "agentId": "root",
+                "parentAgentId": null,
+                "agentPath": null,
+                "kind": "root",
+                "forwardedParentToolUseIds": []
+            },
+            "attempt": {
+                "runId": "turn",
+                "key": {
+                    "provider": "codex",
+                    "rootSessionId": "session",
+                    "threadId": "session",
+                    "nativeTurnId": "native-turn"
+                },
+                "writerId": "edb3c466-5073-4692-a913-2583156cf6cd",
+                "originTurnId": "turn",
+                "launchingRunId": null,
+                "launchId": null
+            }
+        }
+    },
+    "tasks": {
+        "version": 1,
+        "threadId": "thread",
+        "writerId": "edb3c466-5073-4692-a913-2583156cf6cd",
+        "sequence": 2,
+        "sourceRunId": "turn",
+        "change": {
+            "type": "tasks",
+            "tasks": [
+                {
+                    "id": "a",
+                    "checklistId": "checklist",
+                    "parentTaskId": null,
+                    "ownerAgentId": "root",
+                    "title": "Task a",
+                    "position": 0,
+                    "status": "pending",
+                    "statusExplanation": null
+                },
+                {
+                    "id": "b",
+                    "checklistId": "checklist",
+                    "parentTaskId": "a",
+                    "ownerAgentId": "root",
+                    "title": "Task b",
+                    "position": 0,
+                    "status": "pending",
+                    "statusExplanation": null
+                }
+            ],
+            "bindings": [],
+            "nativeOperation": {
+                "provider": "codex",
+                "threadId": "session",
+                "nativeTurnId": "native-turn"
+            }
+        }
+    },
+    "unknownVersion": {
+        "version": 2,
+        "threadId": "thread",
+        "writerId": "edb3c466-5073-4692-a913-2583156cf6cd",
+        "sequence": 2,
+        "sourceRunId": "turn",
+        "change": {
+            "type": "tasks",
+            "tasks": [
+                {
+                    "id": "a",
+                    "checklistId": "checklist",
+                    "parentTaskId": null,
+                    "ownerAgentId": "root",
+                    "title": "Task a",
+                    "position": 0,
+                    "status": "pending",
+                    "statusExplanation": null
+                },
+                {
+                    "id": "b",
+                    "checklistId": "checklist",
+                    "parentTaskId": "a",
+                    "ownerAgentId": "root",
+                    "title": "Task b",
+                    "position": 0,
+                    "status": "pending",
+                    "statusExplanation": null
+                }
+            ],
+            "bindings": [],
+            "nativeOperation": {
+                "provider": "codex",
+                "threadId": "session",
+                "nativeTurnId": "native-turn"
+            }
+        }
+    },
+    "malformedChange": {
+        "version": 1,
+        "threadId": "thread",
+        "writerId": "edb3c466-5073-4692-a913-2583156cf6cd",
+        "sequence": 2,
+        "sourceRunId": "turn",
+        "change": {
+            "type": "tasks",
+            "tasks": [
+                {
+                    "id": "a",
+                    "checklistId": "checklist",
+                    "parentTaskId": null,
+                    "ownerAgentId": "root",
+                    "title": "Task a",
+                    "position": 0,
+                    "status": "pending",
+                    "statusExplanation": null
+                },
+                {
+                    "id": "b",
+                    "checklistId": "checklist",
+                    "parentTaskId": "a",
+                    "ownerAgentId": "root",
+                    "title": "Task b",
+                    "position": 0,
+                    "status": "pending",
+                    "statusExplanation": null
+                }
+            ],
+            "bindings": [],
+            "nativeOperation": {
+                "provider": "codex",
+                "threadId": "session",
+                "nativeTurnId": "native-turn"
+            },
+            "runId": "turn"
+        }
+    },
+    "registerWorker": {
+        "version": 1,
+        "threadId": "thread",
+        "writerId": "edb3c466-5073-4692-a913-2583156cf6cd",
+        "sequence": 3,
+        "sourceRunId": "turn",
+        "change": {
+            "type": "registerWorker",
+            "run": {
+                "id": "worker:721fb61c08fb305d8df90723b0f9b4b054f9a797517cd9d927edb9bc4968ca7b",
+                "agentId": "child",
+                "checklistId": "checklist",
+                "provider": "codex",
+                "parentAgentId": "root",
+                "assignedTaskId": null,
+                "executionState": "pending"
+            },
+            "agent": {
+                "key": {
+                    "provider": "codex",
+                    "rootSessionId": "session",
+                    "nativeAgentId": "child-session"
+                },
+                "agentId": "child",
+                "parentAgentId": "root",
+                "agentPath": "/root/child",
+                "kind": "worker",
+                "forwardedParentToolUseIds": []
+            },
+            "attempt": {
+                "runId": "worker:721fb61c08fb305d8df90723b0f9b4b054f9a797517cd9d927edb9bc4968ca7b",
+                "key": null,
+                "writerId": "edb3c466-5073-4692-a913-2583156cf6cd",
+                "originTurnId": "turn",
+                "launchingRunId": "turn",
+                "launchId": "launch"
+            }
+        }
+    },
+    "bindWorkerAttempt": {
+        "version": 1,
+        "threadId": "thread",
+        "writerId": "edb3c466-5073-4692-a913-2583156cf6cd",
+        "sequence": 4,
+        "sourceRunId": "turn",
+        "change": {
+            "type": "bindWorkerAttempt",
+            "runId": "worker:721fb61c08fb305d8df90723b0f9b4b054f9a797517cd9d927edb9bc4968ca7b",
+            "key": {
+                "provider": "codex",
+                "rootSessionId": "session",
+                "threadId": "child-session",
+                "nativeTurnId": "child-turn"
+            }
+        }
+    },
+    "assignWorker": {
+        "version": 1,
+        "threadId": "thread",
+        "writerId": "edb3c466-5073-4692-a913-2583156cf6cd",
+        "sequence": 5,
+        "sourceRunId": "turn",
+        "change": {
+            "type": "assignWorker",
+            "runId": "worker:721fb61c08fb305d8df90723b0f9b4b054f9a797517cd9d927edb9bc4968ca7b",
+            "taskId": "a",
+            "initialTasks": [],
+            "bindings": []
+        }
+    },
+    "execution": {
+        "version": 1,
+        "threadId": "thread",
+        "writerId": "edb3c466-5073-4692-a913-2583156cf6cd",
+        "sequence": 6,
+        "sourceRunId": "worker:721fb61c08fb305d8df90723b0f9b4b054f9a797517cd9d927edb9bc4968ca7b",
+        "change": {
+            "type": "execution",
+            "runId": "worker:721fb61c08fb305d8df90723b0f9b4b054f9a797517cd9d927edb9bc4968ca7b",
+            "executionState": "running"
+        }
+    },
+    "waitingForUser": {
+        "version": 1,
+        "threadId": "thread",
+        "writerId": "edb3c466-5073-4692-a913-2583156cf6cd",
+        "sequence": 3,
+        "sourceRunId": "turn",
+        "change": {
+            "type": "tasks",
+            "tasks": [
+                {
+                    "id": "a",
+                    "checklistId": "checklist",
+                    "parentTaskId": null,
+                    "ownerAgentId": "root",
+                    "title": "Task a",
+                    "position": 0,
+                    "status": "blocked",
+                    "statusExplanation": "Choose a behavior",
+                    "blockedOn": "user_input"
+                }
+            ],
+            "bindings": [],
+            "nativeOperation": {
+                "provider": "codex",
+                "threadId": "session",
+                "nativeTurnId": "native-turn"
+            }
+        }
+    },
+    "invalidWaitingForUser": {
+        "version": 1,
+        "threadId": "thread",
+        "writerId": "edb3c466-5073-4692-a913-2583156cf6cd",
+        "sequence": 3,
+        "sourceRunId": "turn",
+        "change": {
+            "type": "tasks",
+            "tasks": [
+                {
+                    "id": "a",
+                    "checklistId": "checklist",
+                    "parentTaskId": null,
+                    "ownerAgentId": "root",
+                    "title": "Task a",
+                    "position": 0,
+                    "status": "pending",
+                    "statusExplanation": "Choose a behavior",
+                    "blockedOn": "user_input"
+                }
+            ],
+            "bindings": [],
+            "nativeOperation": {
+                "provider": "codex",
+                "threadId": "session",
+                "nativeTurnId": "native-turn"
+            }
+        }
+    }
+}

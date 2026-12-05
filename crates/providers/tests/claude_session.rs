@@ -365,3 +365,66 @@ async fn usage_limit_stays_adjacent_to_failed_while_subagents_run() {
     );
     session.close().await;
 }
+
+#[tokio::test]
+async fn the_checklist_context_leads_the_prompt_and_the_hooks_register() {
+    let samples: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../protocol/testdata/contracts/checklist/checklist-state.json"
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    let state: protocol::checklist::ChecklistState =
+        serde_json::from_value(samples["active"].clone()).unwrap();
+    let context = providers::checklist::instructions::checklist_context(&state);
+    assert!(!context.is_empty());
+    let report = tempfile::NamedTempFile::new().unwrap();
+    let mut session = provider(Duration::from_secs(900))
+        .open(config(files(
+            &format!("{DIR}/turn.jsonl"),
+            &format!("{DIR}/interrupt.jsonl"),
+            report.path(),
+            &[],
+        )))
+        .await
+        .unwrap();
+    let _: Vec<_> = session
+        .send(Prompt {
+            text: "list files".into(),
+            checklist: Some(providers::ChecklistTurn {
+                turn_id: "turn-1".into(),
+                writer_id: "writer-1".into(),
+                thread_id: "thread-1".into(),
+                thread_title: "Thread".into(),
+                thread_instructions: String::new(),
+                state,
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    session.close().await;
+    let frames: Vec<serde_json::Value> = std::fs::read_to_string(report.path())
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let sent = frames.iter().find(|frame| frame["type"] == "user").unwrap();
+    assert_eq!(
+        sent["message"]["content"],
+        serde_json::json!([{"type": "text", "text": context}, {"type": "text", "text": "list files"}])
+    );
+    let init = frames
+        .iter()
+        .find(|frame| frame["request"]["subtype"] == "initialize")
+        .unwrap();
+    let hooks = init["request"]["hooks"].as_object().unwrap();
+    let mut events: Vec<&str> = hooks.keys().map(String::as_str).collect();
+    events.sort_unstable();
+    assert_eq!(events, ["PreToolUse", "SessionStart", "SubagentStart"]);
+    assert_eq!(hooks["PreToolUse"][0]["matcher"], "Agent");
+}

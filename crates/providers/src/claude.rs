@@ -1,16 +1,27 @@
+use crate::checklist::{
+    claude::ClaudeChecklist,
+    instructions::{
+        MISSING_CHECKLIST_REMINDER, Reminder, checklist_context, checklist_instructions,
+    },
+    projection::Projection,
+};
 use crate::{
-    ProcessIdentity, Prompt, Provider, ProviderEvent, Session, SessionConfig,
+    ChecklistTurn, ProcessIdentity, Prompt, Provider, ProviderEvent, Session, SessionConfig,
     messages::{AGENT_EXITED, AGENT_OVERSIZED_FRAME, AGENT_STOPPED_RESPONDING, FAILED_TO_RUN_TURN},
     process,
     skills::{self, CLAUDE_ROOT},
 };
-use claude_agent_sdk::{Error, Message, Options, PermissionMode, Query};
+use claude_agent_sdk::{
+    Error, HookEvent, HookMatcher, Message, Options, PermissionMode, Query, hooks::HookCallback,
+};
 use futures::{
     FutureExt as _, StreamExt as _,
     future::BoxFuture,
     stream::{self, BoxStream},
 };
 use normalize::ClaudeNormalizer;
+use protocol::checklist::ChecklistState;
+use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
     path::PathBuf,
@@ -74,7 +85,18 @@ impl Provider for ClaudeProvider {
 type Messages = BoxStream<'static, claude_agent_sdk::Result<Message>>;
 type StderrTail = Arc<Mutex<VecDeque<String>>>;
 
+/// What the checklist hooks read of the turn that streams: the CLI calls them out of band.
+struct HookTurn {
+    turn_id: String,
+    state: ChecklistState,
+    thread_instructions: String,
+    reminder: Reminder,
+}
+
+type HookTurnSlot = Arc<Mutex<Option<HookTurn>>>;
+
 struct ClaudeSession {
+    hook_turn: HookTurnSlot,
     /// `None` when the CLI exited before it answered `initialize`
     query: Option<Query>,
     messages: Arc<tokio::sync::Mutex<Messages>>,
@@ -94,6 +116,7 @@ struct Shared {
 struct TurnControl {
     stop: Notify,
     has_tasks: AtomicBool,
+    interrupted: AtomicBool,
     group: Option<u32>,
 }
 
@@ -120,6 +143,7 @@ impl ClaudeSession {
             config.cwd.clone(),
         );
         let ring = Arc::clone(&stderr);
+        let hook_turn = HookTurnSlot::default();
         let options = Options {
             cli_path: bin,
             cwd: config.cwd,
@@ -131,7 +155,7 @@ impl ClaudeSession {
                 "url": config.mcp.url,
                 "headers": {"Authorization": format!("Bearer {}", config.mcp.bearer)},
             }}})),
-            hooks: vec![],
+            hooks: checklist_hooks(&hook_turn),
             can_use_tool: None,
             // without the first, the first request goes out before the MCP servers connect and
             // Claude Code reports them as disconnected
@@ -172,6 +196,7 @@ impl ClaudeSession {
             Err(error) => return Err(error.into()),
         };
         Ok(Self {
+            hook_turn,
             shared: Arc::new(Shared {
                 reusable: AtomicBool::new(query.is_some()),
                 turn: Mutex::new(None),
@@ -200,11 +225,17 @@ impl Session for ClaudeSession {
                 return Ok(self.failed_stream(stderr_tail_or(&self.stderr, AGENT_EXITED)));
             };
             let skills_root = self.skills_root.clone();
+            let context = prompt
+                .checklist
+                .as_ref()
+                .map(|turn| checklist_context(&turn.state))
+                .unwrap_or_default();
+            let checklist_turn = prompt.checklist.clone();
             let built = tokio::task::spawn_blocking(move || {
                 let skills = skills_root
                     .map(|root| skills::scan(&root))
                     .unwrap_or_default();
-                prompt::user_message(&prompt, &skills)
+                prompt::user_message(&prompt, &skills, &context)
             })
             .await?;
             let message = match built {
@@ -223,10 +254,14 @@ impl Session for ClaudeSession {
             let control = Arc::new(TurnControl {
                 stop: Notify::new(),
                 has_tasks: AtomicBool::new(false),
+                interrupted: AtomicBool::new(false),
                 group: query.pid(),
             });
             *self.shared.turn.lock().expect("turn lock") = Some(Arc::clone(&control));
+            let checklist = checklist_turn
+                .map(|checklist_turn| TurnChecklist::start(checklist_turn, &self.hook_turn));
             let turn = Turn {
+                checklist,
                 messages,
                 normalizer: ClaudeNormalizer::new(),
                 pending: VecDeque::new(),
@@ -255,6 +290,9 @@ impl Session for ClaudeSession {
     fn interrupt(&mut self) -> BoxFuture<'_, anyhow::Result<()>> {
         async move {
             let turn = self.shared.turn.lock().expect("turn lock").clone();
+            if let Some(turn) = &turn {
+                turn.interrupted.store(true, Ordering::SeqCst);
+            }
             if let Some(turn) = turn
                 && turn.has_tasks.load(Ordering::SeqCst)
             {
@@ -304,6 +342,7 @@ impl Session for ClaudeSession {
 /// One turn's stream: pulls frames until the turn ends, the CLI goes silent past `stall`, or
 /// `interrupt()` stops the lineage.
 struct Turn {
+    checklist: Option<TurnChecklist>,
     messages: tokio::sync::OwnedMutexGuard<Messages>,
     normalizer: ClaudeNormalizer,
     pending: VecDeque<ProviderEvent>,
@@ -322,6 +361,11 @@ enum Step {
 
 impl Turn {
     async fn advance(&mut self) {
+        if self.control.interrupted.load(Ordering::SeqCst)
+            && let Some(checklist) = &mut self.checklist
+        {
+            checklist.interrupt();
+        }
         let step = tokio::select! {
             biased;
             () = self.control.stop.notified() => Step::Stopped,
@@ -332,7 +376,12 @@ impl Turn {
         };
         let now = jiff::Timestamp::now();
         match step {
-            Step::Stopped => self.finish(ProviderEvent::Interrupted, false),
+            Step::Stopped => {
+                if let Some(checklist) = &mut self.checklist {
+                    checklist.interrupt();
+                }
+                self.finish(ProviderEvent::Interrupted, false);
+            }
             Step::Silent => {
                 process::kill_group(self.control.group);
                 self.finish(
@@ -359,6 +408,10 @@ impl Turn {
             }
             Step::Frame(Some(Ok(message))) => {
                 let had_tasks = self.normalizer.has_tasks();
+                if let Some(checklist) = &mut self.checklist {
+                    let updates = checklist.accept(&message);
+                    self.pending.extend(updates);
+                }
                 let mut events = self.normalizer.apply(&message, now);
                 self.control
                     .has_tasks
@@ -393,6 +446,9 @@ impl Turn {
             self.shared.reusable.store(false, Ordering::SeqCst);
         }
         *self.shared.turn.lock().expect("turn lock") = None;
+        if let Some(checklist) = &mut self.checklist {
+            checklist.end();
+        }
     }
 }
 
@@ -402,6 +458,9 @@ impl Drop for Turn {
         if !self.done {
             self.shared.reusable.store(false, Ordering::SeqCst);
             *self.shared.turn.lock().expect("turn lock") = None;
+            if let Some(checklist) = &mut self.checklist {
+                checklist.end();
+            }
         }
     }
 }
@@ -434,4 +493,143 @@ async fn remove_dir(dir: &std::path::Path) {
     {
         tracing::warn!(%error, "failed to remove sandbox temp dir");
     }
+}
+
+/// The checklist projection of the turn that streams, plus the state its hooks read.
+struct TurnChecklist {
+    tracker: ClaudeChecklist,
+    turn_id: String,
+    hook_turn: HookTurnSlot,
+}
+
+impl TurnChecklist {
+    fn start(turn: ChecklistTurn, hook_turn: &HookTurnSlot) -> Self {
+        let mut tracker = ClaudeChecklist::new(Projection::new(&turn, protocol::Provider::Claude));
+        tracker.begin_root(&turn.turn_id);
+        let mut reminder = Reminder::default();
+        reminder.reset(&turn.turn_id);
+        *hook_turn.lock().expect("hook turn lock") = Some(HookTurn {
+            turn_id: turn.turn_id.clone(),
+            state: turn.state,
+            thread_instructions: turn.thread_instructions,
+            reminder,
+        });
+        Self {
+            tracker,
+            turn_id: turn.turn_id,
+            hook_turn: Arc::clone(hook_turn),
+        }
+    }
+
+    fn accept(&mut self, message: &Message) -> Vec<ProviderEvent> {
+        self.tracker.accept(message);
+        self.take_updates()
+    }
+
+    fn take_updates(&mut self) -> Vec<ProviderEvent> {
+        let updates = self.tracker.take_updates();
+        if !updates.is_empty()
+            && let Some(hook_turn) = self.hook_turn.lock().expect("hook turn lock").as_mut()
+        {
+            hook_turn.state = self.tracker.state().clone();
+        }
+        updates.into_iter().map(ProviderEvent::Checklist).collect()
+    }
+
+    fn interrupt(&mut self) {
+        self.tracker.interrupt();
+        if let Some(hook_turn) = self.hook_turn.lock().expect("hook turn lock").as_mut() {
+            hook_turn.turn_id.clear();
+        }
+    }
+
+    fn end(&mut self) {
+        self.tracker.end_root(&self.turn_id);
+        *self.hook_turn.lock().expect("hook turn lock") = None;
+    }
+}
+
+fn checklist_hooks(hook_turn: &HookTurnSlot) -> Vec<HookMatcher> {
+    let hook =
+        |event, matcher: Option<&str>, respond: fn(&mut HookTurn, &Value) -> Option<Value>| {
+            let slot = Arc::clone(hook_turn);
+            let callback: HookCallback = Arc::new(move |input, _tool_use_id| {
+                let slot = Arc::clone(&slot);
+                async move {
+                    let mut guard = slot.lock().expect("hook turn lock");
+                    let output = guard.as_mut().and_then(|turn| respond(turn, &input));
+                    Ok(output.unwrap_or_else(|| json!({})))
+                }
+                .boxed()
+            });
+            HookMatcher {
+                event,
+                matcher: matcher.map(str::to_owned),
+                hooks: vec![callback],
+                timeout_secs: None,
+            }
+        };
+    vec![
+        hook(HookEvent::SessionStart, None, |turn, input| {
+            if !matches!(input["source"].as_str(), Some("compact" | "resume")) {
+                return None;
+            }
+            let context = checklist_context(&turn.state);
+            hook_output("SessionStart", context)
+        }),
+        hook(HookEvent::SubagentStart, None, |turn, input| {
+            let state = &turn.state;
+            let run = state
+                .identity
+                .agents
+                .iter()
+                .find(|agent| {
+                    agent.key.provider == protocol::checklist::ChecklistProvider::Claude
+                        && Some(agent.key.root_session_id.as_str()) == input["session_id"].as_str()
+                        && Some(agent.key.native_agent_id.as_str()) == input["agent_id"].as_str()
+                })
+                .and_then(|agent| {
+                    state
+                        .runs
+                        .iter()
+                        .rfind(|run| run.agent_id == agent.agent_id)
+                });
+            let assignment = match run.and_then(|run| run.assigned_task_id.as_ref().map(|task| (run, task))) {
+                Some((run, task)) => format!(
+                    "Your accepted assignment is {task}. Your ownerAgentId is {}.",
+                    run.agent_id
+                ),
+                None => "Read the assignment from the first line of your delegated brief. If it is missing, continue the assigned work and report execution without creating Tasks.".to_owned(),
+            };
+            let context = [
+                assignment,
+                turn.thread_instructions.clone(),
+                checklist_instructions(protocol::Provider::Claude),
+                checklist_context(state),
+            ]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+            hook_output("SubagentStart", context)
+        }),
+        hook(HookEvent::PreToolUse, Some("Agent"), |turn, input| {
+            let from_root = input["tool_name"] == "Agent"
+                && input["agent_id"].as_str().is_none_or(str::is_empty);
+            if !from_root
+                || turn.turn_id.is_empty()
+                || turn.state.checklist.is_some()
+                || !turn.reminder.take(&turn.turn_id)
+            {
+                return None;
+            }
+            hook_output("PreToolUse", MISSING_CHECKLIST_REMINDER.to_owned())
+        }),
+    ]
+}
+
+fn hook_output(event: &str, additional_context: String) -> Option<Value> {
+    (!additional_context.is_empty()).then(|| {
+        json!({"hookSpecificOutput": {"hookEventName": event, "additionalContext": additional_context}})
+    })
 }

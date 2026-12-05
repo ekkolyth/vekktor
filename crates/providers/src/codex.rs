@@ -141,6 +141,7 @@ impl Session for CodexSession {
                 skills::codex_skill_items(&prompt_text, &skills)
             })
             .await?;
+            let checklist = prompt.checklist.clone();
             let mut input = vec![params::text(prompt.text)];
             input.extend(
                 prompt
@@ -201,6 +202,7 @@ impl Session for CodexSession {
                         .then(|| self.config.instructions.clone()),
                     resume,
                     input,
+                    checklist,
                 },
                 usage_resets_at,
             );

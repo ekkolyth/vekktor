@@ -1,6 +1,7 @@
 mod app;
 pub mod auth;
 pub mod changes;
+pub mod checklist;
 pub mod commands;
 pub mod config;
 mod console;

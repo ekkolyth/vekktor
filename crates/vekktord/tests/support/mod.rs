@@ -374,3 +374,22 @@ pub async fn seed() -> laravel::Result<Seeded> {
     })
     .await
 }
+
+/// Producer side of the contract: every change row for `entity` decodes as `protocol::Entity`.
+pub async fn changes(entity: &str) -> Vec<(String, Option<Entity>)> {
+    ChangeRow::query()
+        .filter(ChangeRow::entity.eq(entity))
+        .order_by(ChangeRow::sequence.asc())
+        .get()
+        .await
+        .expect("changes")
+        .into_iter()
+        .map(|row| {
+            let decoded = row.payload.map(|payload| {
+                serde_json::from_value::<Entity>(payload)
+                    .expect("change payload decodes as protocol::Entity")
+            });
+            (row.op, decoded)
+        })
+        .collect()
+}

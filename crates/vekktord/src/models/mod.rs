@@ -1,5 +1,6 @@
 mod attachment;
 mod change_row;
+mod checklist;
 mod columns;
 mod command_receipt;
 mod message;
@@ -18,6 +19,10 @@ mod worktree;
 
 pub use attachment::Attachment;
 pub use change_row::ChangeRow;
+pub use checklist::{
+    ChecklistAgentRow, ChecklistAttemptRow, ChecklistBindingRow, ChecklistReceiptRow, ChecklistRow,
+    ChecklistRunRow, ChecklistTaskRow, OpenedRoot,
+};
 pub use columns::{
     Provider, ProviderTaskKind, ProviderTaskStatus, Role, SecretStatus, SetupStatus, TaskStatus,
     ToolStatus, TurnStatus,

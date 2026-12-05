@@ -1,4 +1,5 @@
 pub mod attachments;
+pub mod checklist;
 mod entities;
 pub mod home;
 mod ids;

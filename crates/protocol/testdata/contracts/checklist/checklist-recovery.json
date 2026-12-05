@@ -1,0 +1,14 @@
+{
+    "turn": {
+        "done": false,
+        "recoveredTurns": 1
+    },
+    "writerOrTask": {
+        "done": false,
+        "recoveredTurns": 0
+    },
+    "done": {
+        "done": true,
+        "recoveredTurns": 0
+    }
+}
