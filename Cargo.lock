@@ -8746,6 +8746,7 @@ dependencies = [
  "runner_client",
  "serde",
  "tempfile",
+ "thread_list",
  "ulid",
 ]
 
@@ -9503,6 +9504,20 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "thread_list"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "gpui-kit",
+ "jiff 1.1.0",
+ "protocol",
+ "runner_client",
+ "serde",
+ "serde_json",
+ "ulid",
 ]
 
 [[package]]
@@ -10295,6 +10310,7 @@ dependencies = [
  "serde_json",
  "shell",
  "tempfile",
+ "thread_list",
 ]
 
 [[package]]

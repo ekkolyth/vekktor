@@ -116,6 +116,18 @@ pub enum ClientError {
     Transport(anyhow::Error),
 }
 
+impl ClientError {
+    /// The text a view shows when a command fails.
+    pub fn user_message(&self) -> String {
+        match self {
+            ClientError::Api(error) => error.message.clone(),
+            ClientError::Offline => "The runner is offline.".into(),
+            ClientError::Incompatible { daemon } => incompatible_message(*daemon),
+            ClientError::Transport(error) => error.to_string(),
+        }
+    }
+}
+
 pub struct Runner {
     config: RunnerConfig,
     connector: Arc<dyn Connector>,

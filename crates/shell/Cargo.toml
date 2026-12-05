@@ -18,6 +18,7 @@ jiff.workspace = true
 protocol.workspace = true
 runner_client.workspace = true
 serde.workspace = true
+thread_list.workspace = true
 ulid.workspace = true
 
 [dev-dependencies]

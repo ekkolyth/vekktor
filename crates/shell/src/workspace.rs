@@ -7,12 +7,13 @@ use gpui_kit::component::sidebar::{
 use gpui_kit::component::theme::Theme;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::{
-    AnyView, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
+    AnyView, AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, Styled as _, Subscription, Window, div,
     prelude::FluentBuilder as _,
 };
 use runner_client::StoreEvent;
 use runner_client::runner_list::RunnerList;
+use thread_list::{OpenThread, ThreadList};
 use ulid::Ulid;
 
 use crate::{
@@ -28,6 +29,7 @@ pub enum Center {
 
 pub struct Workspace {
     runners: Entity<RunnerList>,
+    thread_list: Entity<ThreadList>,
     center: Center,
     focus_handle: FocusHandle,
     watched_runner: Option<Ulid>,
@@ -38,8 +40,10 @@ pub struct Workspace {
 impl Workspace {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Workspace {
         let runners = RunnerList::global(cx);
+        let thread_list = cx.new(ThreadList::new);
         Theme::sync_system_appearance(Some(window), cx);
         let subscriptions = vec![
+            cx.observe(&thread_list, |_, _, cx| cx.notify()),
             cx.observe(&runners, |this, _, cx| {
                 this.watch_active_runner(cx);
                 cx.notify();
@@ -52,6 +56,7 @@ impl Workspace {
         focus_handle.focus(window, cx);
         let mut workspace = Workspace {
             runners,
+            thread_list,
             center: Center::Empty,
             focus_handle,
             watched_runner: None,
@@ -72,6 +77,8 @@ impl Workspace {
         }
         self.watched_runner = id;
         self.center = Center::Empty;
+        self.thread_list
+            .update(cx, |list, cx| list.set_runner(active.clone(), cx));
         self.connection_subscription = active.map(|runner| {
             let store = runner.read(cx).store();
             cx.subscribe(&store, |_, _, event: &StoreEvent, cx| {
@@ -85,6 +92,11 @@ impl Workspace {
     fn switch_runner(&mut self, action: &SwitchRunner, _: &mut Window, cx: &mut Context<Self>) {
         self.runners
             .update(cx, |list, cx| list.set_active(action.id, cx));
+    }
+
+    fn open_thread(&mut self, action: &OpenThread, _: &mut Window, cx: &mut Context<Self>) {
+        self.thread_list
+            .update(cx, |list, cx| list.set_selected(Some(action.thread_id), cx));
     }
 
     fn open_runners(&mut self, _: &OpenRunners, window: &mut Window, cx: &mut Context<Self>) {
@@ -147,10 +159,12 @@ impl Render for Workspace {
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::switch_runner))
             .on_action(cx.listener(Self::open_runners))
+            .on_action(cx.listener(Self::open_thread))
             .child(
                 Sidebar::<SidebarGroup<SidebarMenu>>::new("sidebar")
                     .collapsible(SidebarCollapsible::None)
-                    .header(header),
+                    .header(header)
+                    .children(self.thread_list.read(cx).groups(cx)),
             )
             .child(
                 v_flex()
@@ -170,9 +184,7 @@ pub(crate) mod tests {
     use super::*;
     use gpui_kit::base::test_support::texts;
     use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
-    use gpui_kit::{
-        AppContext as _, Bounds, Point, TestAppContext, WindowBounds, WindowOptions, px, size,
-    };
+    use gpui_kit::{Bounds, Point, TestAppContext, WindowBounds, WindowOptions, px, size};
     use runner_client::{ConnectionState, test_support::FakeConnector};
 
     /// Keep the returned TempDir alive for the test: `client.json` is written there.
