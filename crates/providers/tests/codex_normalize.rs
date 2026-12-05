@@ -188,6 +188,30 @@ fn usage_limit_error_reports_the_latest_reset() {
 }
 
 #[test]
+fn a_used_up_window_without_a_reset_time_gives_no_reset_time() {
+    let snapshot = serde_json::from_value::<ServerNotification>(serde_json::json!({"method":"account/rateLimits/updated","params":{"rateLimits":{"limitId":"codex","primary":{"usedPercent":100,"windowDurationMins":300},"secondary":{"usedPercent":40,"windowDurationMins":10080,"resetsAt":1796405099}}}})).unwrap();
+    let mut normalizer = CodexNormalizer::root();
+    normalizer.apply(&snapshot, false, NOW);
+    assert_eq!(normalizer.usage_resets_at(), None);
+}
+
+#[test]
+fn rate_limits_are_read_while_the_parent_waits_after_its_turn_ended() {
+    let completed = serde_json::from_value::<ServerNotification>(serde_json::json!({"method":"turn/completed","params":{"threadId":"t","turn":{"id":"u","status":"completed","error":null,"items":[]}}})).unwrap();
+    let snapshot = serde_json::from_value::<ServerNotification>(serde_json::json!({"method":"account/rateLimits/updated","params":{"rateLimits":{"limitId":"codex","primary":{"usedPercent":100,"windowDurationMins":300,"resetsAt":1796170800}}}})).unwrap();
+    let mut normalizer = CodexNormalizer::root();
+    assert_eq!(
+        normalizer.apply(&completed, false, NOW).last(),
+        Some(&ProviderEvent::Completed)
+    );
+    assert!(normalizer.apply(&snapshot, false, NOW).is_empty());
+    assert_eq!(
+        normalizer.usage_resets_at(),
+        Some(jiff::Timestamp::from_second(1796170800).unwrap())
+    );
+}
+
+#[test]
 fn non_retry_error_fails_and_retry_does_not() {
     let mut normalizer = CodexNormalizer::root();
     let error = |retry: bool| {

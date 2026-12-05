@@ -1,6 +1,6 @@
 use crate::{
     ProviderEvent, TaskUpdate,
-    limits::truncate_middle,
+    limits::cap_task_text,
     messages::TRACKING_ENDED_NOTE,
     snapshot::{Snapshot, ToolSnap, diff},
 };
@@ -14,7 +14,6 @@ use protocol::TaskStatus;
 use std::collections::{HashMap, HashSet};
 
 const INTERRUPT_NOTE: &str = "[Request interrupted by user for tool use]";
-const TASK_TEXT_LIMIT: usize = 2048;
 
 /// A run id per task id; `None` until the first frame that names a run.
 type RunMap = HashMap<String, Option<String>>;
@@ -814,10 +813,6 @@ fn frame_time(timestamp: Option<&str>, now: Timestamp) -> Timestamp {
     timestamp
         .and_then(|text| text.parse::<Timestamp>().ok())
         .unwrap_or(now)
-}
-
-fn cap_task_text(text: &str) -> String {
-    truncate_middle(text, TASK_TEXT_LIMIT).0
 }
 
 fn result_text(content: &ToolResultContent) -> String {

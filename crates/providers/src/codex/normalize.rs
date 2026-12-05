@@ -1,6 +1,6 @@
 use crate::{
     ProviderEvent,
-    limits::truncate_middle,
+    limits::cap_task_text,
     snapshot::{Snapshot, ToolSnap, diff},
 };
 use codex_app_server::{
@@ -11,7 +11,6 @@ use jiff::Timestamp;
 use serde_json::Value;
 use std::collections::VecDeque;
 
-const TASK_TEXT_LIMIT: usize = 2048;
 /// a subagent keeps its most recent tool calls only
 const CHILD_TOOL_LIMIT: usize = 12;
 const USAGE_LIMIT_ERROR: &str = "usageLimitExceeded";
@@ -92,6 +91,19 @@ impl CodexNormalizer {
         hydrating: bool,
         now: Timestamp,
     ) -> Vec<ProviderEvent> {
+        // read after the turn ended too: a parent waiting on subagents still needs the latest
+        // reset time when its wake turn hits the limit
+        if let Event::RateLimitsUpdated(params) = view::event(frame) {
+            let snapshot = &params.rate_limits;
+            if snapshot
+                .limit_id
+                .as_deref()
+                .is_none_or(|limit_id| limit_id == "codex")
+            {
+                self.usage_resets_at = reset_time(snapshot);
+            }
+            return Vec::new();
+        }
         if self.end.is_some() {
             return Vec::new();
         }
@@ -122,16 +134,6 @@ impl CodexNormalizer {
                         usage_limit: false,
                     },
                 });
-            }
-            Event::RateLimitsUpdated(params) => {
-                let snapshot = &params.rate_limits;
-                if snapshot
-                    .limit_id
-                    .as_deref()
-                    .is_none_or(|limit_id| limit_id == "codex")
-                {
-                    self.usage_resets_at = reset_time(snapshot);
-                }
             }
             _ => {}
         }
@@ -382,7 +384,7 @@ impl CodexNormalizer {
 
     fn child_text(&self, text: &str) -> String {
         if self.child_transcript {
-            truncate_middle(text, TASK_TEXT_LIMIT).0
+            cap_task_text(text)
         } else {
             text.to_owned()
         }
@@ -405,15 +407,12 @@ fn reset_time(snapshot: &notification::RateLimitSnapshot) -> Option<Timestamp> {
         .into_iter()
         .flatten()
         .collect();
-    let latest = |used_up_only: bool| {
-        windows
-            .iter()
-            .filter(|window| !used_up_only || window.used_percent >= 100)
-            .filter_map(|window| window.resets_at)
-            .max()
-    };
-    latest(true)
-        .or_else(|| latest(false))
+    let used_up = windows.iter().any(|window| window.used_percent >= 100);
+    windows
+        .iter()
+        .filter(|window| !used_up || window.used_percent >= 100)
+        .filter_map(|window| window.resets_at)
+        .max()
         .and_then(|seconds| Timestamp::from_second(seconds).ok())
 }
 

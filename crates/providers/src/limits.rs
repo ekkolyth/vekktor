@@ -1,5 +1,7 @@
 pub const MAX_OUTPUT_BYTES: usize = 32 * 1024;
 pub const MAX_EVENTS_BYTES: usize = 256 * 1024;
+/// The most bytes a subagent task's description, summary, type or last tool keeps.
+pub const TASK_TEXT_LIMIT: usize = 2048;
 
 const MARKER: &str = "\n… [truncated] …\n";
 
@@ -56,6 +58,10 @@ impl Default for EventsBudget {
     fn default() -> Self {
         Self::new()
     }
+}
+
+pub fn cap_task_text(text: &str) -> String {
+    truncate_middle(text, TASK_TEXT_LIMIT).0
 }
 
 #[cfg(test)]

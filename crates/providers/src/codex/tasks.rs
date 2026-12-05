@@ -1,7 +1,7 @@
 use super::normalize::CodexNormalizer;
 use crate::{
     ProviderEvent, TaskUpdate,
-    limits::truncate_middle,
+    limits::{cap_task_text, truncate_middle},
     messages::{CODEX_SUBAGENT_ATTACH_FAILED, CODEX_WAKE_PROMPT},
 };
 use codex_app_server::{
@@ -15,7 +15,6 @@ use protocol::TaskStatus;
 use serde_json::json;
 use std::collections::HashSet;
 
-const TASK_TEXT_LIMIT: usize = 2048;
 const WAKE_ARRAY_BYTES: usize = 12 * 1024;
 const WAKE_RESULT_BYTES: usize = 1024;
 
@@ -318,7 +317,7 @@ impl CodexTasks {
                 && child.tool_id.is_none()
             {
                 child.tool_id = Some(tool_id.to_owned());
-                child.description = cap_text(description);
+                child.description = cap_task_text(description);
             }
             return Some(index);
         }
@@ -328,7 +327,7 @@ impl CodexTasks {
             parent: parent.to_owned(),
             parent_task_id: (parent != root).then(|| parent.to_owned()),
             subagent_type: None,
-            description: cap_text(description),
+            description: cap_task_text(description),
             status: TaskStatus::Running,
             last_tool: None,
             summary: None,
@@ -356,7 +355,7 @@ impl CodexTasks {
         if let Some(summary) = summary.filter(|summary| !summary.is_empty())
             && (child.status == TaskStatus::Running || child.status == status)
         {
-            child.summary = Some(cap_text(summary));
+            child.summary = Some(cap_task_text(summary));
         }
         if child.status != TaskStatus::Running || status == TaskStatus::Running {
             return;
@@ -410,7 +409,7 @@ impl CodexTasks {
         if let Some(role) = agent_role
             && child.subagent_type.is_none()
         {
-            child.subagent_type = Some(cap_text(role));
+            child.subagent_type = Some(cap_task_text(role));
         }
         true
     }
@@ -587,7 +586,7 @@ impl CodexTasks {
         };
         let events = normalizer.apply(frame, hydrating, now);
         if !normalizer.content().is_empty() {
-            child.summary = Some(cap_text(normalizer.content()));
+            child.summary = Some(cap_task_text(normalizer.content()));
         }
         child.last_tool = normalizer.last_tool().map(str::to_owned);
         let task_id = child.task_id.clone();
@@ -611,10 +610,6 @@ impl CodexTasks {
             self.complete(root, index, status, parent_idle, error.as_deref(), now);
         }
     }
-}
-
-fn cap_text(text: &str) -> String {
-    truncate_middle(text, TASK_TEXT_LIMIT).0
 }
 
 #[cfg(test)]

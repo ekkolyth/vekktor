@@ -151,8 +151,16 @@ async fn start_then_resume() {
     .unwrap();
     let args: Vec<String> = serde_json::from_value(first_report["args"].clone()).unwrap();
     assert_eq!(
-        &args[..3],
-        ["app-server", "-c", "tools.update_plan.enabled=true"]
+        args,
+        [
+            "app-server",
+            "-c",
+            "tools.update_plan.enabled=true",
+            "-c",
+            "mcp_servers.vekktor.url=\"http://127.0.0.1:4000/mcp\"",
+            "-c",
+            "mcp_servers.vekktor.bearer_token_env_var=\"VKTR_MCP_BEARER\"",
+        ]
     );
 }
 

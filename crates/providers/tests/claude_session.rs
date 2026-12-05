@@ -161,6 +161,10 @@ async fn interrupt_uses_the_control_request_and_keeps_the_session() {
             .unwrap()
             .contains("\"subtype\":\"interrupt\"")
     );
+    assert!(
+        session.is_reusable(),
+        "an interrupt keeps the CLI for the next turn"
+    );
     session.close().await;
 }
 
@@ -362,6 +366,13 @@ async fn usage_limit_stays_adjacent_to_failed_while_subagents_run() {
     assert!(
         matches!(events.get(limit + 1), Some(ProviderEvent::Failed(_))),
         "{events:?}"
+    );
+    assert!(
+        events[..limit].iter().any(|event| matches!(
+            event,
+            ProviderEvent::TaskUpdated(task) if task.status == protocol::TaskStatus::Failed
+        )),
+        "the running subagent is failed before the limit: {events:?}"
     );
     session.close().await;
 }

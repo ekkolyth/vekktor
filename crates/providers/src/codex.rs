@@ -116,7 +116,11 @@ impl CodexSession {
             "-c".to_owned(),
             "tools.update_plan.enabled=true".to_owned(),
             "-c".to_owned(),
-            format!("mcp_servers.vekktor.url=\"{}\"", self.config.mcp.url),
+            // a JSON string is also a valid TOML basic string, quotes and backslashes escaped
+            format!(
+                "mcp_servers.vekktor.url={}",
+                serde_json::Value::from(self.config.mcp.url.as_str())
+            ),
             "-c".to_owned(),
             format!("mcp_servers.vekktor.bearer_token_env_var=\"{BEARER_ENV}\""),
         ]
