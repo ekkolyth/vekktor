@@ -160,6 +160,28 @@ fn names_match_their_wire_form() {
     for op in [ChangeOp::Upsert, ChangeOp::Delete] {
         assert_eq!(serde_json::to_value(op).unwrap(), Value::from(op.as_str()));
     }
+    for kind in [
+        EntityKind::Project,
+        EntityKind::Worktree,
+        EntityKind::Thread,
+        EntityKind::Turn,
+        EntityKind::Message,
+        EntityKind::ToolEvent,
+        EntityKind::Task,
+        EntityKind::QueuedMessage,
+        EntityKind::Attachment,
+        EntityKind::Secret,
+        EntityKind::ProviderStatus,
+        EntityKind::ProviderTask,
+        EntityKind::Checklist,
+        EntityKind::ChecklistTask,
+        EntityKind::ChecklistAgentRun,
+    ] {
+        assert_eq!(
+            serde_json::to_value(kind).unwrap(),
+            Value::from(kind.as_str())
+        );
+    }
     let frame: StreamFrame = round_trip("stream-frame-change.json");
     assert_eq!(frame.event_name(), "change");
     assert_eq!(

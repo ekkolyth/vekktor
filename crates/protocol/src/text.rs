@@ -68,17 +68,34 @@ fn string_terminator_end(chars: &[char], from: usize) -> Option<usize> {
 }
 
 /// `(?:[;:]\d{0,4})*` then the final character, longest first like the regex's greedy loop.
-fn parameters_end(chars: &[char], position: usize) -> Option<usize> {
-    if chars.get(position).is_some_and(|c| matches!(c, ';' | ':')) {
-        for count in (0..=4).rev() {
-            if digits(chars, position + 1, count)
-                && let Some(end) = parameters_end(chars, position + 1 + count)
-            {
+/// Backtracking uses an explicit stack because the input length, and so the depth, is unbounded.
+fn parameters_end(chars: &[char], start: usize) -> Option<usize> {
+    // Each frame is a separator position and how many digit counts (4 down to 0) are still untried.
+    let mut frames: Vec<(usize, usize)> = Vec::new();
+    let mut entering = Some(start);
+    loop {
+        if let Some(position) = entering.take() {
+            if chars.get(position).is_some_and(|c| matches!(c, ';' | ':')) {
+                frames.push((position, 5));
+            } else if let Some(end) = final_end(chars, position) {
+                return Some(end);
+            }
+        }
+        let (position, untried) = frames.last_mut()?;
+        if *untried > 0 {
+            *untried -= 1;
+            let count = *untried;
+            if digits(chars, *position + 1, count) {
+                entering = Some(*position + 1 + count);
+            }
+        } else {
+            let position = *position;
+            frames.pop();
+            if let Some(end) = final_end(chars, position) {
                 return Some(end);
             }
         }
     }
-    final_end(chars, position)
 }
 
 fn digits(chars: &[char], from: usize, count: usize) -> bool {
@@ -123,6 +140,18 @@ mod tests {
         for (input, expected) in cases {
             assert_eq!(strip_terminal_codes(input), expected, "{input:?}");
         }
+    }
+
+    #[test]
+    fn a_long_parameter_list_does_not_overflow_the_stack() {
+        let input = format!("\u{1b}[{}x", "1;".repeat(200_000));
+        let stripped = std::thread::Builder::new()
+            .stack_size(2 << 20)
+            .spawn(move || strip_terminal_codes(&input))
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(stripped, ";x");
     }
 
     #[test]
