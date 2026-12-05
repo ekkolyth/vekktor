@@ -136,7 +136,14 @@ impl ThreadView {
                 });
             }
             // a resumed stream sends no thread change, so a view opened offline loads page one here
-            StoreEvent::ConnectionChanged => self.refresh(window, cx),
+            StoreEvent::ConnectionChanged => {
+                if self.runner.read(cx).state() == ConnectionState::Connected {
+                    // an image whose fetch failed while the connection was down is fetched again
+                    self.previews
+                        .retain(|_, preview| !matches!(preview, Preview::Failed));
+                }
+                self.refresh(window, cx);
+            }
             _ => {}
         }
     }
@@ -958,6 +965,47 @@ pub(crate) mod tests {
                 .count(),
             1,
             "bytes are fetched once per attachment"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_preview_that_failed_is_fetched_again_after_a_reconnect(cx: &mut TestAppContext) {
+        let page: protocol::MessagePage = sample("message-page.json");
+        let image = page
+            .attachments
+            .iter()
+            .find(|a| a.mime.starts_with("image/"))
+            .expect("sample page has an image attachment")
+            .clone();
+        let key = format!("GET /api/attachments/{}", image.id.0);
+        let fixture = open_thread_with(cx, sample_value("message-page.json"), |daemon| {
+            daemon.respond(&key, 500, serde_json::Value::Null);
+            daemon.respond_bytes(&key, 200, &image.mime, b"image bytes".to_vec());
+        });
+        fixture
+            .view
+            .read_with(cx, |view, _| assert!(!view.has_preview(image.id)));
+
+        for state in [
+            ConnectionState::Reconnecting { attempt: 1 },
+            ConnectionState::Connected,
+        ] {
+            fixture
+                .runner
+                .update(cx, |r, cx| r.set_state_for_test(state, cx));
+            cx.run_until_parked();
+        }
+        fixture
+            .view
+            .read_with(cx, |view, _| assert!(view.has_preview(image.id)));
+        assert_eq!(
+            fixture
+                .daemon
+                .requests()
+                .iter()
+                .filter(|r| r.0 == key)
+                .count(),
+            2
         );
     }
 
