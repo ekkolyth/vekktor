@@ -1114,7 +1114,7 @@ pub async fn apply(turn: &Turn, update: ChecklistUpdate) -> laravel::Result<Chec
         }
         if ack.status != AckStatus::Applied {
             tracing::warn!(
-                status = ?ack.status,
+                status = ack.status.as_str(),
                 thread_id = %update.thread_id,
                 writer_id = %update.writer_id,
                 "Checklist update refused"
