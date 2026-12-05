@@ -227,6 +227,8 @@ impl Runner {
                 }
                 if let Some(transcript) = store.transcript_mut(thread) {
                     transcript.loading_older = false;
+                    // a failed page leaves rows held for it; the next page is newer than them
+                    transcript.pending.clear();
                 }
                 cx.notify();
             });
@@ -1172,6 +1174,119 @@ mod tests {
             assert_eq!(tasks.len(), page.checklist_tasks.len());
             let row = tasks.iter().find(|row| row.id == task.id).unwrap();
             assert_eq!(row.title, task.title);
+        });
+    }
+
+    /// A tool event for a page-one message, and an update to a page-one message after a
+    /// newer message was inserted, arrive before the page; both are newer than it.
+    #[gpui_kit::test]
+    async fn child_rows_and_older_message_updates_during_the_first_page_load_survive_the_page(
+        cx: &mut TestAppContext,
+    ) {
+        let snapshot: protocol::Snapshot = sample("snapshot.json");
+        let page: protocol::MessagePage = sample("message-page.json");
+        let thread = page.messages[0].thread_id;
+        let daemon = FakeDaemon::paired_with(sample_value("snapshot.json"));
+        let _stream = daemon.open_stream();
+        daemon.respond(
+            &format!("GET /api/threads/{thread}/messages"),
+            200,
+            sample_value("message-page.json"),
+        );
+        let runner = connect(
+            &daemon,
+            FakeConnector::with(vec![Ok(4000)], vec!["pairing".into()]),
+            cx,
+        );
+
+        let load = runner.update(cx, |runner, cx| runner.load_older(thread, cx));
+        let mut completed_tool = page.tool_events[0].clone();
+        completed_tool.status = protocol::ToolStatus::Complete;
+        completed_tool.output = Some("finished after the page was built".into());
+        let mut newer = page.messages.last().unwrap().clone();
+        newer.id = protocol::MessageId(Ulid::new());
+        newer.content = "the next message".into();
+        let mut finalized = page.messages.last().unwrap().clone();
+        finalized.content = "finalized after the next message was created".into();
+        let store = runner.read_with(cx, |runner, _| runner.store());
+        store.update(cx, |store, cx| {
+            store.apply_change(
+                upsert(
+                    snapshot.sequence + 1,
+                    protocol::Entity::ToolEvent(completed_tool.clone()),
+                ),
+                cx,
+            );
+            store.apply_change(
+                upsert(
+                    snapshot.sequence + 2,
+                    protocol::Entity::Message(newer.clone()),
+                ),
+                cx,
+            );
+            store.apply_change(
+                upsert(
+                    snapshot.sequence + 3,
+                    protocol::Entity::Message(finalized.clone()),
+                ),
+                cx,
+            );
+        });
+        load.await.unwrap();
+
+        store.read_with(cx, |store, _| {
+            let transcript = store.transcript(thread).unwrap();
+            assert_eq!(transcript.messages.len(), page.messages.len() + 1);
+            let row = transcript
+                .messages
+                .iter()
+                .find(|row| row.id == finalized.id)
+                .unwrap();
+            assert_eq!(row.content, finalized.content);
+            assert_eq!(
+                transcript.tool_events[&completed_tool.message_id],
+                [completed_tool.clone()]
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn a_failed_first_page_is_requested_again_by_the_next_load(cx: &mut TestAppContext) {
+        let page: protocol::MessagePage = sample("message-page.json");
+        let thread = page.messages[0].thread_id;
+        let daemon = FakeDaemon::paired_with(sample_value("snapshot.json"));
+        let _stream = daemon.open_stream();
+        let key = format!("GET /api/threads/{thread}/messages");
+        daemon.respond(&key, 500, serde_json::Value::Null);
+        daemon.respond(&key, 200, sample_value("message-page.json"));
+        let runner = connect(
+            &daemon,
+            FakeConnector::with(vec![Ok(4000)], vec!["pairing".into()]),
+            cx,
+        );
+
+        let failed = runner
+            .update(cx, |runner, cx| runner.load_older(thread, cx))
+            .await;
+        assert!(failed.is_err());
+        runner
+            .update(cx, |runner, cx| runner.load_older(thread, cx))
+            .await
+            .unwrap();
+        assert_eq!(
+            daemon
+                .requests()
+                .iter()
+                .filter(|request| request.0 == key)
+                .count(),
+            2
+        );
+        runner.read_with(cx, |runner, cx| {
+            let store = runner.store().read(cx);
+            assert_eq!(
+                store.transcript(thread).unwrap().messages.len(),
+                page.messages.len()
+            );
         });
     }
 

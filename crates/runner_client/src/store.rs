@@ -43,6 +43,9 @@ pub struct Transcript {
     pub attachments: HashMap<MessageId, Vec<Attachment>>,
     pub has_more: bool,
     pub loading_older: bool,
+    /// Rows that arrived while a page was loading for messages the page will bring, in
+    /// arrival order; they are newer than the page, so they're replayed over it.
+    pub(crate) pending: Vec<Entity>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -134,6 +137,10 @@ impl RunnerStore {
         let mut updated: HashSet<ThreadId> = HashSet::new();
         if self.sequence != 0 {
             updated.extend(self.transcripts.drain().map(|(thread, _)| thread));
+            // checklist changes in the gap were missed too; page one brings them back
+            self.checklists.clear();
+            self.checklist_tasks.clear();
+            self.checklist_runs.clear();
         }
         self.sequence = snapshot.sequence;
         self.projects = snapshot
@@ -202,7 +209,11 @@ impl RunnerStore {
                 .entry(checklist.id.clone())
                 .or_insert(checklist);
         }
-        self.transcripts.entry(thread).or_default().merge_page(page);
+        let transcript = self.transcripts.entry(thread).or_default();
+        transcript.merge_page(page);
+        for row in std::mem::take(&mut transcript.pending) {
+            self.upsert_transcript_row(row, Some(thread), cx);
+        }
         cx.emit(StoreEvent::ThreadUpdated(thread));
         cx.notify();
     }
@@ -294,43 +305,38 @@ impl RunnerStore {
             Entity::ProviderTask(task) => {
                 self.provider_tasks.insert(task.id, task);
             }
-            Entity::Message(message) => self.upsert_message(message, cx),
-            Entity::ToolEvent(event) => {
-                let message_id = event.message_id;
-                self.upsert_entry(message_id, cx, |transcript| {
-                    replace_or_push(
-                        transcript.tool_events.entry(message_id).or_default(),
-                        event,
-                        |row| row.id,
-                    )
-                });
-            }
-            Entity::Task(task) => {
-                let message_id = task.message_id;
-                self.upsert_entry(message_id, cx, |transcript| {
-                    replace_or_push(
-                        transcript.tasks.entry(message_id).or_default(),
-                        task,
-                        |row| row.id,
-                    )
-                });
-            }
-            Entity::Attachment(attachment) => {
-                // An attachment staged for a queued message has no transcript entry yet.
-                if let Some(message_id) = attachment.message_id {
-                    self.upsert_entry(message_id, cx, |transcript| {
-                        replace_or_push(
-                            transcript.attachments.entry(message_id).or_default(),
-                            attachment,
-                            |row| row.id,
-                        )
-                    });
-                }
-            }
+            row @ (Entity::Message(_)
+            | Entity::ToolEvent(_)
+            | Entity::Task(_)
+            | Entity::Attachment(_)) => self.upsert_transcript_row(row, None, cx),
         }
     }
 
-    fn upsert_message(&mut self, message: Message, cx: &mut Context<Self>) {
+    /// `replaying` is the thread whose held rows are being replayed over its new page:
+    /// only that transcript is updated, and nothing is held again.
+    fn upsert_transcript_row(
+        &mut self,
+        row: Entity,
+        replaying: Option<ThreadId>,
+        cx: &mut Context<Self>,
+    ) {
+        let message_id = match &row {
+            Entity::Message(message) => {
+                return self.upsert_message(message.clone(), replaying.is_none(), cx);
+            }
+            Entity::ToolEvent(event) => event.message_id,
+            Entity::Task(task) => task.message_id,
+            // An attachment staged for a queued message has no transcript entry yet.
+            Entity::Attachment(Attachment {
+                message_id: Some(message_id),
+                ..
+            }) => *message_id,
+            _ => return,
+        };
+        self.upsert_entry(message_id, row, replaying, cx);
+    }
+
+    fn upsert_message(&mut self, message: Message, hold: bool, cx: &mut Context<Self>) {
         let thread = message.thread_id;
         let Some(transcript) = self.transcripts.get_mut(&thread) else {
             return;
@@ -343,8 +349,13 @@ impl RunnerStore {
                 transcript.messages[ix] = message;
                 cx.emit(StoreEvent::EntryUpdated { thread, ix });
             }
-            // Older than the first loaded message: it belongs to a page not loaded yet.
-            Err(0) if !transcript.messages.is_empty() => {}
+            // Older than the first loaded message: it belongs to a page not loaded yet,
+            // unless that page is loading now.
+            Err(0) if !transcript.messages.is_empty() => {
+                if hold && transcript.loading_older {
+                    transcript.pending.push(Entity::Message(message));
+                }
+            }
             Err(ix) => {
                 transcript.messages.insert(ix, message);
                 cx.emit(StoreEvent::EntryAdded { thread, ix });
@@ -352,26 +363,56 @@ impl RunnerStore {
         }
     }
 
-    /// Applies `update` to the loaded transcript that holds `message_id`, if any, and
-    /// reports the owning message as updated.
+    /// Applies a tool event, task or attachment to the loaded transcript that holds
+    /// `message_id`, and reports the owning message as updated. With no such transcript,
+    /// every loading transcript holds the row, since the row doesn't name its thread.
     fn upsert_entry(
         &mut self,
         message_id: MessageId,
+        row: Entity,
+        replaying: Option<ThreadId>,
         cx: &mut Context<Self>,
-        update: impl FnOnce(&mut Transcript),
     ) {
         let found = self
             .transcripts
             .iter_mut()
+            .filter(|(thread, _)| replaying.is_none_or(|replaying| replaying == **thread))
             .find_map(|(thread, transcript)| {
                 transcript
                     .index_of(message_id)
                     .map(|ix| (*thread, ix, transcript))
             });
-        if let Some((thread, ix, transcript)) = found {
-            update(transcript);
-            cx.emit(StoreEvent::EntryUpdated { thread, ix });
+        let Some((thread, ix, transcript)) = found else {
+            if replaying.is_none() {
+                for transcript in self
+                    .transcripts
+                    .values_mut()
+                    .filter(|transcript| transcript.loading_older)
+                {
+                    transcript.pending.push(row.clone());
+                }
+            }
+            return;
+        };
+        match row {
+            Entity::ToolEvent(event) => replace_or_push(
+                transcript.tool_events.entry(message_id).or_default(),
+                event,
+                |row| row.id,
+            ),
+            Entity::Task(task) => replace_or_push(
+                transcript.tasks.entry(message_id).or_default(),
+                task,
+                |row| row.id,
+            ),
+            Entity::Attachment(attachment) => replace_or_push(
+                transcript.attachments.entry(message_id).or_default(),
+                attachment,
+                |row| row.id,
+            ),
+            _ => return,
         }
+        cx.emit(StoreEvent::EntryUpdated { thread, ix });
     }
 
     fn delete(&mut self, kind: EntityKind, id: &str, cx: &mut Context<Self>) {
@@ -916,6 +957,40 @@ mod tests {
                 .checklist_for(thread)
                 .expect("checklist loaded with page one");
             assert_eq!((tasks.len(), runs.len()), (1, 1));
+        });
+    }
+
+    /// Checklist changes missed during a `snapshot_required` gap are only fixed by the
+    /// page one that follows the refetch.
+    #[gpui_kit::test]
+    fn after_a_refetch_page_one_replaces_the_pre_gap_checklist(cx: &mut TestAppContext) {
+        let snapshot: protocol::Snapshot = sample("snapshot.json");
+        let before: protocol::MessagePage = sample("message-page.json");
+        let thread = before.messages[0].thread_id;
+        let mut after = before.clone();
+        let checklist = after
+            .checklist
+            .as_mut()
+            .expect("sample page has a checklist");
+        checklist.title = "Renamed during the gap".into();
+        after.checklist_tasks[0].title = "Retitled during the gap".into();
+        let mut later = snapshot.clone();
+        later.sequence += 500;
+        let store = cx.new(|_| RunnerStore::default());
+        store.update(cx, |store, cx| {
+            store.apply_snapshot(snapshot, cx);
+            store.apply_page(thread, before, cx);
+            store.apply_snapshot(later, cx);
+            store.apply_page(thread, after.clone(), cx);
+        });
+        store.read_with(cx, |store, _| {
+            let (checklist, tasks, _) = store.checklist_for(thread).unwrap();
+            assert_eq!(checklist.title, "Renamed during the gap");
+            let task = tasks
+                .iter()
+                .find(|row| row.id == after.checklist_tasks[0].id)
+                .unwrap();
+            assert_eq!(task.title, "Retitled during the gap");
         });
     }
 }
