@@ -85,7 +85,8 @@ pub async fn run(turn_id: TurnId, factory: &ProviderFactory) -> laravel::Result<
     };
 
     let prompt = Prompt {
-        text: user_message.content.clone() + &attachment_text,
+        text: user_message.content.clone(),
+        attachment_text,
         images,
         files,
         checklist: Some(ChecklistTurn {

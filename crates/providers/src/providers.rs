@@ -37,6 +37,9 @@ pub struct McpConfig {
 #[derive(Clone, Debug, Default)]
 pub struct Prompt {
     pub text: String,
+    /// The note naming each attached file, sent after the text. Kept apart from `text` so skill
+    /// mentions are read from what the user wrote and the note goes out once.
+    pub attachment_text: String,
     pub images: Vec<PathBuf>,
     pub files: Vec<PathBuf>,
     pub checklist: Option<ChecklistTurn>,

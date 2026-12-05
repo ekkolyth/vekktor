@@ -142,7 +142,7 @@ impl Session for CodexSession {
             })
             .await?;
             let checklist = prompt.checklist.clone();
-            let mut input = vec![params::text(prompt.text)];
+            let mut input = vec![params::text(prompt.text + &prompt.attachment_text)];
             input.extend(
                 prompt
                     .images

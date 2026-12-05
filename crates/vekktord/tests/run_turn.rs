@@ -711,14 +711,15 @@ async fn attachments_reach_the_prompt(app: Application) -> laravel::Result<()> {
     .assert_succeeded();
 
     let prompt = &fake.sends()[0];
+    assert_eq!(prompt.text, "look");
     assert!(
         prompt
-            .text
-            .starts_with("look\n\n[Attached file \"shot.png\" is saved at: ")
+            .attachment_text
+            .starts_with("\n\n[Attached file \"shot.png\" is saved at: ")
     );
     assert!(
         prompt
-            .text
+            .attachment_text
             .contains("[Attached file \"spec.md\" is saved at: ")
     );
     assert_eq!(

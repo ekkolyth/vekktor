@@ -14,8 +14,8 @@ const MAX_IMAGE_BYTES: usize = 3_932_160;
 const MAX_IMAGES_BASE64_BYTES: usize = 25_165_824;
 const MAX_MESSAGE_BYTES: usize = MAX_IMAGES_BASE64_BYTES + 1024 * 1024;
 
-/// The user message for `prompt`, or the text of the failure that stops the turn. The prompt text
-/// already carries the attachment description, so only images are read here.
+/// The user message for `prompt`, or the text of the failure that stops the turn. The attachment
+/// note follows the skill command, so it reaches the model once; only images are read here.
 pub(super) fn user_message(
     prompt: &Prompt,
     skills: &[SkillRef],
@@ -27,12 +27,16 @@ pub(super) fn user_message(
             if let Some(leading) = plan.leading_text {
                 blocks.push(text_block(&leading));
             }
-            blocks.push(text_block(&plan.command_text));
+            blocks.push(text_block(&(plan.command_text + &prompt.attachment_text)));
         }
         None if !prompt.images.is_empty() || !checklist_context.is_empty() => {
-            blocks.push(text_block(&prompt.text));
+            blocks.push(text_block(&(prompt.text.clone() + &prompt.attachment_text)));
         }
-        None => return Ok(UserMessage::text(prompt.text.clone())),
+        None => {
+            return Ok(UserMessage::text(
+                prompt.text.clone() + &prompt.attachment_text,
+            ));
+        }
     }
     if !checklist_context.is_empty() {
         blocks.insert(0, text_block(checklist_context));
@@ -94,6 +98,37 @@ mod tests {
             images: vec![path.to_owned()],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn the_attachment_note_goes_once_after_the_skill_command() {
+        let skills = [SkillRef {
+            name: "commit".into(),
+            description: None,
+            path: "/skills/commit/SKILL.md".into(),
+        }];
+        let note = "\n\n[Attached file \"a.txt\" is saved at: /f/a.txt]";
+        let prompt = Prompt {
+            text: "use $commit now".into(),
+            attachment_text: note.into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            user_message(&prompt, &skills, ""),
+            Ok(UserMessage::blocks(vec![
+                text_block("use /commit now"),
+                text_block(&format!("/commit now{note}")),
+            ]))
+        );
+        let plain = Prompt {
+            text: "hello".into(),
+            attachment_text: note.into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            user_message(&plain, &skills, ""),
+            Ok(UserMessage::text(format!("hello{note}")))
+        );
     }
 
     #[test]
