@@ -17,6 +17,7 @@ name = "vekktord"
 path = "src/main.rs"
 
 [dependencies]
+futures.workspace = true
 hex.workspace = true
 laravel-rust.workspace = true
 mimalloc.workspace = true

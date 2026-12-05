@@ -2,12 +2,15 @@ use laravel::auth::Authenticate;
 use laravel::routing::Router;
 
 use crate::auth::SessionGuard;
-use crate::http::handlers::pair;
+use crate::http::handlers::{changes, pair, snapshot};
 use crate::http::middleware::check_protocol;
 
 pub fn routes(route: &mut Router) {
     route.post("/pair", pair::store).middleware(check_protocol);
-    guarded(route, |_route| {});
+    guarded(route, |route| {
+        route.get("/snapshot", snapshot::show);
+        route.get("/changes/stream", changes::stream);
+    });
 
     route.fallback(async || laravel::abort(404));
 }

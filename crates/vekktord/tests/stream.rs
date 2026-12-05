@@ -1,0 +1,234 @@
+mod support;
+
+use app::changes;
+use app::models::CommandReceipt;
+use laravel::db;
+use laravel::model::{create, update};
+use laravel::testing::prelude::*;
+use laravel::time::ToSpan;
+use protocol::{EntityKind, PROTOCOL_VERSION, Snapshot};
+
+fn recorded(file: &str) -> String {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../protocol/testdata/contracts")
+        .join(file);
+    std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+}
+
+async fn record_many(count: i64) -> laravel::Result<(i64, i64)> {
+    db::transaction(async |_tx| {
+        let first = changes::record_delete(EntityKind::Thread, "x").await?;
+        let mut last = first;
+        for _ in 1..count {
+            last = changes::record_delete(EntityKind::Thread, "x").await?;
+        }
+        Ok((first, last))
+    })
+    .await
+}
+
+#[laravel::test]
+async fn the_snapshot_holds_live_rows_and_the_current_sequence(
+    app: Application,
+) -> laravel::Result<()> {
+    let seeded = support::seed().await?;
+    let token = app::auth::issue_session("tests").await?;
+
+    let response = app.get("/api/snapshot").token(&token).await;
+    response.assert_ok();
+    support::assert_same_shape(
+        &response.json(),
+        &support::sample("snapshot.json"),
+        "snapshot",
+    );
+    let snapshot: Snapshot = serde_json::from_value(response.json())?;
+
+    assert_eq!(snapshot.protocol_version, PROTOCOL_VERSION);
+    assert_eq!(snapshot.sequence, changes::latest_sequence().await?);
+    assert_eq!(
+        snapshot.projects,
+        vec![protocol::Project::from(&seeded.project)]
+    );
+    assert_eq!(
+        snapshot.worktrees,
+        vec![protocol::Worktree::from(&seeded.worktree)]
+    );
+    assert_eq!(
+        snapshot.threads,
+        vec![protocol::Thread::from(&seeded.thread)]
+    );
+    // The seeded turn's in-memory `completed_at` keeps nanoseconds the database drops.
+    let stored_turn = app::models::Turn::find(seeded.turn.id).await?.unwrap();
+    assert_eq!(snapshot.turns, vec![protocol::Turn::from(&stored_turn)]);
+    assert_eq!(
+        snapshot.queued_messages,
+        vec![protocol::QueuedMessage::from(&seeded.queued_message)]
+    );
+    assert_eq!(
+        snapshot.pending_secrets,
+        vec![protocol::Secret::from(&seeded.secret)]
+    );
+    assert_eq!(
+        snapshot.providers,
+        vec![protocol::ProviderStatus::try_from(&seeded.provider_status)?]
+    );
+    assert_eq!(
+        snapshot.provider_tasks,
+        vec![protocol::ProviderTask::from(&seeded.provider_task)]
+    );
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_deleted_threads_rows_leave_the_snapshot_with_it(
+    _app: Application,
+) -> laravel::Result<()> {
+    let seeded = support::seed().await?;
+    let mut thread = seeded.thread.clone();
+    update!(thread {
+        deleted_at: Some(laravel::now().timestamp())
+    })
+    .await?;
+
+    let snapshot = app::http::handlers::snapshot::build().await?;
+    assert!(snapshot.threads.is_empty());
+    assert!(snapshot.turns.is_empty());
+    assert!(
+        snapshot.queued_messages.is_empty(),
+        "the deleted thread's queued message is not sent"
+    );
+    assert!(
+        snapshot.pending_secrets.is_empty(),
+        "the deleted thread's secret request is not sent"
+    );
+    assert_eq!(
+        snapshot.worktrees,
+        vec![protocol::Worktree::from(&seeded.worktree)]
+    );
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_removed_project_stays_while_a_live_thread_uses_it(
+    _app: Application,
+) -> laravel::Result<()> {
+    let seeded = support::seed().await?;
+    let mut project = seeded.project.clone();
+    update!(project {
+        removed_at: Some(laravel::now().timestamp())
+    })
+    .await?;
+    let removed = app::models::Project::find(project.id).await?.unwrap();
+
+    let snapshot = app::http::handlers::snapshot::build().await?;
+    assert_eq!(
+        snapshot.projects,
+        vec![protocol::Project::from(&removed)],
+        "its live thread still references it"
+    );
+    assert!(snapshot.projects[0].removed_at.is_some());
+
+    let mut thread = seeded.thread.clone();
+    update!(thread {
+        deleted_at: Some(laravel::now().timestamp())
+    })
+    .await?;
+    let snapshot = app::http::handlers::snapshot::build().await?;
+    assert!(
+        snapshot.projects.is_empty(),
+        "no live thread references it any more"
+    );
+    Ok(())
+}
+
+#[laravel::test]
+async fn reads_need_a_session(app: Application) {
+    app.get("/api/snapshot").await.assert_unauthorized();
+    app.get("/api/changes/stream?after=0")
+        .await
+        .assert_unauthorized();
+}
+
+#[laravel::test]
+async fn changes_resume_after_a_cursor_in_order(_app: Application) -> laravel::Result<()> {
+    let (first, last) = record_many(3).await?;
+    let resumed = changes::after(first, 100).await?;
+    let sequences: Vec<i64> = resumed.iter().map(|change| change.sequence).collect();
+    assert_eq!(sequences, vec![first + 1, last]);
+    assert!(changes::after(last, 100).await?.is_empty());
+    assert_eq!(changes::after(first, 1).await?.len(), 1);
+    Ok(())
+}
+
+#[laravel::test]
+async fn pruning_keeps_the_newest_window(_app: Application) -> laravel::Result<()> {
+    let (first, last) = record_many(changes::WINDOW + changes::PRUNE_EVERY + 1).await?;
+    let kept = changes::after(first - 1, 100_000).await?;
+    let oldest = kept.first().expect("rows kept").sequence;
+    assert!(oldest > first, "the oldest rows were pruned");
+    assert!(
+        last - oldest + 1 >= changes::WINDOW,
+        "at least the window is kept"
+    );
+    assert!(
+        last - oldest + 1 < changes::WINDOW + changes::PRUNE_EVERY,
+        "no more than one prune period over"
+    );
+    assert!(changes::needs_snapshot(first - 1).await?);
+    assert!(!changes::needs_snapshot(oldest - 1).await?);
+    assert!(!changes::needs_snapshot(last).await?);
+    assert!(changes::needs_snapshot(last + 1).await?);
+    Ok(())
+}
+
+#[laravel::test]
+async fn old_command_receipts_are_pruned_with_the_log(_app: Application) -> laravel::Result<()> {
+    let old = create!(CommandReceipt {
+        command_id: laravel::str::ulid(),
+        created_at: laravel::now() - (changes::RECEIPT_HOURS + 1).hours()
+    })
+    .await?;
+    let fresh = create!(CommandReceipt {
+        command_id: laravel::str::ulid(),
+        created_at: laravel::now()
+    })
+    .await?;
+    record_many(changes::PRUNE_EVERY).await?;
+    assert!(
+        CommandReceipt::find(old.command_id).await?.is_none(),
+        "a receipt older than a day is gone"
+    );
+    assert!(
+        CommandReceipt::find(fresh.command_id).await?.is_some(),
+        "a recent receipt is kept"
+    );
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_stale_cursor_gets_snapshot_required(app: Application) -> laravel::Result<()> {
+    let (first, _) = record_many(changes::WINDOW + changes::PRUNE_EVERY + 1).await?;
+    let token = app::auth::issue_session("tests").await?;
+
+    let response = app
+        .get(format!("/api/changes/stream?after={}", first - 1))
+        .token(&token)
+        .await;
+    response
+        .assert_ok()
+        .assert_header_contains("content-type", "text/event-stream");
+    assert_eq!(
+        response.text(),
+        recorded("snapshot-required.sse"),
+        "the producer's frame matches the contract sample"
+    );
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_cursor_ahead_of_the_log_gets_snapshot_required(app: Application) -> laravel::Result<()> {
+    let token = app::auth::issue_session("tests").await?;
+    let response = app.get("/api/changes/stream?after=999").token(&token).await;
+    assert!(response.text().contains("event: snapshot_required"));
+    Ok(())
+}
