@@ -134,9 +134,13 @@ pub async fn store(
         .join("attachments")
         .join(thread_id.to_string());
     let path = folder.join(file_name(id, name));
-    // written before the row, so a row never points at a file that isn't there
-    std::fs::create_dir_all(&folder)?;
-    std::fs::write(&path, bytes)?;
+    // Written before the row, so a row never points at a file that isn't there. A crash between
+    // the write and the commit leaves the file until the thread's folder is deleted.
+    tokio::fs::create_dir_all(&folder).await?;
+    if let Err(error) = tokio::fs::write(&path, bytes).await {
+        remove_file(&path);
+        return Err(error.into());
+    }
     let now = stored_precision(laravel::now().timestamp());
     let stored = db::transaction(async |_tx| {
         let attachment = create!(Attachment {
