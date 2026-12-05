@@ -1041,3 +1041,72 @@ async fn a_failed_turn_keeps_secret_values_out_of_its_error(
     assert_eq!(turn.error.as_deref(), Some("auth failed for [redacted]"));
     Ok(())
 }
+
+#[laravel::test(app = support::in_temp_home)]
+async fn a_value_answered_after_the_last_write_stays_out_of_the_error(
+    app: Application,
+) -> laravel::Result<()> {
+    let _queue = queue::fake();
+    let (thread, turn) = pending_chat("use the token").await?;
+    let vault = app::secrets::Vault::new(laravel::config().app.base_path.clone());
+    let thread_id = thread.id;
+    let fake = FakeProvider::new(Provider::Claude);
+    // answered once the writer exists, and nothing is written before the turn fails
+    fake.script_from(move |_| {
+        vault
+            .write(
+                thread_id,
+                laravel::str::Ulid::new(),
+                &std::collections::BTreeMap::from([(
+                    "TOKEN".to_owned(),
+                    "ghp_live_value".to_owned(),
+                )]),
+            )
+            .unwrap();
+        vec![ProviderEvent::Failed(
+            "auth failed for ghp_live_value".into(),
+        )]
+    });
+    with_fake(&app, &fake);
+
+    app.job(RunTurn {
+        turn_id: TurnId(turn.id),
+    })
+    .await
+    .assert_succeeded();
+
+    let turn = Turn::find(turn.id).await?.unwrap();
+    assert_eq!(turn.error.as_deref(), Some("auth failed for [redacted]"));
+    Ok(())
+}
+
+#[laravel::test(app = support::in_temp_home)]
+async fn a_failed_last_write_fails_the_turn(app: Application) -> laravel::Result<()> {
+    let _queue = queue::fake();
+    let (thread, turn) = pending_chat("hello").await?;
+    let folder = laravel::config()
+        .app
+        .base_path
+        .join("secrets")
+        .join(thread.id.to_string());
+    let fake = FakeProvider::new(Provider::Claude);
+    // a field that can't be read fails the write that reloads the vault
+    fake.script_from(move |_| {
+        std::fs::create_dir_all(folder.join("request").join("TOKEN")).unwrap();
+        vec![ProviderEvent::Text("done".into()), ProviderEvent::Completed]
+    });
+    with_fake(&app, &fake);
+
+    app.job(RunTurn {
+        turn_id: TurnId(turn.id),
+    })
+    .await
+    .assert_succeeded();
+
+    let turn = Turn::find(turn.id).await?.unwrap();
+    assert_eq!(
+        (turn.status, turn.error.as_deref()),
+        (TurnStatus::Failed, Some("Failed to run provider."))
+    );
+    Ok(())
+}

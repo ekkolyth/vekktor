@@ -248,14 +248,15 @@ impl TurnWriter {
     /// Writes every changed row, with its change row, in one transaction. Rows are re-read
     /// inside it, so a retried transaction writes the same values again.
     pub async fn flush(&mut self) -> laravel::Result<()> {
-        if !self.is_dirty() {
-            return Ok(());
-        }
-        // reloaded every time: a value answered mid-turn must be cut from the rest of the reply
+        // reloaded every time, even with nothing to write: a value answered mid-turn must be cut
+        // from the rest of the reply and from the error a failed turn stores
         for value in secrets::vault().redactions(self.thread_id)? {
             if !self.redactions.contains(&value) {
                 self.redactions.push(value);
             }
+        }
+        if !self.is_dirty() {
+            return Ok(());
         }
         let writer = Redacted { writer: self };
         db::transaction_with_attempts(WRITE_ATTEMPTS, async |_tx| writer.write().await).await?;

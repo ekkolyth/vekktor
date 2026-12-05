@@ -115,9 +115,14 @@ pub async fn run(turn_id: TurnId, factory: &ProviderFactory) -> laravel::Result<
             failed(PROVIDER_FAILED)
         }
     };
-    if let Err(error) = writer.flush().await {
-        tracing::error!(turn_id = %turn.id, error = %error, "failed to write reply");
-    }
+    // a reply whose last write failed is incomplete, whatever the provider reported
+    let end = match writer.flush().await {
+        Ok(()) => end,
+        Err(error) => {
+            tracing::error!(turn_id = %turn.id, error = %error, "failed to write reply");
+            failed(PROVIDER_FAILED)
+        }
+    };
     let end = match end {
         TurnEnd::Failed {
             error,
@@ -320,7 +325,7 @@ async fn session_config(
         }
     };
     // the sandbox drops a readable path that doesn't exist
-    secrets::Vault::new(home.clone()).create_folder(thread.id)?;
+    secrets::vault().create_folder(thread.id)?;
     let instructions = [
         thread_instructions(thread.id),
         checklist_instructions(thread.provider.into()),
