@@ -73,7 +73,7 @@ fn usage_limit() {
         [
             "session 9cef6b77-912b-46ae-8ef1-66e9c14f721a".to_string(),
             format!("text 64B {line}"),
-            "usage_limit 2026-12-02T00:20:00Z".to_string(), // resetsAt 1796170800 s (usage-limit.jsonl:2), claude.ts:429-433
+            "usage_limit 2026-12-02T00:20:00Z".to_string(), // resetsAt 1796170800 s (usage-limit.jsonl:2)
             format!("failed 64B {line}"),
         ]
     );
@@ -93,7 +93,7 @@ fn subagents() {
 
 #[test]
 fn checklist_sample_normalizes_without_failure() {
-    // the sample concatenates several CLI turns; a normalizer ignores frames after its turn ends (claude.ts:302), so start a new one per turn
+    // the sample concatenates several CLI turns; a normalizer ignores frames after its turn ends, so start a new one per turn
     let text = std::fs::read_to_string(format!("{DIR}/checklist.jsonl")).unwrap();
     let mut normalizer = ClaudeNormalizer::new();
     let mut events = Vec::new();

@@ -118,13 +118,13 @@ async fn a_turn_streams_events_and_passes_launch_settings() {
     .unwrap();
     let args: Vec<String> = serde_json::from_value(first["args"].clone()).unwrap();
     assert!(args.contains(&"--append-system-prompt=thread rules".into()));
-    assert!(args.contains(&"--permission-mode=bypassPermissions".into())); // claude.ts:453
+    assert!(args.contains(&"--permission-mode=bypassPermissions".into()));
     let mcp = &args[args.iter().position(|a| a == "--mcp-config").unwrap() + 1];
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(mcp).unwrap(),
         serde_json::json!({"mcpServers": {"vekktor": {"type": "http", "url": "http://127.0.0.1:4000/mcp", "headers": {"Authorization": "Bearer cap"}}}})
-    ); // PY:types.py:925-930
-    assert_eq!(first["env"]["mcpNonblocking"], "0"); // claude.ts:468-475
+    );
+    assert_eq!(first["env"]["mcpNonblocking"], "0");
 }
 
 #[tokio::test]
@@ -189,8 +189,8 @@ async fn stall_fails_the_turn_and_retires_the_session() {
 
 #[tokio::test]
 async fn exit_reports_the_stderr_tail() {
-    // the stub prints "boom" and exits 3 before reading stdin (stub-cli-utils.ts:15-16,42), so `initialize` is never
-    // answered: `Query::start` fails with ProcessExited (Task 10) and `open` still returns a session whose send fails
+    // the stub prints "boom" and exits 3 before reading stdin, so `initialize` is never answered:
+    // `Query::start` fails with ProcessExited and `open` still returns a session whose send fails
     let report = tempfile::NamedTempFile::new().unwrap();
     let mut session = provider(Duration::from_secs(900))
         .open(config(files(
@@ -202,7 +202,7 @@ async fn exit_reports_the_stderr_tail() {
         .await
         .unwrap();
     let events: Vec<_> = session.send(prompt("hi")).await.unwrap().collect().await;
-    assert_eq!(events.last(), Some(&ProviderEvent::Failed("boom".into()))); // claude.ts:824-835
+    assert_eq!(events.last(), Some(&ProviderEvent::Failed("boom".into())));
     assert_eq!(session.process_group_id(), None, "no CLI process runs");
     assert!(!session.is_reusable());
     session.close().await;
@@ -247,7 +247,7 @@ async fn a_skill_mention_becomes_a_slash_command_block() {
     assert_eq!(
         sent["message"]["content"],
         serde_json::json!([{"type": "text", "text": "please /commit this"}, {"type": "text", "text": "/commit this"}])
-    ); // claude.ts:106-119, skill-dispatch.ts:13-34
+    );
 }
 
 #[tokio::test]

@@ -71,7 +71,7 @@ fn cx(root: Option<&str>) -> ReduceContext {
 
 #[test]
 fn first_task_write_creates_the_checklist() {
-    // CS:318-376: no checklist yet → create {id: source.checklistId, threadId, title, revision 1}
+    // no checklist yet → create {id: source.checklistId, threadId, title, revision 1}
     let mut state = active();
     state.checklist = None;
     state.tasks.clear();
@@ -132,7 +132,7 @@ fn attach_root_requires_the_claimed_run() {
 
 #[test]
 fn reparenting_a_task_into_a_cycle_is_rejected() {
-    // CS:433-486: the sample has b under a; putting a under b makes a cycle
+    // the sample has b under a; putting a under b makes a cycle
     let state = active();
     let root = state.runs[0].clone();
     let mut a = state.tasks.iter().find(|t| t.id == "a").unwrap().clone();
@@ -147,7 +147,6 @@ fn reparenting_a_task_into_a_cycle_is_rejected() {
 
 #[test]
 fn a_closed_run_can_no_longer_write() {
-    // CS:567-573 (writable = open) and CS:575-620 (closing)
     let state = active();
     let root = state.runs[0].clone();
     let closed = close_runs(
@@ -167,7 +166,6 @@ fn a_closed_run_can_no_longer_write() {
 
 #[test]
 fn an_identical_batch_does_not_bump_the_revision() {
-    // CS:400-403 (unchanged records keep tasksChanged false), CS:420 (returns state), CS:367-369 (no updateVisibleState)
     let state = active();
     let root = state.runs[0].clone();
     let mut a = state.tasks.iter().find(|t| t.id == "a").unwrap().clone();

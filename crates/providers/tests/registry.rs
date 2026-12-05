@@ -93,13 +93,13 @@ async fn a_leased_or_retired_session_is_not_reused() {
     assert_eq!(
         fake.opened().len(),
         2,
-        "a turn still attached forces a new session (claude.ts:584-595)"
+        "a turn still attached forces a new session"
     );
     drop(held);
     assert_eq!(
         fake.closed(),
         1,
-        "the superseded session closes when its lease ends (EkkoOS closes it at once, claude.ts:584-595)"
+        "the superseded session closes when its lease ends"
     );
     fake.retire_next();
     fake.script(vec![ProviderEvent::Completed]);

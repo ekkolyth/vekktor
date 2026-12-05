@@ -65,7 +65,7 @@ fn every_notification_decodes_into_its_params_type() {
             match (name, line) {
                 ("checklist.jsonl", 24) => assert!(
                     result.is_err() && !untagged,
-                    "the malformed EkkoOS line must stay rejected"
+                    "the malformed recorded line must stay rejected"
                 ),
                 _ => {
                     if let Err(e) = result {
