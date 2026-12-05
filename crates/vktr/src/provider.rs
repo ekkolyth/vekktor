@@ -1,6 +1,5 @@
-//! `vktr provider install|update`: the managed Codex install (ported from T3's
-//! `CodexInstallation.ts`) and Claude Code's own updater and installer (ported from EkkoOS's
-//! provider maintenance).
+//! `vktr provider install|update`: the managed Codex install and Claude Code's own updater and
+//! installer (ported from EkkoOS's provider maintenance).
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -55,10 +54,7 @@ pub fn install_codex(
         version: Some(version.to_owned()),
         path: Some(layout.binary(version)),
     };
-    let complete = std::fs::read(layout.complete_file(version))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<CodexInstallComplete>(&bytes).ok());
-    if complete.is_some_and(|complete| complete.version == version) {
+    if is_complete(&layout, version) {
         activate(&layout, version)?;
         return Ok(installed);
     }
@@ -107,14 +103,31 @@ pub fn install_codex(
             sha256,
         })?,
     )?;
+    place(&layout, &runtime, version)?;
+    activate(&layout, version)?;
+    Ok(installed)
+}
+
+fn is_complete(layout: &CodexLayout, version: &str) -> bool {
+    std::fs::read(layout.complete_file(version))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<CodexInstallComplete>(&bytes).ok())
+        .is_some_and(|complete| complete.version == version)
+}
+
+fn place(layout: &CodexLayout, runtime: &Path, version: &str) -> anyhow::Result<()> {
+    // another install of this version can finish while this one downloads, and Codex may already
+    // run from it; the staged copy is dropped with the staging folder
+    if is_complete(layout, version) {
+        return Ok(());
+    }
     let destination = layout.version_dir(version);
     // a folder without its completion record is a crashed install
     if destination.exists() {
         std::fs::remove_dir_all(&destination)?;
     }
-    std::fs::rename(&runtime, &destination)?;
-    activate(&layout, version)?;
-    Ok(installed)
+    std::fs::rename(runtime, &destination)?;
+    Ok(())
 }
 
 /// Runs `<claude> update`; the error is its last error line, else its last line.
@@ -297,5 +310,52 @@ impl Staging {
 impl Drop for Staging {
     fn drop(&mut self) {
         std::fs::remove_dir_all(&self.dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_install_finished_meanwhile_is_kept_not_replaced() {
+        let home = tempfile::tempdir().unwrap();
+        let layout = CodexLayout::new(home.path());
+        let finished = layout.version_dir("0.166.0");
+        std::fs::create_dir_all(&finished).unwrap();
+        std::fs::write(finished.join("in-use"), "").unwrap();
+        std::fs::write(
+            layout.complete_file("0.166.0"),
+            serde_json::to_string(&CodexInstallComplete {
+                version: "0.166.0".to_owned(),
+                target: "x86_64-unknown-linux-musl".to_owned(),
+                sha256: "0".repeat(64),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let staged = home.path().join("staged");
+        std::fs::create_dir(&staged).unwrap();
+
+        place(&layout, &staged, "0.166.0").unwrap();
+
+        assert!(finished.join("in-use").exists());
+    }
+
+    #[test]
+    fn a_crashed_install_is_replaced() {
+        let home = tempfile::tempdir().unwrap();
+        let layout = CodexLayout::new(home.path());
+        let crashed = layout.version_dir("0.166.0");
+        std::fs::create_dir_all(&crashed).unwrap();
+        std::fs::write(crashed.join("partial"), "").unwrap();
+        let staged = home.path().join("staged");
+        std::fs::create_dir(&staged).unwrap();
+        std::fs::write(staged.join("new"), "").unwrap();
+
+        place(&layout, &staged, "0.166.0").unwrap();
+
+        assert!(crashed.join("new").exists());
+        assert!(!crashed.join("partial").exists());
     }
 }
