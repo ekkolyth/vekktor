@@ -4695,6 +4695,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "claude_agent_sdk",
  "codex_app_server",
  "futures",
  "hex",

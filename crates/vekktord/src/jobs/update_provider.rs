@@ -1,0 +1,211 @@
+use std::ffi::OsString;
+use std::time::Duration;
+
+use laravel::container::Inject;
+use laravel::process::Process;
+use laravel::queue::{Queueable, job};
+use laravel::str::Ulid;
+use laravel::time::ToSpan;
+use protocol::ProviderTaskStatus;
+use protocol::cli::{ProviderInstalled, failure_line};
+
+use crate::config::services::Vktr;
+use crate::diagnostics;
+use crate::models::{Provider, ProviderStatus, ProviderTask, Thread, Turn, TurnStatus};
+use crate::providers_runtime::{self, ProviderFactory};
+use crate::{codex_install, git, provider_status, provider_tasks};
+
+const INSTALL_TIMEOUT_MINUTES: i64 = 10;
+const BUSY_CHECK: Duration = Duration::from_secs(5);
+
+#[derive(Queueable)]
+pub struct UpdateProvider {
+    pub task_id: Ulid,
+}
+
+#[job(tries = 1, timeout = 15.minutes())]
+impl UpdateProvider {
+    async fn handle(self, factory: Inject<ProviderFactory>) -> laravel::Result<()> {
+        if provider_tasks::is_canceled(self.task_id).await? {
+            return Ok(());
+        }
+        let Some(task) = ProviderTask::find(self.task_id).await? else {
+            return Ok(());
+        };
+        provider_tasks::set(task.id, ProviderTaskStatus::Running, None, None).await?;
+        // replacing a binary under a running reply would break it
+        while is_busy(task.provider).await? {
+            laravel::task::sleep(BUSY_CHECK).await;
+        }
+        let outcome = update(task.provider).await;
+        match &outcome {
+            Ok(()) => {
+                provider_tasks::set(task.id, ProviderTaskStatus::Completed, None, None).await?;
+                if task.provider == Provider::Codex {
+                    factory.set_codex(providers_runtime::codex_provider(git::runner_home()));
+                }
+                if let Err(error) = provider_status::refresh().await {
+                    tracing::warn!(error = %error, "failed to refresh provider status");
+                }
+            }
+            Err(error) => {
+                provider_tasks::set(
+                    task.id,
+                    ProviderTaskStatus::Failed,
+                    None,
+                    Some(error.clone()),
+                )
+                .await?;
+            }
+        }
+        dispatch_held_turns(task.provider).await
+    }
+
+    pub async fn failed(self, _error: &laravel::Error) -> laravel::Result<()> {
+        let Some(task) = ProviderTask::find(self.task_id).await? else {
+            return Ok(());
+        };
+        provider_tasks::set(
+            task.id,
+            ProviderTaskStatus::Failed,
+            None,
+            Some(fallback(task.provider)),
+        )
+        .await?;
+        dispatch_held_turns(task.provider).await
+    }
+}
+
+fn fallback(provider: Provider) -> String {
+    format!(
+        "{} update failed",
+        protocol::Provider::from(provider).as_str()
+    )
+}
+
+async fn is_busy(provider: Provider) -> laravel::Result<bool> {
+    let running = Turn::query()
+        .filter(Turn::status.eq(TurnStatus::Running))
+        .get()
+        .await?;
+    for turn in running {
+        if Thread::find(turn.thread_id)
+            .await?
+            .is_some_and(|thread| thread.provider == provider)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Runs `vktr provider install|update`. `Err` is the failure text to store.
+async fn update(provider: Provider) -> Result<(), String> {
+    let Some(arguments) = arguments(provider).await else {
+        return Err(fallback(provider));
+    };
+    let vktr = laravel::config().section::<Vktr>().bin.clone();
+    let command =
+        std::iter::once(OsString::from(vktr)).chain(arguments.into_iter().map(OsString::from));
+    let result = match Process::new(command)
+        .timeout(INSTALL_TIMEOUT_MINUTES.minutes())
+        .run()
+        .await
+    {
+        Ok(result) => result,
+        Err(error) => {
+            tracing::warn!(error = %error, "failed to run vktr provider");
+            return Err(fallback(provider));
+        }
+    };
+    if !result.successful() {
+        let credentials = diagnostics::environment_credentials(std::env::vars());
+        let stderr = diagnostics::redact(&result.error_output(), &credentials);
+        return Err(failure_line(&stderr).unwrap_or_else(|| fallback(provider)));
+    }
+    let installed = result
+        .output()
+        .lines()
+        .map(str::trim)
+        .rfind(|line| !line.is_empty())
+        .and_then(|line| serde_json::from_str::<ProviderInstalled>(line).ok())
+        .filter(|installed| installed.provider == provider.into());
+    if installed.is_none() {
+        let output = protocol::text::last_chars(&result.output(), diagnostics::DIAGNOSTIC_LIMIT);
+        tracing::warn!(output = %output, "vktr provider exited without its result line");
+        return Err(fallback(provider));
+    }
+    Ok(())
+}
+
+/// The `vktr provider …` arguments; `None` when Codex's newest version isn't known.
+async fn arguments(provider: Provider) -> Option<Vec<String>> {
+    let words = |words: &[&str]| {
+        words
+            .iter()
+            .map(|word| (*word).to_owned())
+            .collect::<Vec<_>>()
+    };
+    match provider {
+        Provider::Codex => match codex_install::executable(&git::runner_home()) {
+            None => Some(words(&[
+                "provider",
+                "install",
+                "codex",
+                "--version",
+                codex_app_server::CODEX_VERSION,
+            ])),
+            Some(_) => {
+                let stored = ProviderStatus::find("codex".to_owned())
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|status| status.latest_version);
+                let latest = match stored {
+                    Some(latest) => latest,
+                    None => codex_install::latest().await?,
+                };
+                Some(words(&[
+                    "provider",
+                    "update",
+                    "codex",
+                    "--version",
+                    &latest,
+                ]))
+            }
+        },
+        Provider::Claude => {
+            let installed = Process::new(["claude", "--version"])
+                .timeout(4.seconds())
+                .run()
+                .await
+                .is_ok_and(|result| result.successful());
+            Some(if installed {
+                words(&["provider", "update", "claude"])
+            } else {
+                words(&["provider", "install", "claude"])
+            })
+        }
+    }
+}
+
+/// Turns held while the update ran.
+async fn dispatch_held_turns(provider: Provider) -> laravel::Result<()> {
+    let pending = Turn::query()
+        .filter(Turn::status.eq(TurnStatus::Pending))
+        .get()
+        .await?;
+    for turn in pending {
+        let held = Thread::find(turn.thread_id)
+            .await?
+            .is_some_and(|thread| thread.provider == provider && thread.deleted_at.is_none());
+        if held {
+            crate::jobs::RunTurn {
+                turn_id: protocol::TurnId(turn.id),
+            }
+            .dispatch()
+            .await?;
+        }
+    }
+    Ok(())
+}

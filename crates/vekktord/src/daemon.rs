@@ -204,6 +204,7 @@ pub async fn run(home: &Path, exe: &Path, stop: impl Future<Output = ()>) -> lar
         .ensure_successful()?;
     crate::worktrees::finish_removals().await?;
     crate::turns::recover().await?;
+    install_codex(home).await?;
 
     let supervisor = Supervisor {
         port: pick_port(home)?,
@@ -251,6 +252,23 @@ pub async fn run(home: &Path, exe: &Path, stop: impl Future<Output = ()>) -> lar
     std::fs::remove_file(pid_file(home)).ok();
     std::fs::remove_file(port_file(home)).ok();
     outcome.map(|()| 0)
+}
+
+/// Queues the first install of the pinned Codex; it runs once `queue:work` starts.
+async fn install_codex(home: &Path) -> laravel::Result<()> {
+    if crate::codex_install::executable(home).is_some()
+        || crate::provider_tasks::active(crate::models::Provider::Codex)
+            .await?
+            .is_some()
+    {
+        return Ok(());
+    }
+    crate::provider_tasks::start(
+        protocol::Provider::Codex,
+        protocol::ProviderTaskKind::Update,
+        protocol::CommandId(laravel::str::Ulid::new()),
+    )
+    .await
 }
 
 fn child(kind: Kind, name: &'static str, arguments: &[&str]) -> Child {

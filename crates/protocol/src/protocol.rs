@@ -1,6 +1,7 @@
 pub mod attachments;
 pub mod catalog;
 pub mod checklist;
+pub mod cli;
 mod entities;
 pub mod home;
 mod ids;

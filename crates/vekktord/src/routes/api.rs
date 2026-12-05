@@ -4,7 +4,8 @@ use laravel::routing::Router;
 
 use crate::auth::SessionGuard;
 use crate::http::handlers::{
-    attachments, changes, mcp, pair, projects, queued, secrets, snapshot, threads, worktrees,
+    attachments, changes, mcp, pair, projects, providers, queued, secrets, snapshot, threads,
+    worktrees,
 };
 use crate::http::middleware::check_protocol;
 
@@ -38,6 +39,11 @@ pub fn routes(route: &mut Router) {
             .post("/attachments", attachments::store)
             .middleware(LimitBody::megabytes(21));
         route.get("/attachments/{attachment}", attachments::show);
+        route.post("/providers/{provider}/sign-in", providers::sign_in);
+        route.post("/providers/{provider}/update", providers::update);
+        route.post("/providers/{provider}/usage", providers::usage);
+        route.post("/provider-tasks/{task}/respond", providers::respond);
+        route.post("/provider-tasks/{task}/cancel", providers::cancel);
     });
 
     route.fallback(async || laravel::abort(404));

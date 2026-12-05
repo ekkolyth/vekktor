@@ -3,6 +3,7 @@ pub mod changes;
 pub mod mcp;
 pub mod pair;
 pub mod projects;
+pub mod providers;
 pub mod queued;
 pub mod secrets;
 pub mod snapshot;

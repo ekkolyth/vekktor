@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
 use laravel::container::singleton;
@@ -37,12 +38,22 @@ impl ProviderFactory {
     }
 }
 
+/// The managed Codex under `home`, else `codex` from `PATH`. Read on every send, so an install
+/// that lands mid-session is picked up.
+pub fn codex_binary(home: &std::path::Path) -> PathBuf {
+    crate::codex_install::executable(home).unwrap_or_else(|| "codex".into())
+}
+
+pub fn codex_provider(home: PathBuf) -> Arc<dyn Provider> {
+    Arc::new(providers::codex::CodexProvider::new(Arc::new(move || {
+        Some(codex_binary(&home))
+    })))
+}
+
 #[singleton]
 pub async fn provider_factory() -> laravel::Result<ProviderFactory> {
     Ok(ProviderFactory::new(
         Arc::new(providers::claude::ClaudeProvider::new("claude".into())),
-        Arc::new(providers::codex::CodexProvider::new(Arc::new(|| {
-            Some("codex".into())
-        }))),
+        codex_provider(crate::git::runner_home()),
     ))
 }

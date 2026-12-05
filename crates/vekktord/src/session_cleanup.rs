@@ -123,7 +123,7 @@ pub async fn delete_codex_session(session_id: &str) -> anyhow::Result<()> {
         bail!("Invalid Codex session ID.");
     }
     let command = sandbox::WrappedCommand {
-        program: PathBuf::from("codex"),
+        program: crate::providers_runtime::codex_binary(&crate::git::runner_home()),
         args: vec!["app-server".into()],
         ..Default::default()
     };

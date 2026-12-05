@@ -16,10 +16,10 @@ use crate::changes;
 use crate::checklist;
 use crate::commands::WRITE_ATTEMPTS;
 use crate::git;
-use crate::jobs::RunTurn;
+use crate::jobs::{GenerateTitle, RunTurn};
 use crate::models::{
-    ChecklistRow, Message, ProviderTask, ProviderTaskStatus, Role, SetupStatus, Thread, Turn,
-    TurnStatus, Worktree,
+    ChecklistRow, Message, Provider, ProviderTask, ProviderTaskKind, ProviderTaskStatus, Role,
+    SetupStatus, Thread, Turn, TurnStatus, Worktree,
 };
 use crate::providers_runtime::ProviderFactory;
 use crate::secrets;
@@ -153,6 +153,10 @@ async fn claim(turn_id: TurnId) -> laravel::Result<Option<Claimed>> {
         if thread.deleted_at.is_some() {
             return Ok(None);
         }
+        // the end of the update dispatches the turn again
+        if is_updating(thread.provider).await? {
+            return Ok(None);
+        }
         let worktree = match thread.worktree_id {
             Some(worktree_id) => Some(Worktree::find_or_fail(worktree_id).await?),
             None => None,
@@ -167,6 +171,19 @@ async fn claim(turn_id: TurnId) -> laravel::Result<Option<Claimed>> {
             Some(SetupStatus::Ready) | None => {}
         }
         let user_message = Message::find_or_fail(turn.user_message_id).await?;
+        let first_turn = Turn::query()
+            .filter(Turn::thread_id.eq(thread.id) & Turn::started_at.is_not_null())
+            .first()
+            .await?
+            .is_none();
+        if first_turn {
+            GenerateTitle {
+                thread_id: thread.id,
+                message: user_message.content.clone(),
+            }
+            .dispatch()
+            .await?;
+        }
         let now = stored_precision(laravel::now().timestamp());
         let assistant_message = create!(Message {
             thread_id: thread.id,
@@ -197,6 +214,14 @@ async fn claim(turn_id: TurnId) -> laravel::Result<Option<Claimed>> {
         }))
     }))
     .await
+}
+
+async fn is_updating(provider: Provider) -> laravel::Result<bool> {
+    Ok(crate::provider_tasks::latest(provider)
+        .await?
+        .is_some_and(|task| {
+            task.kind == ProviderTaskKind::Update && task.status == ProviderTaskStatus::Running
+        }))
 }
 
 async fn drive(
