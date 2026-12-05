@@ -11,6 +11,7 @@ use crate::errors::ApiError;
 use crate::http::input;
 use crate::models::Project;
 use crate::projects::{self, KEY_TAKEN};
+use crate::worktrees::stored_precision;
 
 fn live(project: Project) -> Result<Project, ApiError> {
     if project.removed_at.is_some() {
@@ -53,24 +54,31 @@ pub async fn store(request: Request) -> laravel::Result<NoContent> {
 }
 
 pub async fn update(Params(id): Params<Ulid>, request: Request) -> laravel::Result<NoContent> {
-    let mut project = live(Project::find_or_fail(id).await?)?;
+    live(Project::find_or_fail(id).await?)?;
     let input: UpdateProject = input::body(&request)?;
     let name = input
         .name
         .as_deref()
         .map(projects::project_name)
-        .transpose()?
-        .unwrap_or_else(|| project.name.clone());
-    let setup_commands = match &input.setup_commands {
-        Some(commands) => projects::setup_commands(commands)?,
-        None => project.setup_commands.0.clone(),
-    };
-    let env_globs = match &input.env_globs {
-        Some(globs) => projects::env_globs(globs)?,
-        None => project.env_globs.0.clone(),
-    };
+        .transpose()?;
+    let setup_commands = input
+        .setup_commands
+        .as_deref()
+        .map(projects::setup_commands)
+        .transpose()?;
+    let env_globs = input
+        .env_globs
+        .as_deref()
+        .map(projects::env_globs)
+        .transpose()?;
 
     commands::once(input.command_id, async move {
+        // read again inside the transaction, so a removal or another update that landed since
+        // the check above isn't overwritten
+        let mut project = live(Project::find_or_fail(id).await?)?;
+        let name = name.unwrap_or_else(|| project.name.clone());
+        let setup_commands = setup_commands.unwrap_or_else(|| project.setup_commands.0.clone());
+        let env_globs = env_globs.unwrap_or_else(|| project.env_globs.0.clone());
         update!(project {
             name,
             setup_commands: JsonColumn(setup_commands),
@@ -85,14 +93,18 @@ pub async fn update(Params(id): Params<Ulid>, request: Request) -> laravel::Resu
 }
 
 pub async fn destroy(Params(id): Params<Ulid>, request: Request) -> laravel::Result<NoContent> {
-    let mut project = Project::find_or_fail(id).await?;
+    let project = Project::find_or_fail(id).await?;
     let input: CommandOnly = input::body(&request)?;
     if project.removed_at.is_some() {
         return Ok(NoContent);
     }
     commands::once(input.command_id, async move {
+        let mut project = Project::find_or_fail(id).await?;
+        if project.removed_at.is_some() {
+            return Ok(());
+        }
         update!(project {
-            removed_at: Some(laravel::now().timestamp())
+            removed_at: Some(stored_precision(laravel::now().timestamp()))
         })
         .await?;
         changes::record(Entity::Project((&project).into())).await?;

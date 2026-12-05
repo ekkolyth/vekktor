@@ -186,6 +186,24 @@ async fn a_project_is_updated_and_removed(app: Application) -> laravel::Result<(
     assert_eq!(updated.setup_commands, vec!["bun install", "bun run build"]);
     assert!(updated.env_globs.is_empty());
 
+    let blank = app
+        .patch(&uri)
+        .token(&token)
+        .json(UpdateProject {
+            command_id: CommandId::new(),
+            name: None,
+            setup_commands: Some(vec!["  ".into()]),
+            env_globs: None,
+        })
+        .await;
+    blank.assert_unprocessable();
+    assert_error(
+        &blank,
+        ErrorCode::Invalid,
+        app::projects::BLANK_SETUP_COMMAND,
+    );
+    assert_eq!(project_by_key("EKK").await, updated);
+
     app.delete(&uri)
         .token(&token)
         .json(CommandOnly {
@@ -204,6 +222,12 @@ async fn a_project_is_updated_and_removed(app: Application) -> laravel::Result<(
             .await?
             .projects
             .is_empty()
+    );
+    let removed: protocol::Project = (&Project::find_or_fail(project.id.0).await?).into();
+    assert_eq!(
+        support::changes("project").await.last().unwrap().1,
+        Some(protocol::Entity::Project(removed)),
+        "the change row carries the removal time a later read returns"
     );
 
     let gone = app
