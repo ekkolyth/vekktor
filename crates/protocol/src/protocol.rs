@@ -2,6 +2,7 @@ pub mod attachments;
 mod entities;
 pub mod home;
 mod ids;
+pub mod process;
 mod requests;
 mod stream;
 pub mod text;

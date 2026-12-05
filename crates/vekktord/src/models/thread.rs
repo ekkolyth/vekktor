@@ -1,0 +1,46 @@
+use laravel::model::model;
+use laravel::str::Ulid;
+use laravel::time::Timestamp;
+
+use super::Provider;
+
+#[model]
+pub struct Thread {
+    pub id: Ulid,
+    pub project_id: Option<Ulid>,
+    pub worktree_id: Option<Ulid>,
+    pub title: String,
+    pub provider: Provider,
+    pub model: String,
+    pub provider_session_id: Option<String>,
+    pub archived_at: Option<Timestamp>,
+    pub snoozed_until: Option<Timestamp>,
+    pub continue_at: Option<Timestamp>,
+    pub renamed_at: Option<Timestamp>,
+    pub read_at: Option<Timestamp>,
+    pub deleted_at: Option<Timestamp>,
+    pub created_at: Timestamp,
+    pub last_message_at: Timestamp,
+}
+
+impl From<&Thread> for protocol::Thread {
+    fn from(thread: &Thread) -> Self {
+        Self {
+            id: protocol::ThreadId(thread.id),
+            project_id: thread.project_id.map(protocol::ProjectId),
+            worktree_id: thread.worktree_id.map(protocol::WorktreeId),
+            title: thread.title.clone(),
+            provider: thread.provider.into(),
+            model: thread.model.clone(),
+            provider_session_id: thread.provider_session_id.clone(),
+            archived_at: thread.archived_at,
+            snoozed_until: thread.snoozed_until,
+            continue_at: thread.continue_at,
+            renamed_at: thread.renamed_at,
+            read_at: thread.read_at,
+            deleted_at: thread.deleted_at,
+            created_at: thread.created_at,
+            last_message_at: thread.last_message_at,
+        }
+    }
+}
