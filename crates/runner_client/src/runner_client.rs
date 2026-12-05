@@ -1,4 +1,5 @@
 pub mod commands;
+pub mod launcher;
 mod sse;
 pub mod store;
 #[cfg(any(test, feature = "test-support"))]
@@ -114,6 +115,7 @@ pub struct Runner {
     state: ConnectionState,
     endpoint: Option<Arc<Endpoint>>,
     token: Option<String>,
+    keychain_read: bool,
     _connection: Option<Task<()>>,
 }
 
@@ -132,6 +134,7 @@ impl Runner {
             state: ConnectionState::default(),
             endpoint: None,
             token: None,
+            keychain_read: false,
             _connection: None,
         }
     }
@@ -327,7 +330,7 @@ async fn run_connection(this: WeakEntity<Runner>, cx: &mut AsyncApp) {
                 }
                 Some(ClientError::Api(api)) if api.code == ErrorCode::Unauthorized => {
                     // The session is gone (a reset daemon); pair again on the next attempt.
-                    if this.update(cx, |runner, _| runner.token = None).is_err() {
+                    if forget_token(&this, cx).await.is_err() {
                         return;
                     }
                     format!("{error:#}")
@@ -386,7 +389,7 @@ async fn connect_once(this: &WeakEntity<Runner>, cx: &mut AsyncApp) -> anyhow::R
     if store.read_with(cx, |store, _| store.sequence()) == 0 {
         let snapshot = match fetch_snapshot(http.as_ref(), &endpoint, &token).await {
             Err(ClientError::Api(error)) if error.code == ErrorCode::Unauthorized => {
-                this.update(cx, |runner, _| runner.token = None)?;
+                forget_token(this, cx).await?;
                 token =
                     ensure_token(this, connector.as_ref(), http.as_ref(), &endpoint, cx).await?;
                 fetch_snapshot(http.as_ref(), &endpoint, &token).await?
@@ -428,7 +431,9 @@ async fn connect_once(this: &WeakEntity<Runner>, cx: &mut AsyncApp) -> anyhow::R
     }
 }
 
-/// The session token kept in memory, or a new one from pairing.
+/// The session token kept in memory, else the one stored in the keychain by an earlier run
+/// (read once per `Runner`, so a rejected token is never read back), else a new one from
+/// pairing.
 async fn ensure_token(
     this: &WeakEntity<Runner>,
     connector: &dyn Connector,
@@ -436,7 +441,18 @@ async fn ensure_token(
     endpoint: &Endpoint,
     cx: &mut AsyncApp,
 ) -> anyhow::Result<String> {
-    if let Some(token) = this.read_with(cx, |runner, _| runner.token.clone())? {
+    let (token, url, first_read) = this.update(cx, |runner, _| {
+        (
+            runner.token.clone(),
+            launcher::credential_url(runner.config.id),
+            !std::mem::replace(&mut runner.keychain_read, true),
+        )
+    })?;
+    if let Some(token) = token {
+        return Ok(token);
+    }
+    if first_read && let Some(token) = stored_token(&url, cx).await {
+        this.update(cx, |runner, _| runner.token = Some(token.clone()))?;
         return Ok(token);
     }
     let pairing = connector.pairing_token(endpoint).await?;
@@ -451,7 +467,38 @@ async fn ensure_token(
         .await?
         .session_token;
     this.update(cx, |runner, _| runner.token = Some(session.clone()))?;
+    // the session works without the keychain; it only spares pairing on the next start
+    if let Err(error) = cx
+        .update(|cx| cx.write_credentials(&url, "session", session.as_bytes()))
+        .await
+    {
+        log::warn!("failed to store session token error={error:#}");
+    }
     Ok(session)
+}
+
+async fn stored_token(url: &str, cx: &mut AsyncApp) -> Option<String> {
+    match cx.update(|cx| cx.read_credentials(url)).await {
+        Ok(Some((_, bytes))) => String::from_utf8(bytes).ok(),
+        Ok(None) => None,
+        Err(error) => {
+            log::warn!("failed to read session token error={error:#}");
+            None
+        }
+    }
+}
+
+/// The daemon rejected the session (a reset daemon); drop it here and in the keychain so
+/// the next attempt pairs again.
+async fn forget_token(this: &WeakEntity<Runner>, cx: &mut AsyncApp) -> anyhow::Result<()> {
+    let url = this.update(cx, |runner, _| {
+        runner.token = None;
+        launcher::credential_url(runner.config.id)
+    })?;
+    if let Err(error) = cx.update(|cx| cx.delete_credentials(&url)).await {
+        log::warn!("failed to delete session token error={error:#}");
+    }
+    Ok(())
 }
 
 /// Shown wherever the daemon lists its sessions.
@@ -994,5 +1041,33 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[gpui_kit::test]
+    async fn an_empty_keychain_pairs_and_a_401_re_pairs_once(cx: &mut TestAppContext) {
+        // scripted by hand: `paired_with` would queue a 200 snapshot ahead of the 401
+        let daemon = FakeDaemon::new();
+        daemon.respond("POST /api/pair", 200, sample_value("pair-response.json"));
+        let mut unauthorized = sample_value("command-error.json");
+        unauthorized["code"] = serde_json::json!("unauthorized");
+        daemon.respond("GET /api/snapshot", 401, unauthorized);
+        daemon.respond("GET /api/snapshot", 200, sample_value("snapshot.json"));
+        let _stream = daemon.open_stream();
+        let connector = FakeConnector::with(vec![Ok(4000)], vec!["first".into(), "second".into()]);
+        let runner = connect(&daemon, connector, cx);
+        let pairs: Vec<protocol::Pair> = daemon
+            .requests()
+            .into_iter()
+            .filter(|request| request.0 == "POST /api/pair")
+            .map(|request| serde_json::from_slice(&request.2).unwrap())
+            .collect();
+        assert_eq!(
+            pairs
+                .iter()
+                .map(|pair| pair.token.as_str())
+                .collect::<Vec<_>>(),
+            ["first", "second"]
+        );
+        assert!(matches!(state(&runner, cx), ConnectionState::Connected));
     }
 }
