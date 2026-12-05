@@ -23,6 +23,8 @@ pub const MAX_FRAME_BYTES: usize = 2 * 1024 * 1024;
 const MAX_STDERR_LINE_BYTES: usize = 16 * 1024;
 const STDERR_LINES_KEPT: usize = 20;
 const STDERR_TAIL_CHARS: usize = 2_000;
+/// JSON-RPC's code for a method the receiver doesn't implement.
+const METHOD_NOT_FOUND: i64 = -32601;
 
 /// What a JSON-RPC error reply becomes. Downcast the `anyhow::Error` from
 /// [`CodexClient::request`] to read the code.
@@ -54,9 +56,19 @@ struct Shared {
     process_group: AtomicU32,
     kill: Notify,
     stderr_lines: Mutex<VecDeque<String>>,
+    /// The writer's queue; `None` once stdin is closed. Replies to Codex's own requests use it too.
+    lines: Mutex<Option<mpsc::UnboundedSender<String>>>,
 }
 
 impl Shared {
+    fn send_line(&self, line: String) -> anyhow::Result<()> {
+        let lines = self.lines.lock().expect("lines lock");
+        let sender = lines.as_ref().context("Codex stdin is closed.")?;
+        sender
+            .unbounded_send(line)
+            .map_err(|_| anyhow::anyhow!("Codex stdin is closed."))
+    }
+
     /// Sends SIGKILL to the group once. Later calls do nothing, because after the first kill
     /// every member dies and the number is free for the kernel to reuse.
     fn kill_process_group(&self) {
@@ -78,7 +90,6 @@ impl Shared {
 pub struct CodexClient {
     shared: Arc<Shared>,
     next_id: AtomicI64,
-    lines: Mutex<Option<mpsc::UnboundedSender<String>>>,
     notifications: Mutex<Option<mpsc::UnboundedReceiver<ServerNotification>>>,
     exit: watch::Receiver<Option<Exit>>,
     temp_dir: Option<PathBuf>,
@@ -119,6 +130,7 @@ impl CodexClient {
             .take()
             .context("The Codex process has no stderr.")?;
 
+        let (lines_sender, lines_receiver) = mpsc::unbounded();
         let shared = Arc::new(Shared {
             pending: Mutex::new(Some(HashMap::new())),
             oversized_frame: AtomicBool::new(false),
@@ -126,8 +138,8 @@ impl CodexClient {
             process_group: AtomicU32::new(child.id().unwrap_or(0)),
             kill: Notify::new(),
             stderr_lines: Mutex::new(VecDeque::new()),
+            lines: Mutex::new(Some(lines_sender)),
         });
-        let (lines_sender, lines_receiver) = mpsc::unbounded();
         let (notification_sender, notification_receiver) = mpsc::unbounded();
         let (exit_sender, exit_receiver) = watch::channel(None);
 
@@ -157,7 +169,6 @@ impl CodexClient {
         Ok(Self {
             shared,
             next_id: AtomicI64::new(0),
-            lines: Mutex::new(Some(lines_sender)),
             notifications: Mutex::new(Some(notification_receiver)),
             exit: exit_receiver,
             temp_dir: command.temp_dir.clone(),
@@ -238,18 +249,14 @@ impl CodexClient {
     }
 
     pub async fn shutdown(self) {
-        self.lines.lock().expect("lines lock").take();
+        self.shared.lines.lock().expect("lines lock").take();
         self.shared.kill_process_group();
         self.exit().await;
         self.remove_temp_dir();
     }
 
     fn send_line(&self, line: String) -> anyhow::Result<()> {
-        let lines = self.lines.lock().expect("lines lock");
-        let sender = lines.as_ref().context("Codex stdin is closed.")?;
-        sender
-            .unbounded_send(line)
-            .map_err(|_| anyhow::anyhow!("Codex stdin is closed."))
+        self.shared.send_line(line)
     }
 
     fn remove_temp_dir(&self) {
@@ -328,10 +335,22 @@ fn handle_frame(
         tracing::warn!("invalid frame");
         return;
     };
-    let id = frame.get("id").and_then(Value::as_i64);
     let method = frame.get("method").and_then(Value::as_str);
-    match (id, method) {
+    match (frame.get("id"), method) {
+        (Some(id), Some(method)) => {
+            // Codex waits for an answer, so refuse at once rather than leave the turn to stall
+            tracing::warn!(method, "codex server request refused");
+            let reply = json!({
+                "id": id,
+                "error": { "code": METHOD_NOT_FOUND, "message": format!("{method} is not supported") },
+            });
+            let _ = shared.send_line(reply.to_string());
+        }
         (Some(id), None) => {
+            let Some(id) = id.as_i64() else {
+                tracing::warn!("invalid frame");
+                return;
+            };
             let waiting = shared
                 .pending
                 .lock()
@@ -356,7 +375,6 @@ fn handle_frame(
             };
             let _ = sender.send(reply);
         }
-        (Some(_), Some(method)) => tracing::warn!(method, "codex server request ignored"),
         (None, Some(method)) => match serde_json::from_value::<ServerNotification>(frame.clone()) {
             Ok(notification) => {
                 let _ = notifications.unbounded_send(notification);

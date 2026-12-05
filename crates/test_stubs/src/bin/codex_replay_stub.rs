@@ -22,6 +22,7 @@ struct Stub {
     directory: PathBuf,
     hang: bool,
     preserve_ids: bool,
+    exit_after_replay: bool,
     thread_id: Mutex<String>,
     turn_id: String,
     playback: AtomicU64,
@@ -52,24 +53,34 @@ impl Stub {
         frame.to_string()
     }
 
-    /// Prints each line of `file` 10 ms apart. A later replay supersedes this one.
-    fn replay(&self, file: &Path, bind: bool) {
+    /// Prints each line of `file` 10 ms apart. A later replay supersedes this one. Returns false
+    /// when it was superseded before the end.
+    fn replay(&self, file: &Path, bind: bool) -> bool {
         let current = self.playback.fetch_add(1, Ordering::SeqCst) + 1;
         if self.hang {
-            return;
+            return true;
         }
         let text = std::fs::read_to_string(file)
             .unwrap_or_else(|error| panic!("read {}: {error}", file.display()));
         for line in text.trim_end().split('\n') {
             thread::sleep(Duration::from_millis(10));
             if self.playback.load(Ordering::SeqCst) != current {
-                return;
+                return false;
             }
             if bind {
                 println!("{}", self.bind_turn(line));
             } else {
                 println!("{line}");
             }
+        }
+        true
+    }
+
+    /// With `--exit-after-replay`, exits once the turn's replay, or the interrupt replay that
+    /// superseded it, has printed its last line.
+    fn finish_replay(&self, finished: bool) {
+        if finished && self.exit_after_replay {
+            std::process::exit(0);
         }
     }
 }
@@ -103,13 +114,12 @@ fn main() {
         args.next()
             .expect("usage: codex_replay_stub <directory> [flags]"),
     );
-    let mut args: Vec<String> = args.collect();
+    let args: Vec<String> = args.collect();
     if let Some(index) = args.iter().position(|arg| arg == "--grandchild-pid-file") {
         let pid_file = args
             .get(index + 1)
             .expect("--grandchild-pid-file needs a path")
             .clone();
-        args.drain(index..=index + 1);
         leave_grandchild_and_exit(&pid_file);
     }
     let honor_exclude_turns = args.iter().any(|arg| arg == "--honor-exclude-turns");
@@ -136,6 +146,7 @@ fn main() {
         directory,
         hang: cli.hang,
         preserve_ids,
+        exit_after_replay,
         thread_id: Mutex::new(String::new()),
         playback: AtomicU64::new(0),
     });
@@ -148,6 +159,10 @@ fn main() {
             continue;
         };
         test_stubs::report(&cli.report, &request);
+        // an answer to one of the replayed server requests; the report keeps it for the test
+        if request.get("method").is_none() {
+            continue;
+        }
         let method = request["method"].as_str().unwrap_or_default();
         if method == "initialized" {
             initialized = true;
@@ -195,16 +210,17 @@ fn main() {
                 .directory
                 .join(if resume { "resume.jsonl" } else { "turn.jsonl" });
             thread::spawn(move || {
-                stub.replay(&file, !stub.preserve_ids);
-                if exit_after_replay {
-                    std::process::exit(0);
-                }
+                let finished = stub.replay(&file, !stub.preserve_ids);
+                stub.finish_replay(finished);
             });
         }
         if method == "turn/interrupt" {
             let stub = Arc::clone(&stub);
             let file = stub.directory.join("interrupt.jsonl");
-            thread::spawn(move || stub.replay(&file, true));
+            thread::spawn(move || {
+                let finished = stub.replay(&file, true);
+                stub.finish_replay(finished);
+            });
         }
     }
 }
