@@ -214,18 +214,20 @@ pub async fn resume_setup(worktree_id: Ulid) -> laravel::Result<()> {
     Ok(())
 }
 
-/// Creates (or reuses) the git worktree. Returns the user-facing failure message on error.
+/// Creates (or reuses) the git worktree. Returns whether it created the checkout, or the
+/// user-facing failure message on error. An empty folder at `path` counts as absent: it is what
+/// a daemon killed during `fetch` leaves behind.
 pub async fn ensure_checkout(
     project: &Project,
     worktree: &Worktree,
     path: &Path,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let repository = Path::new(&project.path);
     let default_branch = project
         .default_branch
         .as_deref()
         .ok_or(REPOSITORY_NOT_READY)?;
-    if tokio::fs::try_exists(path).await.unwrap_or(false) {
+    if tokio::fs::try_exists(path).await.unwrap_or(false) && !is_empty_directory(path).await {
         let top_level = git::git(path, &["rev-parse", "--show-toplevel"])
             .await
             .map_err(|_| FOREIGN_FOLDER.to_owned())?;
@@ -238,7 +240,7 @@ pub async fn ensure_checkout(
             .await
             .map_err(|_| FOREIGN_FOLDER.to_owned())?;
         return if ours == theirs {
-            Ok(())
+            Ok(false)
         } else {
             Err(FOREIGN_FOLDER.to_owned())
         };
@@ -252,7 +254,14 @@ pub async fn ensure_checkout(
         // Empty only when git made nothing; a half-made checkout is left for the failure.
         tokio::fs::remove_dir(path).await.ok();
     }
-    created
+    created.map(|()| true)
+}
+
+async fn is_empty_directory(path: &Path) -> bool {
+    match tokio::fs::read_dir(path).await {
+        Ok(mut entries) => matches!(entries.next_entry().await, Ok(None)),
+        Err(_) => false,
+    }
 }
 
 async fn create_worktree(

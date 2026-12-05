@@ -25,7 +25,11 @@ pub const SETUP_STOPPED: &str = "Setup stopped unexpectedly. Retry it.";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Prepared {
-    Ready(Vec<String>),
+    /// `fresh`: this prepare made the checkout, so no command has run on it yet.
+    Ready {
+        commands: Vec<String>,
+        fresh: bool,
+    },
     Failed(String),
 }
 
@@ -59,7 +63,13 @@ impl SetupWorktree {
                 .await?;
             let failure = match prepared {
                 Prepared::Failed(error) => Some(error),
-                Prepared::Ready(listed) => {
+                Prepared::Ready {
+                    commands: listed,
+                    fresh,
+                } => {
+                    if fresh {
+                        next_command = 0;
+                    }
                     let list = commands.get_or_insert(listed).clone();
                     let mut failure = None;
                     for (index, command) in list.into_iter().enumerate().skip(next_command) {
@@ -128,14 +138,18 @@ async fn prepare(worktree_id: Ulid) -> laravel::Result<Prepared> {
     let worktree = worktrees::mark(worktree_id, SetupStatus::Running, None).await?;
     let project = Project::find_or_fail(worktree.project_id).await?;
     let path = worktrees::path_for(project.id, &worktree.folder);
-    if let Err(error) = worktrees::ensure_checkout(&project, &worktree, &path).await {
-        return Ok(Prepared::Failed(error));
-    }
+    let fresh = match worktrees::ensure_checkout(&project, &worktree, &path).await {
+        Ok(fresh) => fresh,
+        Err(error) => return Ok(Prepared::Failed(error)),
+    };
     worktrees::record_path(worktree_id, &path).await?;
     if let Err(error) = worktrees::copy_env_files(&project, &path).await {
         return Ok(Prepared::Failed(error));
     }
-    Ok(Prepared::Ready(project.setup_commands.0.clone()))
+    Ok(Prepared::Ready {
+        commands: project.setup_commands.0.clone(),
+        fresh,
+    })
 }
 
 /// Every path is resolved first: the sandbox refuses a path that runs through a symlink.

@@ -434,3 +434,69 @@ async fn a_smudge_filter_planted_in_the_project_git_config_cannot_write_outside_
     );
     Ok(())
 }
+
+#[laravel::test(app = support::in_temp_home)]
+async fn an_empty_checkout_folder_left_by_a_crash_is_reused_as_absent(
+    _app: Application,
+) -> laravel::Result<()> {
+    let repository = support::git_repository().await;
+    let project = project(&repository.to_string_lossy(), vec![], vec![]).await?;
+    let _workflows = workflow::fake();
+    let worktree = db::transaction(async |_tx| worktrees::create(&project).await).await?;
+    let path = worktrees::path_for(project.id, &worktree.folder);
+    // What a daemon killed during `fetch` leaves behind: the folder, nothing in it.
+    std::fs::create_dir_all(&path)?;
+
+    worktrees::ensure_checkout(&project, &worktree, &path)
+        .await
+        .expect("checkout created");
+
+    assert!(path.join("README.md").exists());
+    Ok(())
+}
+
+#[laravel::test(app = support::in_temp_home)]
+async fn a_woken_run_on_a_recreated_checkout_runs_every_command_again(
+    app: Application,
+) -> laravel::Result<()> {
+    let repository = support::git_repository().await;
+    let project = project(
+        &repository.to_string_lossy(),
+        vec!["first".into(), "second".into()],
+        vec![],
+    )
+    .await?;
+    let _workflows = workflow::fake();
+    let worktree = db::transaction(async |_tx| worktrees::create(&project).await).await?;
+
+    let run = app
+        .workflow(SetupWorktree {
+            worktree_id: worktree.id,
+        })
+        .with_step("command 0 attempt 0", CommandOutcome::Succeeded)
+        .with_step("command 1 attempt 0", CommandOutcome::Failed("boom".into()))
+        .with_step("command 0 attempt 1", CommandOutcome::Succeeded)
+        .with_step("command 1 attempt 1", CommandOutcome::Succeeded)
+        .await;
+    run.assert_waiting_for(worktrees::retry_token(worktree.id));
+    // The removal that Task 6 allows while setup is failed: the checkout is deleted.
+    let path = worktrees::path_for(project.id, &worktree.folder);
+    support::fixture_git(
+        &repository,
+        &[
+            "worktree",
+            "remove",
+            "--force",
+            "--",
+            &path.to_string_lossy(),
+        ],
+    )
+    .await;
+
+    run.resume(worktrees::retry_token(worktree.id), ()).await;
+
+    run.assert_completed()
+        .assert_step_ran("command 0 attempt 1")
+        .assert_step_ran("command 1 attempt 1");
+    Ok(())
+}
