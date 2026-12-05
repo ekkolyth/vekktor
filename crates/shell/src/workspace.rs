@@ -63,7 +63,7 @@ impl Workspace {
     }
 
     /// Re-subscribes when the active runner changes, so the banner follows the runner on
-    /// screen.
+    /// screen, and clears the center, which showed the previous runner's thread.
     fn watch_active_runner(&mut self, cx: &mut Context<Self>) {
         let active = self.runners.read(cx).active();
         let id = active.as_ref().map(|runner| runner.read(cx).config().id);
@@ -71,6 +71,7 @@ impl Workspace {
             return;
         }
         self.watched_runner = id;
+        self.center = Center::Empty;
         self.connection_subscription = active.map(|runner| {
             let store = runner.read(cx).store();
             cx.subscribe(&store, |_, _, event: &StoreEvent, cx| {
@@ -84,8 +85,6 @@ impl Workspace {
     fn switch_runner(&mut self, action: &SwitchRunner, _: &mut Window, cx: &mut Context<Self>) {
         self.runners
             .update(cx, |list, cx| list.set_active(action.id, cx));
-        self.center = Center::Empty;
-        cx.notify();
     }
 
     fn open_runners(&mut self, _: &OpenRunners, window: &mut Window, cx: &mut Context<Self>) {
@@ -181,6 +180,18 @@ pub(crate) mod tests {
         cx: &mut TestAppContext,
         runners: &[&str],
     ) -> (gpui_kit::AnyWindowHandle, tempfile::TempDir) {
+        let (window, _, dir) = open_workspace(cx, runners);
+        (window, dir)
+    }
+
+    fn open_workspace(
+        cx: &mut TestAppContext,
+        runners: &[&str],
+    ) -> (
+        gpui_kit::AnyWindowHandle,
+        Entity<Workspace>,
+        tempfile::TempDir,
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let window = cx.update(|cx| {
             gpui_kit::init(cx);
@@ -215,9 +226,8 @@ pub(crate) mod tests {
                 |window, cx| cx.new(|cx| Workspace::new(window, cx)),
             )
             .unwrap()
-            .0
         });
-        (window, dir)
+        (window.0, window.1, dir)
     }
 
     fn painted(window: &gpui_kit::Window) -> Vec<String> {
@@ -310,6 +320,59 @@ pub(crate) mod tests {
             let list = runner_client::runner_list::RunnerList::global(cx).read(cx);
             assert_eq!(list.active().unwrap().read(cx).config().name, "lab");
         });
+    }
+
+    struct OpenThread;
+
+    impl Render for OpenThread {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+        }
+    }
+
+    fn show_thread(cx: &mut TestAppContext, workspace: &Entity<Workspace>) {
+        cx.update(|cx| {
+            let view = cx.new(|_| OpenThread).into();
+            workspace.update(cx, |workspace, _| workspace.center = Center::Thread(view));
+        });
+    }
+
+    fn shows_thread(cx: &mut TestAppContext, workspace: &Entity<Workspace>) -> bool {
+        cx.update(|cx| matches!(workspace.read(cx).center, Center::Thread(_)))
+    }
+
+    #[gpui_kit::test]
+    fn removing_the_active_runner_resets_the_center(cx: &mut TestAppContext) {
+        let (_window, workspace, _dir) = open_workspace(cx, &["here", "lab"]);
+        show_thread(cx, &workspace);
+        cx.update(|cx| {
+            let list = runner_client::runner_list::RunnerList::global(cx);
+            let active = list.read(cx).active().unwrap().read(cx).config().id;
+            list.update(cx, |list, cx| list.remove(active, cx));
+        });
+        cx.run_until_parked();
+        assert!(!shows_thread(cx, &workspace));
+    }
+
+    #[gpui_kit::test]
+    fn picking_the_active_runner_keeps_the_open_view(cx: &mut TestAppContext) {
+        let (window, workspace, _dir) = open_workspace(cx, &["here", "lab"]);
+        show_thread(cx, &workspace);
+        let active = cx.update(|cx| {
+            runner_client::runner_list::RunnerList::global(cx)
+                .read(cx)
+                .active()
+                .unwrap()
+                .read(cx)
+                .config()
+                .id
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.dispatch_action(Box::new(SwitchRunner { id: active }), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(shows_thread(cx, &workspace));
     }
 
     #[gpui_kit::test]

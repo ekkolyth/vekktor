@@ -20,6 +20,7 @@ pub fn client_file_path() -> PathBuf {
 /// The persisted part of the list. `last_sequence` is not here: the app refetches the
 /// snapshot at start.
 #[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct ClientFile {
     pub runners: Vec<RunnerConfig>,
     pub active: Option<Ulid>,
@@ -190,10 +191,19 @@ fn read_client_file(path: &Path) -> ClientFile {
         }
     };
     serde_json::from_slice(&bytes).unwrap_or_else(|error| {
+        // The next save would overwrite the file, so keep the user's runners next to it.
+        let moved_to = path.with_extension("json.bad");
         log::error!(
-            "failed to parse client file path={} error={error:#}",
-            path.display()
+            "failed to parse client file path={} moved_to={} error={error:#}",
+            path.display(),
+            moved_to.display()
         );
+        if let Err(error) = std::fs::rename(path, &moved_to) {
+            log::error!(
+                "failed to move client file path={} error={error:#}",
+                path.display()
+            );
+        }
         ClientFile::default()
     })
 }
@@ -262,5 +272,56 @@ mod tests {
             assert_eq!(list.runners()[0].read(cx).config().name, "lab");
             assert_eq!(list.last_project(lab.id), Some(project));
         });
+    }
+
+    #[gpui_kit::test]
+    fn a_file_missing_a_later_field_loads_its_runners(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("client.json");
+        let id = Ulid::new();
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&serde_json::json!({
+                "runners": [{ "id": id, "name": "lab", "kind": "local" }],
+                "active": id,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        cx.update(|cx| RunnerList::init(path, Arc::new(|_| FakeConnector::never()), cx));
+        cx.update(|cx| {
+            let list = RunnerList::global(cx).read(cx);
+            assert_eq!(list.runners().len(), 1);
+            assert_eq!(list.active().unwrap().read(cx).config().id, id);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn an_unparseable_file_is_moved_aside_before_a_save(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("client.json");
+        let broken = b"{\"runners\": [],}".to_vec();
+        std::fs::write(&path, &broken).unwrap();
+        cx.update(|cx| RunnerList::init(path.clone(), Arc::new(|_| FakeConnector::never()), cx));
+        cx.update(|cx| {
+            RunnerList::global(cx).update(cx, |list, cx| {
+                assert!(list.runners().is_empty());
+                list.add(
+                    RunnerConfig {
+                        id: Ulid::new(),
+                        name: "here".into(),
+                        kind: RunnerKind::Local,
+                    },
+                    cx,
+                );
+            })
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            std::fs::read(dir.path().join("client.json.bad")).unwrap(),
+            broken
+        );
+        let saved: ClientFile = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved.runners.len(), 1);
     }
 }
