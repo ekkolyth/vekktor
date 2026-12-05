@@ -32,6 +32,7 @@ pub struct RunnerStore {
     /// in this list is the latest one.
     checklist_runs: Vec<ChecklistAgentRun>,
     transcripts: HashMap<ThreadId, Transcript>,
+    last_generation: u64,
 }
 
 #[derive(Default)]
@@ -46,6 +47,9 @@ pub struct Transcript {
     /// Rows that arrived while a page was loading for messages the page will bring, in
     /// arrival order; they are newer than the page, so they're replayed over it.
     pub(crate) pending: Vec<Entity>,
+    /// Set when the transcript is created, so a page requested for an earlier transcript
+    /// of the thread (dropped by a refetch) is not merged into this one.
+    pub(crate) generation: u64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -751,14 +755,17 @@ impl RunnerStore {
 
     /// An empty transcript while page one loads, so message changes for the thread land in
     /// it instead of being dropped.
-    pub(crate) fn start_transcript(&mut self, thread: ThreadId) {
+    pub(crate) fn start_transcript(&mut self, thread: ThreadId) -> u64 {
+        self.last_generation += 1;
         self.transcripts.insert(
             thread,
             Transcript {
                 loading_older: true,
+                generation: self.last_generation,
                 ..Transcript::default()
             },
         );
+        self.last_generation
     }
 
     /// Back to "not loaded" after page one failed, so the next `load_older` asks for page
@@ -902,11 +909,6 @@ mod tests {
     fn a_deleted_thread_drops_its_children(cx: &mut TestAppContext) {
         let snapshot: protocol::Snapshot = sample("snapshot.json");
         let thread = snapshot.threads[0].clone();
-        let store = cx.new(|_| RunnerStore::default());
-        store.update(cx, |store, cx| {
-            store.apply_snapshot(snapshot.clone(), cx);
-            store.apply_page(thread.id, sample("message-page.json"), cx);
-        });
         let mut deleted = thread.clone();
         deleted.deleted_at = Some(thread.last_message_at);
         let upsert = protocol::Change {
@@ -921,19 +923,32 @@ mod tests {
         delete.sequence = snapshot.sequence + 2;
         delete.entity = protocol::EntityKind::Thread;
         delete.entity_id = thread.id.0.to_string();
-        store.update(cx, |store, cx| {
-            store.apply_change(upsert, cx);
-            store.apply_change(delete, cx);
-        });
-        store.read_with(cx, |store, _| {
-            assert!(store.thread(thread.id).is_none());
-            assert!(store.threads().all(|row| row.id != thread.id));
-            assert!(store.latest_turn(thread.id).is_none());
-            assert!(store.queued_for(thread.id).is_empty());
-            assert!(store.pending_secrets(thread.id).is_empty());
-            assert!(store.checklist_for(thread.id).is_none());
-            assert!(store.transcript(thread.id).is_none());
-        });
+        // the delete alone must drop the children too, not only the upsert before it
+        for changes in [vec![upsert, delete.clone()], vec![delete]] {
+            let store = cx.new(|_| RunnerStore::default());
+            store.update(cx, |store, cx| {
+                store.apply_snapshot(snapshot.clone(), cx);
+                store.apply_page(thread.id, sample("message-page.json"), cx);
+            });
+            store.read_with(cx, |store, _| {
+                assert!(store.latest_turn(thread.id).is_some());
+                assert!(store.transcript(thread.id).is_some());
+            });
+            store.update(cx, |store, cx| {
+                for change in changes {
+                    store.apply_change(change, cx);
+                }
+            });
+            store.read_with(cx, |store, _| {
+                assert!(store.thread(thread.id).is_none());
+                assert!(store.threads().all(|row| row.id != thread.id));
+                assert!(store.latest_turn(thread.id).is_none());
+                assert!(store.queued_for(thread.id).is_empty());
+                assert!(store.pending_secrets(thread.id).is_empty());
+                assert!(store.checklist_for(thread.id).is_none());
+                assert!(store.transcript(thread.id).is_none());
+            });
+        }
     }
 
     /// Checklist rows arrive with a thread's first page, then by change.

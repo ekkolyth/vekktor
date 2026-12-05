@@ -288,12 +288,15 @@ impl Runner {
         cx: &mut Context<Runner>,
     ) -> Task<Result<(), ClientError>> {
         let store = self.store.clone();
-        let (before, first_page) = match store.read(cx).transcript(thread) {
+        let (before, loaded) = match store.read(cx).transcript(thread) {
             Some(transcript) if transcript.loading_older || !transcript.has_more => {
                 return Task::ready(Ok(()));
             }
-            Some(transcript) => (transcript.messages.first().map(|message| message.id), false),
-            None => (None, true),
+            Some(transcript) => (
+                transcript.messages.first().map(|message| message.id),
+                Some(transcript.generation),
+            ),
+            None => (None, None),
         };
         let request = self.send(
             GetMessages {
@@ -302,17 +305,28 @@ impl Runner {
             },
             cx,
         );
-        if first_page {
-            store.update(cx, |store, cx| {
-                store.start_transcript(thread);
+        let generation = match loaded {
+            None => store.update(cx, |store, cx| {
                 cx.notify();
-            });
-        } else {
-            set_loading_older(&store, thread, true, cx);
-        }
+                store.start_transcript(thread)
+            }),
+            Some(generation) => {
+                set_loading_older(&store, thread, true, cx);
+                generation
+            }
+        };
+        let first_page = loaded.is_none();
         cx.spawn(async move |_, cx| {
             let result = request.await;
             store.update(cx, |store, cx| {
+                // a refetch dropped the transcript this page was asked for; merging it into
+                // the new one would leave a gap between it and the new page one
+                if store
+                    .transcript(thread)
+                    .is_none_or(|transcript| transcript.generation != generation)
+                {
+                    return;
+                }
                 match &result {
                     Ok(page) => store.apply_page(thread, page.clone(), cx),
                     Err(_) if first_page => store.drop_transcript(thread),
@@ -1485,6 +1499,60 @@ mod tests {
                 store.transcript(thread).unwrap().messages.len(),
                 page.messages.len()
             );
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn an_older_page_answered_after_a_refetch_is_dropped(cx: &mut TestAppContext) {
+        let page: protocol::MessagePage = sample("message-page.json");
+        let thread = page.messages[0].thread_id;
+        let daemon = FakeDaemon::paired_with(sample_value("snapshot.json"));
+        let _stream = daemon.open_stream();
+        let mut first_page = sample_value("message-page.json");
+        first_page["has_more"] = serde_json::json!(true);
+        daemon.respond(
+            &format!("GET /api/threads/{thread}/messages"),
+            200,
+            first_page,
+        );
+        daemon.respond(
+            &format!(
+                "GET /api/threads/{thread}/messages?before={}",
+                page.messages[0].id
+            ),
+            200,
+            older_page(page.messages[0].id),
+        );
+        let runner = connect(
+            &daemon,
+            FakeConnector::with(vec![Ok(4000)], vec!["pairing".into()]),
+            cx,
+        );
+        runner
+            .update(cx, |runner, cx| runner.load_older(thread, cx))
+            .await
+            .unwrap();
+
+        let older = runner.update(cx, |runner, cx| runner.load_older(thread, cx));
+        let mut refetched = sample_value("snapshot.json");
+        refetched["sequence"] = serde_json::json!(refetched["sequence"].as_i64().unwrap() + 500);
+        runner.update(cx, |runner, cx| {
+            runner.store().update(cx, |store, cx| {
+                store.apply_snapshot(serde_json::from_value(refetched).unwrap(), cx)
+            })
+        });
+        let reloaded = runner.update(cx, |runner, cx| runner.load_older(thread, cx));
+        older.await.unwrap();
+        reloaded.await.unwrap();
+
+        runner.read_with(cx, |runner, cx| {
+            let store = runner.store().read(cx);
+            let transcript = store.transcript(thread).unwrap();
+            let ids: Vec<_> = transcript.messages.iter().map(|row| row.id).collect();
+            let page_ids: Vec<_> = page.messages.iter().map(|row| row.id).collect();
+            assert_eq!(ids, page_ids);
+            assert!(transcript.has_more);
+            assert!(!transcript.loading_older);
         });
     }
 
