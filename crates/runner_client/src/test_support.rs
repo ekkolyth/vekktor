@@ -121,6 +121,8 @@ pub struct FakeDaemon {
     streams: Mutex<VecDeque<mpsc::UnboundedReceiver<String>>>,
     /// `(key, authorization, body)` per request, in arrival order.
     requests: Mutex<Vec<(String, Option<String>, Vec<u8>)>>,
+    /// `(key, content-type)` per request, in arrival order.
+    content_types: Mutex<Vec<(String, Option<String>)>>,
 }
 
 impl FakeDaemon {
@@ -198,6 +200,10 @@ impl FakeDaemon {
         self.requests.lock().unwrap().clone()
     }
 
+    pub fn content_types(&self) -> Vec<(String, Option<String>)> {
+        self.content_types.lock().unwrap().clone()
+    }
+
     pub fn client(self: &Arc<Self>) -> Arc<dyn HttpClient> {
         let daemon = self.clone();
         FakeHttpClient::create(move |request| {
@@ -230,6 +236,15 @@ impl FakeDaemon {
             .get("authorization")
             .and_then(|value| value.to_str().ok())
             .map(str::to_string);
+        let content_type = request
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
+        self.content_types
+            .lock()
+            .unwrap()
+            .push((key.clone(), content_type));
         let mut body = Vec::new();
         request.into_body().read_to_end(&mut body).await?;
         self.requests

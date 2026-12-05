@@ -1,3 +1,9 @@
+/// Per message; the app refuses more before uploading and the daemon refuses them again.
+pub const MAX_ATTACHMENTS: usize = 10;
+pub const MAX_ATTACHMENT_BYTES: u64 = 20 * 1024 * 1024;
+pub const TOO_MANY_ATTACHMENTS: &str = "Attach up to 10 files.";
+pub const ATTACHMENT_TOO_LARGE: &str = "Files can be up to 20 MiB.";
+
 /// Extension → MIME type of every image the providers take natively (EkkoOS `isImageInput`).
 pub const IMAGE_TYPES: [(&str, &str); 5] = [
     ("png", "image/png"),

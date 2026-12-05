@@ -1547,6 +1547,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "composer"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "gpui-kit",
+ "lsp-types",
+ "protocol",
+ "runner_client",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "concurrent-queue"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9534,6 +9547,7 @@ dependencies = [
 name = "thread_view"
 version = "0.1.0"
 dependencies = [
+ "composer",
  "futures",
  "gpui-kit",
  "jiff 1.1.0",
@@ -10321,6 +10335,7 @@ name = "vekktor"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "composer",
  "gpui-kit",
  "runner_client",
  "serde",

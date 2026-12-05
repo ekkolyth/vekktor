@@ -1,0 +1,309 @@
+use std::path::PathBuf;
+
+use gpui_kit::component::WindowExt as _;
+use gpui_kit::component::attachment::{
+    Attachment, AttachmentContent, AttachmentGroup, AttachmentStatus, AttachmentTitle,
+};
+use gpui_kit::component::notification::Notification;
+use gpui_kit::{
+    AnyElement, AppContext as _, ClipboardEntry, ClipboardItem, Context, Entity, IntoElement as _,
+    ParentElement as _, PathPromptOptions, Task, Window,
+};
+use protocol::AttachmentId;
+use protocol::attachments::{
+    ATTACHMENT_TOO_LARGE, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS, TOO_MANY_ATTACHMENTS,
+    image_mime_for,
+};
+
+use crate::Composer;
+
+pub(crate) struct PendingAttachment {
+    /// Stable across removals, so a finished upload finds its chip.
+    key: u64,
+    name: String,
+    pub(crate) status: AttachmentStatus,
+    pub(crate) id: Option<AttachmentId>,
+}
+
+impl Composer {
+    pub fn attachment_count(&self) -> usize {
+        self.attachments.len()
+    }
+
+    /// Refuses the whole batch over the 10-file limit and each file over 20 MiB, then
+    /// uploads the rest.
+    pub fn add_files(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.attachments.len() + paths.len() > MAX_ATTACHMENTS {
+            window.push_notification(Notification::error(TOO_MANY_ATTACHMENTS), cx);
+            return;
+        }
+        let sizes = cx.background_spawn(async move {
+            paths
+                .into_iter()
+                .map(|path| {
+                    let size = std::fs::metadata(&path).map(|metadata| metadata.len());
+                    (path, size)
+                })
+                .collect::<Vec<_>>()
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let files = sizes.await;
+            this.update_in(cx, |this, window, cx| {
+                for (path, size) in files {
+                    match size {
+                        Ok(size) if size > MAX_ATTACHMENT_BYTES => {
+                            window.push_notification(Notification::error(ATTACHMENT_TOO_LARGE), cx)
+                        }
+                        Ok(_) => {
+                            let name = path.file_name().map_or_else(String::new, |name| {
+                                name.to_string_lossy().into_owned()
+                            });
+                            let bytes = cx.background_spawn(async move { std::fs::read(&path) });
+                            this.upload(name, bytes, window, cx);
+                        }
+                        Err(error) => {
+                            window.push_notification(Notification::error(error.to_string()), cx)
+                        }
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub(crate) fn pick_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: None,
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let paths = match picked.await {
+                Ok(Ok(Some(paths))) => paths,
+                // cancelled, or the picker went away with the window
+                Ok(Ok(None)) | Err(_) => return,
+                Ok(Err(error)) => {
+                    cx.update(|window, cx| {
+                        window.push_notification(Notification::error(error.to_string()), cx)
+                    })
+                    .ok();
+                    return;
+                }
+            };
+            this.update_in(cx, |this, window, cx| this.add_files(paths, window, cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    /// Copied files attach like picked ones; a copied image uploads as `pasted-<n>.<ext>`.
+    /// Text falls through to the editor.
+    pub(crate) fn paste(
+        &mut self,
+        item: &ClipboardItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mut consumed = false;
+        for entry in item.entries() {
+            match entry {
+                ClipboardEntry::ExternalPaths(paths) => {
+                    self.add_files(paths.paths().to_vec(), window, cx);
+                    consumed = true;
+                }
+                ClipboardEntry::Image(image) => {
+                    if self.attachments.len() >= MAX_ATTACHMENTS {
+                        window.push_notification(Notification::error(TOO_MANY_ATTACHMENTS), cx);
+                    } else if image.bytes.len() as u64 > MAX_ATTACHMENT_BYTES {
+                        window.push_notification(Notification::error(ATTACHMENT_TOO_LARGE), cx);
+                    } else {
+                        self.pasted += 1;
+                        let name = format!("pasted-{}.{}", self.pasted, image.format.extension());
+                        let bytes = Task::ready(Ok(image.bytes.clone()));
+                        self.upload(name, bytes, window, cx);
+                    }
+                    consumed = true;
+                }
+                ClipboardEntry::String(_) => {}
+            }
+        }
+        consumed
+    }
+
+    fn upload(
+        &mut self,
+        name: String,
+        bytes: Task<std::io::Result<Vec<u8>>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.next_key += 1;
+        let key = self.next_key;
+        self.attachments.push(PendingAttachment {
+            key,
+            name: name.clone(),
+            status: AttachmentStatus::Uploading,
+            id: None,
+        });
+        cx.notify();
+        let mime = image_mime_for(&name)
+            .unwrap_or("application/octet-stream")
+            .to_string();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = match bytes.await {
+                Ok(bytes) => {
+                    let Ok(request) = this.update(cx, |this, cx| {
+                        let thread = this.thread_id;
+                        this.runner.update(cx, |runner, cx| {
+                            runner.upload_attachment(thread, name, mime, bytes, cx)
+                        })
+                    }) else {
+                        return;
+                    };
+                    request.await.map_err(|error| error.user_message())
+                }
+                Err(error) => Err(error.to_string()),
+            };
+            this.update_in(cx, |this, window, cx| {
+                // removed while it uploaded
+                let Some(pending) = this.attachments.iter_mut().find(|a| a.key == key) else {
+                    return;
+                };
+                match result {
+                    Ok(attachment) => {
+                        pending.status = AttachmentStatus::Complete;
+                        pending.id = Some(attachment.id);
+                    }
+                    Err(message) => {
+                        pending.status = AttachmentStatus::Failed;
+                        window.push_notification(Notification::error(message), cx);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn remove_attachment(&mut self, key: u64, cx: &mut Context<Self>) {
+        self.attachments.retain(|attachment| attachment.key != key);
+        cx.notify();
+    }
+}
+
+pub(crate) fn render(composer: &Composer, entity: &Entity<Composer>) -> AnyElement {
+    AttachmentGroup::new("composer-attachments")
+        .children(composer.attachments.iter().map(|attachment| {
+            let key = attachment.key;
+            let entity = entity.clone();
+            Attachment::new()
+                .id(("composer-attachment", key))
+                .status(attachment.status)
+                .content(
+                    AttachmentContent::new().title(AttachmentTitle::new(attachment.name.clone())),
+                )
+                .on_remove(move |_, _, cx| {
+                    entity.update(cx, |composer, cx| composer.remove_attachment(key, cx))
+                })
+        }))
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::ComposerEvent;
+    use crate::tests::open_composer;
+    use gpui_kit::component::WindowExt as _;
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{AppContext as _, TestAppContext};
+
+    #[gpui_kit::test]
+    fn more_than_ten_files_or_files_over_20_mib_are_refused(cx: &mut TestAppContext) {
+        let fixture = open_composer(cx, Some(protocol::Provider::Claude));
+        let dir = tempfile::tempdir().unwrap();
+        let small: Vec<_> = (0..11)
+            .map(|i| {
+                let p = dir.path().join(format!("f{i}.txt"));
+                std::fs::write(&p, b"x").unwrap();
+                p
+            })
+            .collect();
+        let big = dir.path().join("big.bin");
+        std::fs::File::create(&big)
+            .unwrap()
+            .set_len(20 * 1024 * 1024 + 1)
+            .unwrap();
+        cx.update_window(fixture.window, |_, window, cx| {
+            fixture
+                .composer
+                .update(cx, |c, cx| c.add_files(small.clone(), window, cx));
+            fixture
+                .composer
+                .update(cx, |c, cx| c.add_files(vec![big.clone()], window, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        // A notification paints its message as plain text, which UI tests can't read; the
+        // two messages are the daemon's own (`protocol::attachments`), so the count shows
+        // both refusals.
+        cx.update_window(fixture.window, |_, window, cx| {
+            assert_eq!(window.notifications(cx).len(), 2);
+        })
+        .unwrap();
+        fixture
+            .composer
+            .read_with(cx, |c, _| assert_eq!(c.attachment_count(), 0));
+        assert!(
+            !fixture
+                .daemon
+                .requests()
+                .iter()
+                .any(|r| r.0.starts_with("POST /api/attachments")),
+            "nothing is uploaded"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn an_uploaded_file_is_sent_with_the_message(cx: &mut TestAppContext) {
+        let fixture = open_composer(cx, Some(protocol::Provider::Claude));
+        let attachment = runner_client::test_support::sample_value("change-attachment.json")["row"]
+            ["row"]
+            .clone();
+        let thread = fixture.composer.read_with(cx, |c, _| c.thread_id());
+        fixture.daemon.respond(
+            &format!("POST /api/attachments?thread_id={}&name=notes.md", thread.0),
+            201,
+            attachment.clone(),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let notes = dir.path().join("notes.md");
+        std::fs::write(&notes, b"# notes").unwrap();
+        cx.update_window(fixture.window, |_, window, cx| {
+            fixture
+                .composer
+                .update(cx, |c, cx| c.add_files(vec![notes.clone()], window, cx))
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.click(fixture.input.clone(), cx);
+            window.input("see attached", cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        let id: protocol::AttachmentId = serde_json::from_value(attachment["id"].clone()).unwrap();
+        assert!(
+            matches!(&fixture.events.borrow()[0], ComposerEvent::Submit { attachment_ids, .. } if *attachment_ids == vec![id])
+        );
+        let (_, _, body) = fixture
+            .daemon
+            .requests()
+            .into_iter()
+            .find(|r| r.0.starts_with("POST /api/attachments"))
+            .unwrap();
+        assert_eq!(body, b"# notes");
+    }
+}

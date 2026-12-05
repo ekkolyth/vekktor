@@ -8,6 +8,7 @@ mod usage_limit_card;
 
 use std::collections::{HashMap, HashSet};
 
+use composer::{ChecklistPanel, Composer, ComposerEvent, QueuePanel};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::base::text::TextViewState;
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -21,9 +22,9 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
 };
 use protocol::{AttachmentId, MessageId, Role, SecretId, ThreadAction, ThreadId};
-use runner_client::commands::UpdateThreadCmd;
-use runner_client::{Command, ConnectionState, Runner, RunnerStore, StoreEvent, Transcript};
-use thread_list::status::{ThreadStatus, thread_status};
+use runner_client::commands::{Interrupt, SendMessage, UpdateThreadCmd};
+use runner_client::{ConnectionState, Runner, RunnerStore, StoreEvent, Transcript, send};
+use thread_list::status::{ThreadStatus, is_working, thread_status};
 
 use crate::attachment_preview::Preview;
 
@@ -46,6 +47,10 @@ pub struct ThreadView {
     /// Cleared when an older page is requested, set again once the user scrolls away from
     /// the first row, so a failed page waits for the next scroll instead of retrying.
     older_armed: bool,
+    checklist: Entity<ChecklistPanel>,
+    queue: Entity<QueuePanel>,
+    /// Made once the thread's row arrives, since it fixes the provider and model.
+    composer: Option<(Entity<Composer>, Subscription)>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -73,6 +78,8 @@ impl ThreadView {
                 this.maybe_load_older(window, cx)
             }),
         ];
+        let checklist = cx.new(|cx| ChecklistPanel::new(runner.clone(), thread_id, cx));
+        let queue = cx.new(|cx| QueuePanel::new(runner.clone(), thread_id, window, cx));
         let mut view = ThreadView {
             runner,
             thread_id,
@@ -86,6 +93,9 @@ impl ThreadView {
             previews: HashMap::new(),
             marked_read: false,
             older_armed: true,
+            checklist,
+            queue,
+            composer: None,
             _subscriptions: subscriptions,
         };
         view.refresh(window, cx);
@@ -141,7 +151,79 @@ impl ThreadView {
         self.ensure_previews(cx);
         self.ensure_secret_inputs(window, cx);
         self.maybe_mark_read(window, cx);
+        self.sync_composer(window, cx);
         cx.notify();
+    }
+
+    fn sync_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let store = self.store(cx);
+        let store = store.read(cx);
+        let Some(thread) = store.thread(self.thread_id) else {
+            return;
+        };
+        let running = is_working(store.latest_turn(self.thread_id));
+        let (provider, model) = (thread.provider, thread.model.clone());
+        let composer = match &self.composer {
+            Some((composer, _)) => composer.clone(),
+            None => {
+                let runner = self.runner.clone();
+                let thread = self.thread_id;
+                let composer =
+                    cx.new(|cx| Composer::new(runner, thread, Some(provider), model, window, cx));
+                let subscription = cx.subscribe_in(&composer, window, Self::on_composer_event);
+                self.composer = Some((composer.clone(), subscription));
+                composer
+            }
+        };
+        composer.update(cx, |composer, cx| composer.set_running(running, window, cx));
+    }
+
+    fn on_composer_event(
+        &mut self,
+        composer: &Entity<Composer>,
+        event: &ComposerEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            ComposerEvent::Submit {
+                content,
+                model,
+                attachment_ids,
+            } => {
+                let command = SendMessage::new(
+                    self.thread_id,
+                    content.clone(),
+                    model.clone(),
+                    attachment_ids.clone(),
+                );
+                let request = self
+                    .runner
+                    .update(cx, |runner, cx| runner.send(command, cx));
+                let (composer, content) = (composer.downgrade(), content.clone());
+                window
+                    .spawn(cx, async move |cx| {
+                        if let Err(error) = request.await {
+                            // the window may have closed while the message was sent
+                            cx.update(|window, cx| {
+                                window.push_notification(
+                                    Notification::error(error.user_message()),
+                                    cx,
+                                );
+                                // give the draft back so a failed send loses nothing
+                                composer
+                                    .update(cx, |composer, cx| {
+                                        composer.restore(content, window, cx)
+                                    })
+                                    .ok();
+                            })
+                            .ok();
+                        }
+                    })
+                    .detach();
+            }
+            ComposerEvent::Stop => send(&self.runner, Interrupt::new(self.thread_id), window, cx),
+        }
     }
 
     /// Keeps the scroller's rows in step with the transcript with one splice over the
@@ -377,29 +459,6 @@ pub(crate) fn toggle_listener(
     move |_, _, cx| view.update(cx, |view, cx| view.toggle(&key, ix, cx))
 }
 
-/// Runs the command in the background; a failure shows as an error notification.
-pub(crate) fn send<C: Command + 'static>(
-    runner: &Entity<Runner>,
-    command: C,
-    window: &mut Window,
-    cx: &mut App,
-) where
-    C::Response: Send + 'static,
-{
-    let request = runner.update(cx, |runner, cx| runner.send(command, cx));
-    window
-        .spawn(cx, async move |cx| {
-            if let Err(error) = request.await {
-                // the window may have closed while the command ran
-                cx.update(|window, cx| {
-                    window.push_notification(Notification::error(error.user_message()), cx)
-                })
-                .ok();
-            }
-        })
-        .detach();
-}
-
 fn page_one_loading(transcript: Option<&Transcript>) -> bool {
     transcript.is_none_or(|transcript| transcript.messages.is_empty() && transcript.loading_older)
 }
@@ -469,6 +528,15 @@ impl Render for ThreadView {
                         .children(usage_limit),
                 )
             })
+            .child(
+                v_flex()
+                    .gap_2()
+                    .px_4()
+                    .pb_4()
+                    .child(self.checklist.clone())
+                    .child(self.queue.clone())
+                    .children(self.composer.as_ref().map(|(composer, _)| composer.clone())),
+            )
             .into_any_element()
     }
 }
@@ -1008,6 +1076,79 @@ pub(crate) mod tests {
         turn.usage_limited = true;
         turn.usage_resets_at = resets_at.map(|at| at.parse().unwrap());
         turn
+    }
+
+    #[gpui_kit::test]
+    fn the_composer_sends_stops_and_shows_the_queue(cx: &mut TestAppContext) {
+        let fixture = open_thread_with(cx, sample_value("message-page.json"), |daemon| {
+            let thread = sample::<protocol::MessagePage>("message-page.json").messages[0].thread_id;
+            for route in ["messages", "interrupt"] {
+                daemon.respond(
+                    &format!("POST /api/threads/{}/{route}", thread.0),
+                    204,
+                    serde_json::Value::Null,
+                );
+            }
+        });
+        let composer = fixture
+            .view
+            .read_with(cx, |view, _| view.composer.as_ref().map(|(c, _)| c.clone()))
+            .expect("the composer opens with the thread");
+        let input = composer.read_with(cx, |composer, _| composer.input_element_id());
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(input.clone(), cx);
+            window.input("hello", cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let (_, _, body) = fixture
+            .daemon
+            .requests()
+            .into_iter()
+            .find(|r| r.0 == format!("POST /api/threads/{}/messages", fixture.thread.0))
+            .expect("the message was sent");
+        let body: protocol::SendMessage = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body.content, "hello");
+        assert_eq!(body.model, fixture_thread().model);
+        assert!(body.attachment_ids.is_empty());
+
+        let mut turn = sample::<protocol::Snapshot>("snapshot.json").turns[0].clone();
+        turn.thread_id = fixture.thread;
+        turn.status = protocol::TurnStatus::Running;
+        push(&fixture, 90_501, protocol::Entity::Turn(turn), cx);
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("composer-stop", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(
+            fixture
+                .daemon
+                .requests()
+                .iter()
+                .any(|r| r.0 == format!("POST /api/threads/{}/interrupt", fixture.thread.0))
+        );
+
+        let mut queued: protocol::QueuedMessage = row("change-queued-message.json");
+        queued.thread_id = fixture.thread;
+        push(
+            &fixture,
+            90_502,
+            protocol::Entity::QueuedMessage(queued.clone()),
+            cx,
+        );
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window
+                    .try_find(format!("queue-send-now-{}", queued.id.0))
+                    .is_some()
+            );
+        })
+        .unwrap();
     }
 
     fn fixture_thread() -> protocol::Thread {

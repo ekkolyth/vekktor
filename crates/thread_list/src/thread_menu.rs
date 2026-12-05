@@ -4,7 +4,6 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
-use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{Disableable as _, WindowExt as _};
 use gpui_kit::{
     App, AppContext as _, Context, Entity, Focusable as _, IntoElement, ParentElement as _, Render,
@@ -12,7 +11,7 @@ use gpui_kit::{
 };
 use protocol::{SnoozeDuration, Thread, ThreadAction, ThreadId};
 use runner_client::commands::{DeleteThread, UpdateThreadCmd};
-use runner_client::{Command, Runner};
+use runner_client::{Runner, send};
 
 const SNOOZE_OPTIONS: [(&str, SnoozeDuration); 4] = [
     ("1 hour", SnoozeDuration::OneHour),
@@ -92,29 +91,6 @@ fn update_item(
             cx,
         )
     })
-}
-
-/// Runs the command in the background; a failure shows as an error notification.
-fn send<C: Command + 'static>(
-    runner: &Entity<Runner>,
-    command: C,
-    window: &mut Window,
-    cx: &mut App,
-) where
-    C::Response: Send + 'static,
-{
-    let request = runner.update(cx, |runner, cx| runner.send(command, cx));
-    window
-        .spawn(cx, async move |cx| {
-            if let Err(error) = request.await {
-                // the window may have closed while the command ran
-                cx.update(|window, cx| {
-                    window.push_notification(Notification::error(error.user_message()), cx)
-                })
-                .ok();
-            }
-        })
-        .detach();
 }
 
 fn open_rename(

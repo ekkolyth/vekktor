@@ -8,6 +8,9 @@ use laravel::time::SignedDuration;
 use protocol::{AttachmentId, Entity, EntityKind};
 
 pub use protocol::attachments::is_image;
+use protocol::attachments::{
+    ATTACHMENT_TOO_LARGE, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS, TOO_MANY_ATTACHMENTS,
+};
 
 use crate::changes;
 use crate::commands::WRITE_ATTEMPTS;
@@ -18,8 +21,6 @@ use crate::worktrees::stored_precision;
 
 pub const MISSING: &str = "That file is missing or its details do not match. Attach it again.";
 
-const MAX_ATTACHMENTS: usize = 10;
-const MAX_ATTACHMENT_BYTES: i64 = 20 * 1024 * 1024;
 const MAX_ATTACHMENT_NAME_LENGTH: usize = 255;
 const MAX_NATIVE_IMAGE_BYTES: i64 = 3_932_160;
 const MAX_NATIVE_IMAGES_BASE64_BYTES: i64 = 25_165_824;
@@ -47,7 +48,7 @@ impl<'a> From<&'a Attachment> for AttachedFile<'a> {
 /// Images go to the provider base64-encoded, so their combined limit counts encoded bytes.
 pub fn limit_error(files: &[AttachedFile]) -> Option<&'static str> {
     if files.len() > MAX_ATTACHMENTS {
-        return Some("Attach up to 10 files.");
+        return Some(TOO_MANY_ATTACHMENTS);
     }
     let mut encoded_image_bytes = 0;
     for file in files {
@@ -62,8 +63,8 @@ pub fn limit_error(files: &[AttachedFile]) -> Option<&'static str> {
             {
                 return Some(IMAGE_LIMIT_ERROR);
             }
-        } else if file.size_bytes > MAX_ATTACHMENT_BYTES {
-            return Some("Files can be up to 20 MiB.");
+        } else if file.size_bytes > MAX_ATTACHMENT_BYTES as i64 {
+            return Some(ATTACHMENT_TOO_LARGE);
         }
     }
     None

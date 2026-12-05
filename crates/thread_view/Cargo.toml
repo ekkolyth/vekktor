@@ -12,6 +12,7 @@ path = "src/thread_view.rs"
 doctest = false
 
 [dependencies]
+composer.workspace = true
 gpui-kit.workspace = true
 jiff.workspace = true
 log.workspace = true

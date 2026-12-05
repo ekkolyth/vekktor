@@ -13,9 +13,12 @@ use std::time::Duration;
 use anyhow::anyhow;
 use futures::future::{BoxFuture, Either};
 use futures::{AsyncReadExt as _, StreamExt as _};
-use gpui_kit::{App, AppContext as _, AsyncApp, Context, Entity, Task, WeakEntity};
-use http_client::http::{HeaderMap, Method, StatusCode};
-use http_client::{AsyncBody, HttpClient, Request};
+use gpui_kit::component::WindowExt as _;
+use gpui_kit::component::notification::Notification;
+use gpui_kit::{App, AppContext as _, AsyncApp, Context, Entity, Task, WeakEntity, Window};
+use http_client::http::header::CONTENT_TYPE;
+use http_client::http::{HeaderMap, HeaderValue, Method, StatusCode};
+use http_client::{AsyncBody, HttpClient, Request, Url};
 use protocol::{
     AttachmentId, CommandError, ErrorCode, PROTOCOL_HEADER, PROTOCOL_VERSION, Pair, Snapshot,
     StreamFrame, ThreadId,
@@ -46,6 +49,29 @@ pub fn init(cx: &mut App) {
         reqwest_client::ReqwestClient::user_agent("vekktor").expect("could not start HTTP client")
     };
     cx.set_http_client(Arc::new(http));
+}
+
+/// Runs the command in the background; a failure shows as an error notification.
+pub fn send<C: Command + 'static>(
+    runner: &Entity<Runner>,
+    command: C,
+    window: &mut Window,
+    cx: &mut App,
+) where
+    C::Response: Send + 'static,
+{
+    let request = runner.update(cx, |runner, cx| runner.send(command, cx));
+    window
+        .spawn(cx, async move |cx| {
+            if let Err(error) = request.await {
+                // the window may have closed while the command ran
+                cx.update(|window, cx| {
+                    window.push_notification(Notification::error(error.user_message()), cx)
+                })
+                .ok();
+            }
+        })
+        .detach();
 }
 
 /// Shown when the runner's daemon speaks another protocol version.
@@ -217,6 +243,40 @@ impl Runner {
         );
         let http = self.http.clone();
         cx.background_spawn(async move { execute_bytes(http.as_ref(), request?).await })
+    }
+
+    /// Stores a file for a message on `thread_id`, before or after the thread exists. The
+    /// body is the raw bytes; the daemon types the file by `mime`.
+    pub fn upload_attachment(
+        &self,
+        thread_id: ThreadId,
+        name: String,
+        mime: String,
+        bytes: Vec<u8>,
+        cx: &mut App,
+    ) -> Task<Result<protocol::Attachment, ClientError>> {
+        let (ConnectionState::Connected, Some(endpoint), Some(token)) =
+            (&self.state, &self.endpoint, &self.token)
+        else {
+            return Task::ready(Err(ClientError::Offline));
+        };
+        let query = protocol::UploadAttachment { thread_id, name };
+        let request = Url::parse(&format!("{}/attachments", endpoint.base_url()))
+            .map_err(|error| ClientError::Transport(error.into()))
+            .and_then(|mut url| {
+                url.query_pairs_mut()
+                    .append_pair("thread_id", &query.thread_id.0.to_string())
+                    .append_pair("name", &query.name);
+                raw_request(Method::POST, url.as_str(), Some(token), bytes.into())
+            })
+            .and_then(|mut request| {
+                let mime = HeaderValue::from_str(&mime)
+                    .map_err(|error| ClientError::Transport(error.into()))?;
+                request.headers_mut().insert(CONTENT_TYPE, mime);
+                Ok(request)
+            });
+        let http = self.http.clone();
+        cx.background_spawn(async move { execute(http.as_ref(), request?).await })
     }
 
     /// Loads a thread's first page, or the page before its oldest loaded message. Does
@@ -729,6 +789,54 @@ mod tests {
             .await;
         let expected: protocol::CommandError = sample("command-error.json");
         assert!(matches!(error, Err(ClientError::Api(error)) if error == expected));
+    }
+
+    #[gpui_kit::test]
+    async fn upload_sends_raw_bytes_with_name_and_mime(cx: &mut TestAppContext) {
+        let daemon = FakeDaemon::paired_with(sample_value("snapshot.json"));
+        let _stream = daemon.open_stream();
+        let query: protocol::UploadAttachment = sample("upload-attachment.json");
+        let stored = sample_value("change-attachment.json")["row"]["row"].clone();
+        let name = "my notes & plan.md";
+        let key = format!(
+            "POST /api/attachments?thread_id={}&name=my+notes+%26+plan.md",
+            query.thread_id.0
+        );
+        daemon.respond(&key, 201, stored.clone());
+        let runner = connect(
+            &daemon,
+            FakeConnector::with(vec![Ok(4000)], vec!["pairing".into()]),
+            cx,
+        );
+        let attachment = runner
+            .update(cx, |runner, cx| {
+                runner.upload_attachment(
+                    query.thread_id,
+                    name.into(),
+                    "text/markdown".into(),
+                    b"# plan".to_vec(),
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        assert_eq!(attachment, serde_json::from_value(stored).unwrap());
+        let (path, _, body) = daemon
+            .requests()
+            .into_iter()
+            .find(|request| request.0 == key)
+            .expect("the upload reached the daemon with an encoded name");
+        assert_eq!(body, b"# plan");
+        assert!(
+            daemon
+                .content_types()
+                .contains(&(key.clone(), Some("text/markdown".into())))
+        );
+        // the query decodes back to the request shape the daemon reads
+        let url = Url::parse(&format!("http://runner{}", &path["POST ".len()..])).unwrap();
+        let pairs: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+        assert_eq!(pairs["thread_id"], query.thread_id.0.to_string());
+        assert_eq!(pairs["name"], name);
     }
 
     #[gpui_kit::test]

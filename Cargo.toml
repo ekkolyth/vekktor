@@ -4,6 +4,7 @@ members = [
     "crates/claude_agent_sdk",
     "crates/codex_app_server",
     "crates/codex_schema_gen",
+    "crates/composer",
     "crates/protocol",
     "crates/providers",
     "crates/runner_client",
@@ -29,6 +30,7 @@ base64 = "0.22"
 claude_agent_sdk = { path = "crates/claude_agent_sdk" }
 clap = "4.6"
 codex_app_server = { path = "crates/codex_app_server" }
+composer = { path = "crates/composer" }
 futures = "0.3"
 gpui-kit = "0.12"
 gpui-pre-http-client = "=0.3.15"
@@ -38,6 +40,7 @@ jiff = { version = "1", features = ["serde"] }
 laravel-rust = { version = "0.2", features = ["database-sqlite"] }
 libc = "0.2"
 log = "0.4"
+lsp-types = { version = "0.97.0", features = ["proposed"] }
 mimalloc = "0.1"
 prettyplease = "0.2"
 protocol = { path = "crates/protocol" }
