@@ -20,9 +20,11 @@ path = "src/main.rs"
 futures.workspace = true
 hex.workspace = true
 laravel-rust.workspace = true
+libc.workspace = true
 mimalloc.workspace = true
 providers.workspace = true
 protocol.workspace = true
+rand.workspace = true
 regex.workspace = true
 sandbox.workspace = true
 serde.workspace = true
@@ -34,3 +36,4 @@ tracing.workspace = true
 
 [dev-dependencies]
 codex_app_server.workspace = true
+tempfile.workspace = true

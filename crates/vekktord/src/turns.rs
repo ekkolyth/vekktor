@@ -1,35 +1,338 @@
-use laravel::db;
-use laravel::model::update;
-use protocol::{Entity, TurnId};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures::StreamExt as _;
+use laravel::db::{self, Json};
+use laravel::model::{create, update};
+use laravel::str::Ulid;
+use laravel::time::SignedDuration;
+use protocol::{Entity, ThreadId, TurnId};
+use providers::checklist::instructions::checklist_instructions;
+use providers::{ChecklistTurn, McpConfig, ProcessIdentity, Prompt, SessionConfig};
 
 use crate::changes;
+use crate::checklist;
 use crate::commands::WRITE_ATTEMPTS;
-use crate::models::{Turn, TurnStatus};
-use crate::threads::{self, TurnEnd};
+use crate::git;
+use crate::jobs::RunTurn;
+use crate::models::{
+    ChecklistRow, Message, ProviderTask, ProviderTaskStatus, Role, SetupStatus, Thread, Turn,
+    TurnStatus, Worktree,
+};
+use crate::providers_runtime::ProviderFactory;
+use crate::secrets;
+use crate::threads::{self, SETUP_FAILED, TurnEnd};
+use crate::turn_writer::{Coalescer, TurnWriter};
 use crate::worktrees::stored_precision;
 
-/// Claims the turn and fails it: no provider drives a turn yet.
-pub async fn run(turn_id: TurnId) -> laravel::Result<()> {
-    let claimed = db::transaction_with_attempts(WRITE_ATTEMPTS, async move |_tx| {
+const PROVIDER_FAILED: &str = "Failed to run provider.";
+const RUNNER_RESTARTED: &str = "The runner restarted during this reply.";
+const PROVIDER_TASK_RESTARTED: &str = "The runner restarted. Start again.";
+const WRITE_INTERVAL_MS: i64 = 250;
+const INTERRUPT_CHECK: Duration = Duration::from_millis(250);
+const MEMORY_MAX_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+
+struct Claimed {
+    turn: Turn,
+    thread: Thread,
+    worktree: Option<Worktree>,
+    user_message: Message,
+    assistant_message: Message,
+    capability: String,
+}
+
+/// Claims the turn and drives its provider session to the end of the reply.
+pub async fn run(turn_id: TurnId, factory: &ProviderFactory) -> laravel::Result<()> {
+    let Some(claimed) = claim(turn_id).await? else {
+        return Ok(());
+    };
+    let Claimed {
+        turn,
+        thread,
+        worktree,
+        user_message,
+        assistant_message,
+        capability,
+    } = claimed;
+    let writer_id = laravel::str::ulid().to_string();
+    let (thread_key, turn_key) = (ThreadId(thread.id), TurnId(turn.id));
+    let opened = db::transaction_with_attempts(WRITE_ATTEMPTS, async |_tx| {
+        checklist::open(thread_key, turn_key, &writer_id).await
+    })
+    .await;
+    let state = match opened {
+        Ok(state) => state,
+        Err(error) => {
+            tracing::error!(turn_id = %turn.id, error = %error, "failed to open checklist writer");
+            return threads::finish_turn(turn, failed(PROVIDER_FAILED)).await;
+        }
+    };
+
+    let mut writer = TurnWriter::new(&turn, &thread, assistant_message);
+    let prompt = Prompt {
+        text: user_message.content.clone(),
+        images: Vec::new(),
+        files: Vec::new(),
+        checklist: Some(ChecklistTurn {
+            turn_id: turn.id.to_string(),
+            writer_id: writer_id.clone(),
+            thread_id: thread.id.to_string(),
+            thread_title: thread.title.clone(),
+            thread_instructions: thread_instructions(thread.id),
+            state,
+        }),
+    };
+    let end = match drive(
+        &turn,
+        &thread,
+        worktree.as_ref(),
+        &capability,
+        prompt,
+        &mut writer,
+        factory,
+    )
+    .await
+    {
+        Ok(end) => end,
+        Err(error) => {
+            tracing::error!(turn_id = %turn.id, error = %error, "failed to run provider");
+            failed(PROVIDER_FAILED)
+        }
+    };
+    if let Err(error) = writer.flush().await {
+        tracing::error!(turn_id = %turn.id, error = %error, "failed to write reply");
+    }
+    set_process_identity(turn.id, None).await?;
+    let turn = Turn::find_or_fail(turn.id).await?;
+    threads::finish_turn_for_writer(turn, end, &writer_id).await
+}
+
+async fn claim(turn_id: TurnId) -> laravel::Result<Option<Claimed>> {
+    let Some(turn) = Turn::find(turn_id.0).await? else {
+        return Ok(None);
+    };
+    // read before the transaction: creating the key file the first time is file I/O
+    let capability = secrets::capability(turn.thread_id)?;
+    Box::pin(db::transaction_with_attempts(WRITE_ATTEMPTS, async |_tx| {
         let Some(mut turn) = Turn::find(turn_id.0).await? else {
             return Ok(None);
         };
-        if turn.status != TurnStatus::Pending {
+        if turn.status != TurnStatus::Pending || turn.interrupt_requested {
             return Ok(None);
         }
+        let Some(thread) = Thread::find(turn.thread_id).await? else {
+            return Ok(None);
+        };
+        if thread.deleted_at.is_some() {
+            return Ok(None);
+        }
+        let worktree = match thread.worktree_id {
+            Some(worktree_id) => Some(Worktree::find_or_fail(worktree_id).await?),
+            None => None,
+        };
+        match worktree.as_ref().map(|worktree| worktree.setup_status) {
+            // the end of setup dispatches the turn again
+            Some(SetupStatus::Pending | SetupStatus::Running) => return Ok(None),
+            Some(SetupStatus::Failed) => {
+                threads::finish_turn(turn, failed(SETUP_FAILED)).await?;
+                return Ok(None);
+            }
+            Some(SetupStatus::Ready) | None => {}
+        }
+        let user_message = Message::find_or_fail(turn.user_message_id).await?;
+        let now = stored_precision(laravel::now().timestamp());
+        let assistant_message = create!(Message {
+            thread_id: thread.id,
+            turn_id: Some(turn.id),
+            role: Role::Assistant,
+            content: "",
+            streaming: true,
+            events_truncated: false,
+            created_at: now,
+        })
+        .await?;
+        changes::record(Entity::Message((&assistant_message).into())).await?;
         update!(turn {
             status: TurnStatus::Running,
-            started_at: Some(stored_precision(laravel::now().timestamp())),
+            started_at: Some(now),
+            assistant_message_id: Some(assistant_message.id),
+            secret_capability_hash: Some(secrets::capability_hash(&capability)),
         })
         .await?;
         changes::record(Entity::Turn((&turn).into())).await?;
-        Ok(Some(turn))
+        Ok(Some(Claimed {
+            turn,
+            thread,
+            worktree,
+            user_message,
+            assistant_message,
+            capability: capability.clone(),
+        }))
+    }))
+    .await
+}
+
+async fn drive(
+    turn: &Turn,
+    thread: &Thread,
+    worktree: Option<&Worktree>,
+    capability: &str,
+    prompt: Prompt,
+    writer: &mut TurnWriter,
+    factory: &ProviderFactory,
+) -> laravel::Result<TurnEnd> {
+    let config = session_config(turn, thread, worktree, capability).await?;
+    let provider = factory.provider(thread.provider.into());
+    let mut lease = match factory
+        .registry()
+        .session(ThreadId(thread.id), config, provider)
+        .await
+    {
+        Ok(lease) => lease,
+        Err(error) => {
+            tracing::warn!(turn_id = %turn.id, error = %error, "failed to open provider session");
+            return Ok(failed(PROVIDER_FAILED));
+        }
+    };
+    let mut events = match lease.send(prompt).await {
+        Ok(events) => events,
+        Err(error) => {
+            tracing::warn!(turn_id = %turn.id, error = %error, "failed to send prompt");
+            return Ok(failed(PROVIDER_FAILED));
+        }
+    };
+    // stored so restart recovery can end a provider its dead worker left behind
+    set_process_identity(turn.id, lease.process_group_id()).await?;
+
+    let mut coalescer = Coalescer::new(SignedDuration::from_millis(WRITE_INTERVAL_MS));
+    let mut interrupt_checks = tokio::time::interval(INTERRUPT_CHECK);
+    let mut interrupted = false;
+    let end = loop {
+        laravel::task::select! {
+            event = events.next() => {
+                let Some(event) = event else {
+                    break failed(PROVIDER_FAILED);
+                };
+                if let Some(end) = writer.apply(event) {
+                    break end;
+                }
+                if writer.is_dirty() {
+                    coalescer.mark(laravel::now().timestamp());
+                }
+            }
+            _ = interrupt_checks.tick() => {
+                if !interrupted && Turn::find_or_fail(turn.id).await?.interrupt_requested {
+                    interrupted = true;
+                    if let Err(error) = lease.interrupt().await {
+                        tracing::warn!(turn_id = %turn.id, error = %error, "failed to interrupt provider");
+                    }
+                }
+            }
+        }
+        if coalescer.due(laravel::now().timestamp()) {
+            writer.flush().await?;
+            coalescer.flushed();
+        }
+    };
+    drop(events);
+    drop(lease);
+    Ok(end)
+}
+
+async fn session_config(
+    turn: &Turn,
+    thread: &Thread,
+    worktree: Option<&Worktree>,
+    capability: &str,
+) -> laravel::Result<SessionConfig> {
+    let home = git::runner_home();
+    let (cwd, git_common_dir) = match worktree {
+        Some(worktree) => {
+            let path = worktree
+                .path
+                .as_deref()
+                .ok_or_else(|| laravel::Error::msg("The worktree has no checkout."))?;
+            let cwd = git::resolved(Path::new(path));
+            let common = git::git(
+                &cwd,
+                &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            )
+            .await?;
+            (cwd, Some(git::resolved(Path::new(common.trim()))))
+        }
+        None => {
+            let chat = home.join("chats").join(thread.id.to_string());
+            std::fs::create_dir_all(&chat)?;
+            (git::resolved(&chat), None)
+        }
+    };
+    let instructions = [
+        thread_instructions(thread.id),
+        checklist_instructions(thread.provider.into()),
+    ]
+    .join("\n\n");
+    Ok(SessionConfig {
+        policy: policy(&home, &cwd, git_common_dir.as_deref(), thread.id),
+        cwd,
+        sandbox: Arc::from(sandbox::native()),
+        model: turn.model.clone(),
+        resume: thread.provider_session_id.clone(),
+        instructions,
+        mcp: McpConfig {
+            url: format!("http://127.0.0.1:{}/api/mcp", laravel::config().server.port),
+            bearer: capability.to_owned(),
+        },
+    })
+}
+
+/// The turn's sandbox. `home` and `cwd` must already be resolved, since the sandbox refuses a
+/// symlinked path.
+pub fn policy(
+    home: &Path,
+    cwd: &Path,
+    git_common_dir: Option<&Path>,
+    thread_id: Ulid,
+) -> sandbox::Policy {
+    let user_home = git::resolved(&PathBuf::from(std::env::var_os("HOME").unwrap_or_default()));
+    let mut writable = vec![cwd.to_path_buf()];
+    writable.extend(git_common_dir.map(Path::to_path_buf));
+    writable.extend(
+        [".claude", ".claude.json", ".codex"]
+            .iter()
+            .map(|name| git::resolved(&user_home.join(name))),
+    );
+    let thread = thread_id.to_string();
+    sandbox::Policy {
+        writable,
+        readable: vec![
+            home.join("attachments").join(&thread),
+            home.join("secrets").join(&thread),
+            home.join("tools"),
+        ],
+        hidden: vec![home.to_path_buf()],
+        memory_max_bytes: Some(MEMORY_MAX_BYTES),
+        allow_network: true,
+    }
+}
+
+pub fn thread_instructions(thread_id: Ulid) -> String {
+    format!(
+        "This thread's id is {thread_id}. To get a credential from the user, call the vekktor request_secret tool; never ask for one in chat."
+    )
+}
+
+/// Not in `protocol::Turn`, so no change row.
+async fn set_process_identity(
+    turn_id: Ulid,
+    identity: Option<ProcessIdentity>,
+) -> laravel::Result<()> {
+    let mut turn = Turn::find_or_fail(turn_id).await?;
+    update!(turn {
+        process_identity: identity.map(Json)
     })
     .await?;
-    match claimed {
-        Some(turn) => threads::finish_turn(turn, failed("Failed to run provider.")).await,
-        None => Ok(()),
-    }
+    Ok(())
 }
 
 /// Finishes a pending or running turn as failed; a finished or missing turn is left alone.
@@ -38,6 +341,108 @@ pub async fn fail(turn_id: TurnId, message: &str) -> laravel::Result<()> {
         Some(turn) => threads::finish_turn(turn, failed(message)).await,
         None => Ok(()),
     }
+}
+
+/// Fails what a dead `queue:work` was running: its turns (after ending their provider process
+/// groups), provider sign-ins and updates, and the checklist writers. Only safe while no worker
+/// runs. Returns how many turns it failed.
+pub async fn recover() -> laravel::Result<usize> {
+    let running = Turn::query()
+        .filter(Turn::status.eq(TurnStatus::Running))
+        .get()
+        .await?;
+    let count = running.len();
+    for turn in running {
+        if let Some(Json(identity)) = &turn.process_identity {
+            kill_process_group(turn.id, identity);
+        }
+        set_process_identity(turn.id, None).await?;
+        threads::finish_turn(turn, failed(RUNNER_RESTARTED)).await?;
+    }
+
+    let tasks = ProviderTask::query()
+        .filter(
+            ProviderTask::status.eq(ProviderTaskStatus::Running)
+                | ProviderTask::status.eq(ProviderTaskStatus::Waiting),
+        )
+        .get()
+        .await?;
+    for task in tasks {
+        let id = task.id;
+        db::transaction_with_attempts(WRITE_ATTEMPTS, async move |_tx| {
+            let mut task = ProviderTask::find_or_fail(id).await?;
+            update!(task {
+                status: ProviderTaskStatus::Failed,
+                error: Some(PROVIDER_TASK_RESTARTED.to_owned()),
+                completed_at: Some(stored_precision(laravel::now().timestamp())),
+                response: None,
+            })
+            .await?;
+            changes::record(Entity::ProviderTask((&task).into())).await?;
+            Ok(())
+        })
+        .await?;
+    }
+
+    let writers = ChecklistRow::query()
+        .filter(ChecklistRow::cursor.is_not_null())
+        .get()
+        .await?;
+    for header in writers {
+        let thread = ThreadId(header.thread_id);
+        db::transaction_with_attempts(WRITE_ATTEMPTS, async move |_tx| {
+            checklist::recover_writer(Some(thread)).await
+        })
+        .await?;
+    }
+    Ok(count)
+}
+
+/// SIGKILLs the stored group only while its leader still has the stored start token, so a pid
+/// reused by another process (after a reboot, say) is left alone.
+fn kill_process_group(turn_id: Ulid, identity: &ProcessIdentity) {
+    let pgid = identity.pgid;
+    // 0 is the daemon's own group and -1 every process it may signal
+    if pgid <= 1 {
+        return;
+    }
+    let same_process = providers::process::identity(pgid)
+        .is_some_and(|current| current.started == identity.started);
+    if !same_process {
+        return;
+    }
+    // SAFETY: kill only sends a signal; pgid > 1, so the target is that one process group.
+    let result = unsafe { libc::kill(-pgid, libc::SIGKILL) };
+    if result == -1 {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::ESRCH) {
+            tracing::warn!(turn_id = %turn_id, pgid, error = %error, "failed to kill provider process group");
+        }
+    }
+}
+
+/// Dispatches the open turn of each live thread in the worktree; called when its setup ends.
+pub async fn dispatch_pending(worktree_id: Ulid) -> laravel::Result<()> {
+    let threads = Thread::query()
+        .filter(Thread::worktree_id.eq(worktree_id) & Thread::deleted_at.is_null())
+        .get()
+        .await?;
+    for thread in threads {
+        let latest = Turn::query()
+            .filter(Turn::thread_id.eq(thread.id))
+            .order_by(Turn::created_at.desc())
+            .order_by(Turn::id.desc())
+            .first()
+            .await?;
+        if let Some(turn) = latest.filter(|turn| turn.status == TurnStatus::Pending) {
+            RunTurn {
+                turn_id: TurnId(turn.id),
+            }
+            .dispatch()
+            .await?;
+        }
+    }
+    Ok(())
 }
 
 fn failed(message: &str) -> TurnEnd {
