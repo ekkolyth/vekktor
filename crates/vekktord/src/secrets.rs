@@ -72,16 +72,25 @@ fn parse_key(file: &Path, text: &str) -> laravel::Result<Vec<u8>> {
     }
 }
 
+/// Published with a hard link so no reader ever sees a partly written key, and synced so a crash
+/// can't leave an empty one.
 fn create_key(file: &Path) -> laravel::Result<Vec<u8>> {
     let key: [u8; KEY_BYTES] = rand::random();
-    let created = std::fs::OpenOptions::new()
+    let folder = file.parent().unwrap_or(Path::new("."));
+    let draft = folder.join(format!("{KEY_FILE}.{}", laravel::str::ulid()));
+    let mut handle = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(file);
-    match created {
-        Ok(mut handle) => {
-            handle.write_all(hex::encode(key).as_bytes())?;
+        .open(&draft)?;
+    let written = handle
+        .write_all(hex::encode(key).as_bytes())
+        .and_then(|()| handle.sync_all())
+        .and_then(|()| std::fs::hard_link(&draft, file));
+    let _ = std::fs::remove_file(&draft);
+    match written {
+        Ok(()) => {
+            std::fs::File::open(folder)?.sync_all()?;
             Ok(key.to_vec())
         }
         // another process created it first; use theirs

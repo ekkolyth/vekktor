@@ -49,6 +49,38 @@ fn a_thread_keeps_one_capability(_app: Application) -> laravel::Result<()> {
     Ok(())
 }
 
+/// The first turns after a fresh install race to create the key file; a reader must never see
+/// it half-written.
+#[laravel::test(app = support::in_temp_home)]
+async fn concurrent_first_use_agrees_on_one_capability(_app: Application) -> laravel::Result<()> {
+    const ROUNDS: usize = 200;
+    const CALLERS: usize = 8;
+    let key_file = laravel::config()
+        .app
+        .base_path
+        .join("secret-capability-key");
+    let thread = laravel::str::Ulid::new();
+    for _ in 0..ROUNDS {
+        let _ = std::fs::remove_file(&key_file);
+        let start = Arc::new(std::sync::Barrier::new(CALLERS));
+        let callers: Vec<_> = (0..CALLERS)
+            .map(|_| {
+                let start = Arc::clone(&start);
+                laravel::task::spawn_blocking(move || {
+                    start.wait();
+                    app::secrets::capability(thread)
+                })
+            })
+            .collect();
+        let mut capabilities = Vec::with_capacity(CALLERS);
+        for caller in callers {
+            capabilities.push(caller.await??);
+        }
+        assert!(capabilities.iter().all(|value| *value == capabilities[0]));
+    }
+    Ok(())
+}
+
 async fn pending_chat(content: &str) -> laravel::Result<(Thread, Turn)> {
     let thread_id = ThreadId(laravel::str::Ulid::new());
     app::threads::create(protocol::CreateThread {
