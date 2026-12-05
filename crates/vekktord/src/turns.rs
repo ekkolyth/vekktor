@@ -16,7 +16,7 @@ use crate::changes;
 use crate::checklist;
 use crate::commands::WRITE_ATTEMPTS;
 use crate::git;
-use crate::jobs::{GenerateTitle, RunTurn};
+use crate::jobs::{GenerateTitle, RunTurn, dispatch_held_turns};
 use crate::models::{
     ChecklistRow, Message, Provider, ProviderTask, ProviderTaskKind, ProviderTaskStatus, Role,
     SetupStatus, Thread, Turn, TurnStatus, Worktree,
@@ -397,8 +397,8 @@ pub async fn fail(turn_id: TurnId, message: &str) -> laravel::Result<()> {
 }
 
 /// Fails what a dead `queue:work` was running: its turns (after ending their provider process
-/// groups), provider sign-ins and updates, and the checklist writers. Only safe while no worker
-/// runs. Returns how many turns it failed.
+/// groups), provider sign-ins and updates (re-dispatching the turns an update held), and the
+/// checklist writers. Only safe while no worker runs. Returns how many turns it failed.
 pub async fn recover() -> laravel::Result<usize> {
     let running = Turn::query()
         .filter(Turn::status.eq(TurnStatus::Running))
@@ -420,7 +420,11 @@ pub async fn recover() -> laravel::Result<usize> {
         )
         .get()
         .await?;
+    let mut interrupted_updates = Vec::new();
     for task in tasks {
+        if task.kind == ProviderTaskKind::Update {
+            interrupted_updates.push(task.provider);
+        }
         let id = task.id;
         db::transaction_with_attempts(WRITE_ATTEMPTS, async move |_tx| {
             let mut task = ProviderTask::find_or_fail(id).await?;
@@ -435,6 +439,9 @@ pub async fn recover() -> laravel::Result<usize> {
             Ok(())
         })
         .await?;
+    }
+    for provider in interrupted_updates {
+        dispatch_held_turns(provider).await?;
     }
 
     let writers = ChecklistRow::query()

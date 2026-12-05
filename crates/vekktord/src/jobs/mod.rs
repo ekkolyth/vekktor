@@ -9,3 +9,4 @@ pub use read_usage::ReadUsage;
 pub use run_turn::RunTurn;
 pub use sign_in::SignIn;
 pub use update_provider::UpdateProvider;
+pub(crate) use update_provider::dispatch_held_turns;

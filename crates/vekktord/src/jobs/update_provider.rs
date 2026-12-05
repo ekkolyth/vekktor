@@ -190,7 +190,7 @@ async fn arguments(provider: Provider) -> Option<Vec<String>> {
 }
 
 /// Turns held while the update ran.
-async fn dispatch_held_turns(provider: Provider) -> laravel::Result<()> {
+pub(crate) async fn dispatch_held_turns(provider: Provider) -> laravel::Result<()> {
     let pending = Turn::query()
         .filter(Turn::status.eq(TurnStatus::Pending))
         .get()

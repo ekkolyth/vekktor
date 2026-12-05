@@ -410,6 +410,56 @@ async fn codex_status_carries_the_pinned_version(_app: Application) -> laravel::
     Ok(())
 }
 
+#[laravel::test(app = support::in_temp_home)]
+async fn recovery_releases_turns_held_by_an_interrupted_update(
+    app: Application,
+) -> laravel::Result<()> {
+    let queue = laravel::queue::fake();
+    let thread = protocol::ThreadId(laravel::str::Ulid::new());
+    app.post("/api/threads")
+        .client(&support::token().await)
+        .json(&protocol::CreateThread {
+            command_id: support::command_id(),
+            id: thread,
+            project_id: None,
+            worktree: protocol::WorktreeChoice::New,
+            provider: Provider::Codex,
+            model: "gpt-6.2-sol".into(),
+            content: "hello".into(),
+            attachment_ids: vec![],
+        })
+        .await
+        .assert_no_content();
+    app::provider_tasks::start(
+        Provider::Codex,
+        protocol::ProviderTaskKind::Update,
+        support::command_id(),
+    )
+    .await
+    .expect("start");
+    let task = app::models::ProviderTask::query().first().await?.unwrap();
+    app::provider_tasks::set(task.id, protocol::ProviderTaskStatus::Running, None, None).await?;
+    let turn = app::models::Turn::query()
+        .filter(app::models::Turn::thread_id.eq(thread.0))
+        .first()
+        .await?
+        .unwrap();
+    drop(queue);
+
+    let queue = laravel::queue::fake().only::<app::jobs::RunTurn>();
+    app::turns::recover().await?;
+
+    assert_eq!(
+        app::models::ProviderTask::find(task.id)
+            .await?
+            .unwrap()
+            .status,
+        app::models::ProviderTaskStatus::Failed
+    );
+    queue.assert_pushed_where::<app::jobs::RunTurn>(|job| job.turn_id.0 == turn.id);
+    Ok(())
+}
+
 // a claimed turn writes the capability key into the runner home
 #[laravel::test(app = support::in_temp_home)]
 async fn turns_wait_for_their_providers_update(app: Application) -> laravel::Result<()> {
