@@ -1,6 +1,8 @@
 #![cfg(target_os = "linux")]
 use sandbox::{Policy, native};
-use std::{ffi::OsString, io::Read, net::TcpListener, path::Path};
+use std::{
+    ffi::OsString, io::Read, net::TcpListener, os::unix::process::ExitStatusExt, path::Path,
+};
 
 struct Fixture {
     _root: tempfile::TempDir,
@@ -12,8 +14,10 @@ struct Fixture {
 }
 
 fn fixture() -> Fixture {
-    let root = tempfile::tempdir().unwrap();
-    let home = root.path().join("vktr");
+    // outside /tmp: every wrapped command gets a fresh tmpfs on /tmp, which would hide the
+    // fixture whether or not the policy hides it
+    let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let home = root.path().canonicalize().unwrap().join("vktr");
     let worktree = home.join("worktrees/EKK-T-aaaaaaaa");
     let sibling = home.join("worktrees/EKK-T-bbbbbbbb");
     let secrets_own = home.join("secrets/01JOWN");
@@ -171,6 +175,17 @@ async fn memory_cap_holds() {
         memory_max_bytes: Some(64 * 1024 * 1024),
         ..policy(&fixture)
     };
+    let control = run(
+        &capped,
+        &fixture.worktree,
+        "head -c 1000000 /dev/zero | tail -n 1 > /dev/null",
+    )
+    .await;
+    assert!(
+        control.status.success(),
+        "a 1 MB line under a 64 MiB cap must succeed: {}",
+        String::from_utf8_lossy(&control.stderr)
+    );
     let out = run(
         &capped,
         &fixture.worktree,
@@ -178,7 +193,12 @@ async fn memory_cap_holds() {
     )
     .await;
     assert!(
-        !out.status.success(),
-        "a 200 MB line under a 64 MiB cap must be killed"
+        out.status.signal() == Some(9)
+            || out.status.signal() == Some(15)
+            || out.status.code() == Some(137)
+            || out.status.code() == Some(143),
+        "a 200 MB line under a 64 MiB cap must be killed by the cap, got {:?}: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
     );
 }

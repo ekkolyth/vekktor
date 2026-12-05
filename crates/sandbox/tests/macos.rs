@@ -13,7 +13,7 @@ struct Fixture {
 
 fn fixture() -> Fixture {
     let root = tempfile::tempdir().unwrap();
-    let home = root.path().join("vktr");
+    let home = root.path().canonicalize().unwrap().join("vktr");
     let worktree = home.join("worktrees/EKK-T-aaaaaaaa");
     let sibling = home.join("worktrees/EKK-T-bbbbbbbb");
     let secrets_own = home.join("secrets/01JOWN");

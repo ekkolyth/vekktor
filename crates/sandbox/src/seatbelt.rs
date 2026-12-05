@@ -1,5 +1,5 @@
 // Policy text and composition adapted from openai/codex (Apache-2.0), codex-rs/sandboxing at 30a9e69e; see LICENSE-APACHE-CODEX.
-use crate::{Policy, Sandbox, WrappedCommand, existing_paths};
+use crate::{Policy, Sandbox, WrappedCommand, exact_existing_paths, existing_paths};
 use std::{
     ffi::OsString,
     os::unix::fs::DirBuilderExt,
@@ -83,8 +83,8 @@ fn command_args(
     private: &Path,
 ) -> anyhow::Result<Vec<OsString>> {
     let hidden = existing_paths(&policy.hidden)?;
-    let readable = existing_paths(&policy.readable)?;
-    let mut writable = existing_paths(&policy.writable)?;
+    let readable = exact_existing_paths(&policy.readable)?;
+    let mut writable = exact_existing_paths(&policy.writable)?;
     writable.push(private.to_path_buf());
 
     let mut params: Vec<(String, PathBuf)> = Vec::new();

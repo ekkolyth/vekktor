@@ -107,6 +107,26 @@ fn existing_paths(paths: &[PathBuf]) -> anyhow::Result<Vec<PathBuf>> {
     Ok(found)
 }
 
+/// Like `existing_paths`, but a path that resolves somewhere other than where
+/// it is written is an error. A symlink planted at a `readable` or `writable`
+/// path would otherwise redirect the mount or allow rule to its target.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+fn exact_existing_paths(paths: &[PathBuf]) -> anyhow::Result<Vec<PathBuf>> {
+    let mut found = Vec::new();
+    for path in paths {
+        for resolved in existing_paths(std::slice::from_ref(path))? {
+            anyhow::ensure!(
+                &resolved == path,
+                "Sandbox path {} resolves to {}; list the resolved path instead",
+                path.display(),
+                resolved.display()
+            );
+            found.push(resolved);
+        }
+    }
+    Ok(found)
+}
+
 #[cfg(any(target_os = "linux", test))]
 enum Mount {
     Hide(PathBuf),
@@ -121,12 +141,12 @@ fn mounts(policy: &Policy) -> anyhow::Result<Vec<Mount>> {
     let mut mounts: Vec<Mount> = Vec::new();
     mounts.extend(existing_paths(&policy.hidden)?.into_iter().map(Mount::Hide));
     mounts.extend(
-        existing_paths(&policy.writable)?
+        exact_existing_paths(&policy.writable)?
             .into_iter()
             .map(Mount::Write),
     );
     mounts.extend(
-        existing_paths(&policy.readable)?
+        exact_existing_paths(&policy.readable)?
             .into_iter()
             .map(Mount::Read),
     );
@@ -136,4 +156,48 @@ fn mounts(policy: &Policy) -> anyhow::Result<Vec<Mount>> {
         Mount::Read(path) => (path.components().count(), 2),
     });
     Ok(mounts)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    fn policy(writable: Vec<PathBuf>, readable: Vec<PathBuf>) -> Policy {
+        Policy {
+            writable,
+            readable,
+            hidden: Vec::new(),
+            memory_max_bytes: None,
+            allow_network: true,
+        }
+    }
+
+    #[test]
+    fn a_planted_symlink_in_readable_or_writable_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let git = base.join("repo/.git");
+        let secret = base.join("secrets/other/token");
+        std::fs::create_dir_all(&git).unwrap();
+        std::fs::create_dir_all(secret.parent().unwrap()).unwrap();
+        std::fs::write(&secret, "other").unwrap();
+        let planted_file = git.join("config");
+        std::os::unix::fs::symlink(&secret, &planted_file).unwrap();
+        let planted_dir = base.join("repo/cache");
+        std::os::unix::fs::symlink(secret.parent().unwrap(), &planted_dir).unwrap();
+
+        let readable = mounts(&policy(vec![git.clone()], vec![planted_file.clone()]));
+        assert!(readable.err().unwrap().to_string().contains("resolves to"));
+        let writable = mounts(&policy(vec![planted_dir], Vec::new()));
+        assert!(writable.err().unwrap().to_string().contains("resolves to"));
+
+        std::fs::remove_file(&planted_file).unwrap();
+        std::fs::write(&planted_file, "").unwrap();
+        assert_eq!(
+            mounts(&policy(vec![git], vec![planted_file]))
+                .unwrap()
+                .len(),
+            2
+        );
+    }
 }
