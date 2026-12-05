@@ -15,6 +15,7 @@ pub fn routes(route: &mut Router) {
         route.delete("/projects/{project}", projects::destroy);
         route.get("/projects/{project}/worktrees", worktrees::index);
         route.delete("/worktrees/{worktree}", worktrees::destroy);
+        route.post("/worktrees/{worktree}/setup", worktrees::retry_setup);
     });
 
     route.fallback(async || laravel::abort(404));

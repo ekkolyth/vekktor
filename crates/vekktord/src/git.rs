@@ -1,10 +1,13 @@
-use std::path::Path;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 
 use laravel::process::{Process, ProcessTimedOut};
 use laravel::time::ToSpan;
 
-// A turn can write to a clone's `.git`, so nothing in it may make the daemon's own git
-// calls execute a program.
+// Config that stops git running hooks or a file-system monitor. It does not stop a program named
+// by the repository's own config or attributes (a `filter.<x>.smudge`, `core.sshCommand`); a
+// turn can write to a clone's `.git`, so the calls that could launch one (`fetch`,
+// `worktree add`) go through `git_sandboxed`.
 const SAFE_CONFIG: [&str; 4] = [
     "-c",
     "core.hooksPath=/dev/null",
@@ -32,20 +35,79 @@ struct Finished {
     stderr: String,
 }
 
-async fn run(cwd: &Path, args: &[&str], timeout_seconds: i64) -> Result<Finished, GitError> {
-    let command = std::iter::once("git")
-        .chain(SAFE_CONFIG)
-        .chain(args.iter().copied());
-    let mut process = Process::new(command)
-        .path(cwd)
-        .timeout(timeout_seconds.seconds());
+/// The path as the sandbox wants it: symlinks resolved. A path that doesn't exist yet stays as
+/// written.
+pub fn resolved(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Package-manager caches under the user's home that setup commands and git may write to.
+pub fn user_cache_dirs() -> Vec<PathBuf> {
+    let user_home = resolved(&PathBuf::from(std::env::var_os("HOME").unwrap_or_default()));
+    [
+        user_home.join(".cache"),
+        user_home.join(".bun/install/cache"),
+    ]
+    .into_iter()
+    .filter(|path| path.exists())
+    .collect()
+}
+
+/// The runner home, symlinks resolved; the sandbox hides it.
+pub fn runner_home() -> PathBuf {
+    resolved(&laravel::config().app.base_path)
+}
+
+fn git_policy(writable: &[PathBuf]) -> sandbox::Policy {
+    let mut paths: Vec<PathBuf> = writable.iter().map(|path| resolved(path)).collect();
+    paths.extend(user_cache_dirs());
+    sandbox::Policy {
+        writable: paths,
+        readable: Vec::new(),
+        hidden: vec![runner_home()],
+        memory_max_bytes: None,
+        allow_network: true,
+    }
+}
+
+async fn run(
+    cwd: &Path,
+    args: &[&str],
+    timeout_seconds: i64,
+    writable: Option<&[PathBuf]>,
+) -> Result<Finished, GitError> {
+    let arguments: Vec<OsString> = SAFE_CONFIG.iter().chain(args).map(OsString::from).collect();
+    let mut temp_dir = None;
+    let mut process = match writable {
+        None => Process::new(std::iter::once(OsString::from("git")).chain(arguments)),
+        Some(writable) => {
+            let wrapped = sandbox::native()
+                .wrap(Path::new("git"), &arguments, cwd, &git_policy(writable))
+                .map_err(|error| GitError {
+                    message: error.to_string(),
+                })?;
+            temp_dir = wrapped.temp_dir;
+            let mut process =
+                Process::new(std::iter::once(wrapped.program.into_os_string()).chain(wrapped.args));
+            for name in wrapped.env_remove {
+                process = process.remove_env(name);
+            }
+            process
+        }
+    }
+    .path(cwd)
+    .timeout(timeout_seconds.seconds());
     // Git looks for a repository in `cwd` only, never in a folder above it: a project folder
     // that isn't a repository, or a stray folder where a checkout should be, must not reach an
     // enclosing repository (a dotfiles repo at `~`, or the checkout a test runs in).
     if let Some(parent) = cwd.parent() {
         process = process.env(CEILING, parent);
     }
-    match process.run().await {
+    let outcome = process.run().await;
+    if let Some(dir) = temp_dir {
+        tokio::fs::remove_dir_all(dir).await.ok();
+    }
+    match outcome {
         Ok(result) => Ok(Finished {
             code: result.exit_code(),
             stdout: result.output().into_owned(),
@@ -69,7 +131,21 @@ pub async fn git_with_timeout(
     args: &[&str],
     timeout_seconds: i64,
 ) -> Result<String, GitError> {
-    let finished = run(cwd, args, timeout_seconds).await?;
+    succeeded(run(cwd, args, timeout_seconds, None).await?)
+}
+
+/// Runs git inside the sandbox with network access, able to write only to `writable` (the
+/// project's `.git`, the worktree being made) and the user's caches. The runner home is hidden.
+pub async fn git_sandboxed(
+    cwd: &Path,
+    args: &[&str],
+    timeout_seconds: i64,
+    writable: &[PathBuf],
+) -> Result<String, GitError> {
+    succeeded(run(cwd, args, timeout_seconds, Some(writable)).await?)
+}
+
+fn succeeded(finished: Finished) -> Result<String, GitError> {
     if finished.code == Some(0) {
         Ok(finished.stdout.trim_end().to_owned())
     } else {
@@ -82,7 +158,7 @@ pub async fn git_with_timeout(
 /// The exit code and stderr, for commands whose non-zero codes carry meaning
 /// (`show-ref --quiet`). A signal-killed git has no code and is an error.
 pub async fn exit_code(cwd: &Path, args: &[&str]) -> Result<(i32, String), GitError> {
-    let finished = run(cwd, args, DEFAULT_TIMEOUT_SECONDS).await?;
+    let finished = run(cwd, args, DEFAULT_TIMEOUT_SECONDS, None).await?;
     match finished.code {
         Some(code) => Ok((code, finished.stderr)),
         None => Err(GitError {

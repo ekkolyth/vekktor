@@ -1,15 +1,25 @@
-use std::path::Path;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 
 use laravel::db;
-use laravel::model::update;
+use laravel::model::{create, update};
+use laravel::str::Ulid;
 use laravel::time::Timestamp;
+use laravel::workflow::{self, Resumed};
 use protocol::Entity;
+use tokio::io::AsyncWriteExt;
 
 use crate::changes;
 use crate::commands::WRITE_ATTEMPTS;
 use crate::errors::ApiError;
-use crate::git;
+use crate::git::{self, GitError};
 use crate::models::{Project, SetupStatus, Worktree};
+use crate::workflows::SetupWorktree;
+
+pub const REPOSITORY_NOT_READY: &str = "This project's repository isn't ready.";
+const FOREIGN_FOLDER: &str = "Worktree does not belong to the project and thread";
+const ENV_DIFFERS: &str = "Worktree env file differs from its source";
+const ENV_NOT_DIRECTORY: &str = "Worktree env path contains a non-directory entry";
 
 pub const STOP_REPLIES: &str = "Stop the replies in this worktree before removing it.";
 pub const SETUP_IN_PROGRESS: &str = "Wait for this worktree's setup to finish before removing it.";
@@ -115,4 +125,313 @@ async fn finish(worktree: Worktree) -> laravel::Result<Result<(), String>> {
     })
     .await?;
     Ok(Ok(()))
+}
+
+pub fn root() -> PathBuf {
+    git::runner_home().join("worktrees")
+}
+
+pub fn path_for(project_id: Ulid, folder: &str) -> PathBuf {
+    root().join(project_id.to_string()).join(folder)
+}
+
+pub fn naming(key: &str, id: Ulid) -> (String, String) {
+    let id8 = id.to_string()[..8].to_lowercase();
+    let name = format!("{key}-T/{id8}");
+    let folder = name.replace('/', "-");
+    (name, folder)
+}
+
+pub fn retry_token(worktree_id: Ulid) -> String {
+    format!("worktrees.{worktree_id}.setup.retry")
+}
+
+pub fn unique_key(worktree_id: Ulid) -> String {
+    format!("worktrees.{worktree_id}.setup")
+}
+
+/// Inserts a `pending` worktree and starts its setup. Run inside the caller's transaction; the
+/// workflow starts when it commits.
+pub async fn create(project: &Project) -> laravel::Result<Worktree> {
+    if project.default_branch.is_none() {
+        return Err(ApiError::Invalid(REPOSITORY_NOT_READY.to_owned()).into());
+    }
+    let id = laravel::str::ulid();
+    let (name, folder) = naming(&project.key, id);
+    let now = stored_precision(laravel::now().timestamp());
+    let worktree = create!(Worktree {
+        id,
+        project_id: project.id,
+        name: name.as_str(),
+        folder,
+        branch: name.as_str(),
+        setup_status: SetupStatus::Pending,
+        created_at: now,
+        last_used_at: now,
+    })
+    .await?;
+    changes::record(Entity::Worktree((&worktree).into())).await?;
+    start_setup(id).await?;
+    Ok(worktree)
+}
+
+pub async fn start_setup(worktree_id: Ulid) -> laravel::Result<()> {
+    SetupWorktree { worktree_id }
+        .start()
+        .claim(retry_token(worktree_id))
+        .unique(unique_key(worktree_id))
+        .await?;
+    Ok(())
+}
+
+/// Brings back a removed worktree for a new turn. Run inside the caller's transaction, then
+/// call `resume_setup` after it commits. Refuses while a removal is still running git
+/// (`removed_at` and `path` both set).
+pub async fn restore(worktree: Worktree) -> laravel::Result<Worktree> {
+    // Re-read inside the caller's transaction: the row the caller loaded may predate a removal.
+    let mut worktree = Worktree::find_or_fail(worktree.id).await?;
+    if worktree.removed_at.is_some() && worktree.path.is_some() {
+        return Err(ApiError::Conflict(REMOVAL_IN_PROGRESS.to_owned()).into());
+    }
+    update!(worktree {
+        removed_at: None,
+        path: None,
+        setup_status: SetupStatus::Pending,
+        setup_error: None,
+        last_used_at: stored_precision(laravel::now().timestamp()),
+    })
+    .await?;
+    changes::record(Entity::Worktree((&worktree).into())).await?;
+    Ok(worktree)
+}
+
+/// Wakes the setup run waiting for a retry, or starts a fresh one when none waits. Outside any
+/// transaction, so `resume` can report whether a run took it.
+pub async fn resume_setup(worktree_id: Ulid) -> laravel::Result<()> {
+    if workflow::resume(retry_token(worktree_id), ()).await? == Resumed::NotFound {
+        start_setup(worktree_id).await?;
+    }
+    Ok(())
+}
+
+/// Creates (or reuses) the git worktree. Returns the user-facing failure message on error.
+pub async fn ensure_checkout(
+    project: &Project,
+    worktree: &Worktree,
+    path: &Path,
+) -> Result<(), String> {
+    let repository = Path::new(&project.path);
+    let default_branch = project
+        .default_branch
+        .as_deref()
+        .ok_or(REPOSITORY_NOT_READY)?;
+    if tokio::fs::try_exists(path).await.unwrap_or(false) {
+        let top_level = git::git(path, &["rev-parse", "--show-toplevel"])
+            .await
+            .map_err(|_| FOREIGN_FOLDER.to_owned())?;
+        // Git prints the resolved path; `path` may run through a symlink, so compare both
+        // resolved.
+        let ours = tokio::fs::canonicalize(path)
+            .await
+            .map_err(|_| FOREIGN_FOLDER.to_owned())?;
+        let theirs = tokio::fs::canonicalize(&top_level)
+            .await
+            .map_err(|_| FOREIGN_FOLDER.to_owned())?;
+        return if ours == theirs {
+            Ok(())
+        } else {
+            Err(FOREIGN_FOLDER.to_owned())
+        };
+    }
+    // The sandbox skips paths that don't exist, so the folder git fills has to exist first.
+    tokio::fs::create_dir_all(path)
+        .await
+        .map_err(|error| error.to_string())?;
+    let created = create_worktree(worktree, repository, default_branch, path).await;
+    if created.is_err() {
+        // Empty only when git made nothing; a half-made checkout is left for the failure.
+        tokio::fs::remove_dir(path).await.ok();
+    }
+    created
+}
+
+async fn create_worktree(
+    worktree: &Worktree,
+    repository: &Path,
+    default_branch: &str,
+    path: &Path,
+) -> Result<(), String> {
+    let message = |error: GitError| error.message;
+    let branch = worktree.branch.as_str();
+    let path_text = path.to_string_lossy();
+    let git_dir = repository.join(".git");
+    let fetch_writable = [git_dir.clone()];
+    let add_writable = [git_dir, path.to_path_buf()];
+    git::git_sandboxed(
+        repository,
+        &["fetch", "origin"],
+        git::NETWORK_TIMEOUT_SECONDS,
+        &fetch_writable,
+    )
+    .await
+    .map_err(message)?;
+    let branch_ref = format!("refs/heads/{branch}");
+    git::git(repository, &["check-ref-format", &branch_ref])
+        .await
+        .map_err(message)?;
+    match git::exit_code(
+        repository,
+        &["show-ref", "--verify", "--quiet", &branch_ref],
+    )
+    .await
+    .map_err(message)?
+    {
+        (0, _) => {
+            git::git_sandboxed(
+                repository,
+                &["worktree", "add", "--", &path_text, branch],
+                git::NETWORK_TIMEOUT_SECONDS,
+                &add_writable,
+            )
+            .await
+            .map_err(message)?;
+        }
+        (1, _) => {
+            let base = format!("origin/{default_branch}");
+            git::git(
+                repository,
+                &["check-ref-format", &format!("refs/remotes/{base}")],
+            )
+            .await
+            .map_err(message)?;
+            git::git_sandboxed(
+                repository,
+                &[
+                    "worktree",
+                    "add",
+                    "--no-track",
+                    "-b",
+                    branch,
+                    "--",
+                    &path_text,
+                    &base,
+                ],
+                git::NETWORK_TIMEOUT_SECONDS,
+                &add_writable,
+            )
+            .await
+            .map_err(message)?;
+        }
+        (_, stderr) => return Err(git::tail(&stderr, git::FAILED)),
+    }
+    Ok(())
+}
+
+/// Copies the project's env files into the worktree at the same relative paths.
+pub async fn copy_env_files(project: &Project, worktree_path: &Path) -> Result<(), String> {
+    let repository = Path::new(&project.path);
+    for glob in project.env_globs.0.iter() {
+        let listed = git::git(
+            repository,
+            &[
+                "ls-files",
+                "-z",
+                "--others",
+                "--",
+                &format!(":(glob){glob}"),
+            ],
+        )
+        .await
+        .map_err(|error| error.message)?;
+        for relative in listed.split('\0').filter(|entry| !entry.is_empty()) {
+            copy_exclusive(
+                &repository.join(relative),
+                worktree_path,
+                Path::new(relative),
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+async fn copy_exclusive(
+    source: &Path,
+    worktree_path: &Path,
+    relative: &Path,
+) -> Result<(), String> {
+    let mut directory = worktree_path.to_path_buf();
+    for component in relative.parent().into_iter().flat_map(Path::components) {
+        directory.push(component);
+        match tokio::fs::symlink_metadata(&directory).await {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => return Err(ENV_NOT_DIRECTORY.to_owned()),
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                tokio::fs::create_dir(&directory)
+                    .await
+                    .map_err(|error| error.to_string())?;
+            }
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    let contents = tokio::fs::read(source)
+        .await
+        .map_err(|error| error.to_string())?;
+    let target = worktree_path.join(relative);
+    match tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&target)
+        .await
+    {
+        Ok(mut file) => file
+            .write_all(&contents)
+            .await
+            .map_err(|error| error.to_string()),
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+            let existing = tokio::fs::read(&target)
+                .await
+                .map_err(|_| ENV_DIFFERS.to_owned())?;
+            if existing == contents {
+                Ok(())
+            } else {
+                Err(ENV_DIFFERS.to_owned())
+            }
+        }
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// Sets the setup status (and error) with its change row, in one transaction. It reads before
+/// it writes, so it retries a stale snapshot.
+pub async fn mark(
+    worktree_id: Ulid,
+    status: SetupStatus,
+    error: Option<String>,
+) -> laravel::Result<Worktree> {
+    db::transaction_with_attempts(WRITE_ATTEMPTS, async move |_tx| {
+        let mut worktree = Worktree::find_or_fail(worktree_id).await?;
+        update!(worktree {
+            setup_status: status,
+            setup_error: error.clone()
+        })
+        .await?;
+        changes::record(Entity::Worktree((&worktree).into())).await?;
+        Ok(worktree)
+    })
+    .await
+}
+
+pub async fn record_path(worktree_id: Ulid, path: &Path) -> laravel::Result<()> {
+    let path = path.to_string_lossy().into_owned();
+    db::transaction_with_attempts(WRITE_ATTEMPTS, async move |_tx| {
+        let mut worktree = Worktree::find_or_fail(worktree_id).await?;
+        update!(worktree {
+            path: Some(path.clone())
+        })
+        .await?;
+        changes::record(Entity::Worktree((&worktree).into())).await?;
+        Ok(())
+    })
+    .await
 }

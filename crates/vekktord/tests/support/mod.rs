@@ -92,14 +92,19 @@ pub async fn fixture_git(cwd: &Path, args: &[&str]) {
     );
 }
 
+/// A folder next to the runner home, not inside it: the sandbox hides the home, so a project
+/// folder or remote there would be invisible to git.
+pub fn outside_home(name: &str) -> PathBuf {
+    let home = laravel::config().app.base_path.clone();
+    let mut folder = home.file_name().expect("home name").to_os_string();
+    folder.push("-outside");
+    home.with_file_name(folder).join(name)
+}
+
 /// A bare `origin` whose default branch is `trunk`, and a clone of it (which records
 /// `refs/remotes/origin/HEAD`). Returns the clone's path.
 pub async fn git_repository() -> PathBuf {
-    let root = laravel::config()
-        .app
-        .base_path
-        .join("fixtures")
-        .join(laravel::str::ulid().to_string());
+    let root = outside_home(&laravel::str::ulid().to_string());
     std::fs::create_dir_all(root.join("seed")).expect("fixture dir");
     fixture_git(
         &root,
