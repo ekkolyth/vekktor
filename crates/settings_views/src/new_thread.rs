@@ -1,4 +1,4 @@
-use composer::{Composer, ComposerEvent, models};
+use composer::{Composer, ComposerEvent, Draft, models};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::searchable_list::{
@@ -231,6 +231,7 @@ impl NewThread {
             content,
             model,
             attachment_ids,
+            draft,
         } = event
         else {
             return;
@@ -240,6 +241,7 @@ impl NewThread {
             content.clone(),
             model.clone(),
             attachment_ids.clone(),
+            draft.clone(),
             window,
             cx,
         );
@@ -251,6 +253,7 @@ impl NewThread {
         content: String,
         model: String,
         attachment_ids: Vec<AttachmentId>,
+        draft: Draft,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -268,7 +271,7 @@ impl NewThread {
             worktree,
             provider,
             model,
-            content.clone(),
+            content,
             attachment_ids,
         );
         let request = self
@@ -288,7 +291,7 @@ impl NewThread {
                 Err(error) => {
                     window.push_notification(Notification::error(error.user_message()), cx);
                     // the composer cleared on submit; a failed create keeps the draft
-                    composer.update(cx, |composer, cx| composer.restore(content, window, cx));
+                    composer.update(cx, |composer, cx| composer.restore(draft, window, cx));
                 }
             })
             .ok();
@@ -496,6 +499,48 @@ mod tests {
             .view
             .read_with(cx, |view, cx| view.composer.read(cx).thread_id());
         assert_ne!(next, body.id, "the next thread gets a new id");
+    }
+
+    #[gpui_kit::test]
+    fn a_refused_create_gives_back_the_draft_and_its_attachments(cx: &mut TestAppContext) {
+        let fixture = open(cx);
+        let mut error = sample_value("command-error.json");
+        error["message"] = "Write a message first.".into();
+        fixture.daemon.respond_once("POST /api/threads", 422, error);
+        let composer = fixture.view.read_with(cx, |view, _| view.composer.clone());
+        let thread = composer.read_with(cx, |c, _| c.thread_id());
+        fixture.daemon.respond(
+            &format!("POST /api/attachments?thread_id={}&name=notes.md", thread.0),
+            201,
+            sample_value("change-attachment.json")["row"]["row"].clone(),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let notes = dir.path().join("notes.md");
+        std::fs::write(&notes, b"# notes").unwrap();
+        cx.update_window(fixture.window, |_, window, cx| {
+            composer.update(cx, |c, cx| c.add_files(vec![notes.clone()], window, cx))
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(fixture.input.clone(), cx);
+            window.input("see attached", cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(created(&fixture).content, "see attached");
+        assert!(fixture.opened.borrow().is_empty());
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find(fixture.input.clone()).value(),
+                Some("see attached")
+            );
+        })
+        .unwrap();
+        assert_eq!(composer.read_with(cx, |c, _| c.attachment_count()), 1);
     }
 
     #[gpui_kit::test]

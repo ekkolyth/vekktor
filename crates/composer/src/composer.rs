@@ -35,8 +35,18 @@ pub enum ComposerEvent {
         content: String,
         model: String,
         attachment_ids: Vec<AttachmentId>,
+        /// Handed back to `Composer::restore` when the send fails.
+        draft: Draft,
     },
     Stop,
+}
+
+/// The submitted text and attachment chips. A failed send rolls back on the daemon,
+/// so the staged attachment ids stay valid to send again.
+#[derive(Clone, Debug)]
+pub struct Draft {
+    content: String,
+    attachments: Vec<PendingAttachment>,
 }
 
 #[derive(Clone)]
@@ -182,10 +192,14 @@ impl Composer {
         self.thread_id
     }
 
-    /// Puts a draft back after a failed send.
-    pub fn restore(&mut self, content: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.input
-            .update(cx, |input, cx| input.set_value(content, window, cx));
+    /// Puts a draft back after a failed send. The text comes back only into an empty
+    /// input, so a message typed while the send was in flight is kept.
+    pub fn restore(&mut self, draft: Draft, window: &mut Window, cx: &mut Context<Self>) {
+        if self.input.read(cx).value().is_empty() {
+            self.input
+                .update(cx, |input, cx| input.set_value(draft.content, window, cx));
+        }
+        self.attachments.splice(0..0, draft.attachments);
         cx.notify();
     }
 
@@ -196,7 +210,8 @@ impl Composer {
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let content = self.input.read(cx).value().trim().to_string();
-        if content.is_empty() && self.attachments.is_empty() {
+        // the daemon refuses a message without text, attachments or not
+        if content.is_empty() {
             return;
         }
         if self
@@ -211,14 +226,18 @@ impl Composer {
             .iter()
             .filter_map(|attachment| attachment.id)
             .collect();
+        let draft = Draft {
+            content: content.clone(),
+            attachments: std::mem::take(&mut self.attachments),
+        };
         cx.emit(ComposerEvent::Submit {
             content,
             model: self.model.clone(),
             attachment_ids,
+            draft,
         });
         self.input
             .update(cx, |input, cx| input.set_value("", window, cx));
-        self.attachments.clear();
         cx.notify();
     }
 }
@@ -403,8 +422,82 @@ pub(crate) mod tests {
         let events = fixture.events.borrow();
         assert_eq!(events.len(), 1);
         assert!(
-            matches!(&events[0], ComposerEvent::Submit { content, model, attachment_ids } if content == "fix the build" && model == "claude-opus-5-5" && attachment_ids.is_empty())
+            matches!(&events[0], ComposerEvent::Submit { content, model, attachment_ids, .. } if content == "fix the build" && model == "claude-opus-5-5" && attachment_ids.is_empty())
         );
+    }
+
+    #[gpui_kit::test]
+    fn attachments_without_text_are_not_sent(cx: &mut TestAppContext) {
+        let fixture = open_composer(cx, Some(protocol::Provider::Claude));
+        let _dir = attach_notes(&fixture, cx);
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.click(fixture.input.clone(), cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(
+            fixture.events.borrow().is_empty(),
+            "the daemon refuses empty content"
+        );
+        assert_eq!(
+            fixture.composer.read_with(cx, |c, _| c.attachment_count()),
+            1
+        );
+    }
+
+    #[gpui_kit::test]
+    fn restore_keeps_text_typed_since_the_send(cx: &mut TestAppContext) {
+        let fixture = open_composer(cx, Some(protocol::Provider::Claude));
+        let _dir = attach_notes(&fixture, cx);
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.click(fixture.input.clone(), cx);
+            window.input("first", cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let Some(ComposerEvent::Submit { draft, .. }) = fixture.events.borrow().first().cloned()
+        else {
+            panic!("the first message was submitted");
+        };
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.input("second", cx);
+            fixture
+                .composer
+                .update(cx, |c, cx| c.restore(draft, window, cx));
+            window.render_frame(cx);
+            assert_eq!(window.find(fixture.input.clone()).value(), Some("second"));
+        })
+        .unwrap();
+        assert_eq!(
+            fixture.composer.read_with(cx, |c, _| c.attachment_count()),
+            1
+        );
+    }
+
+    /// Uploads `notes.md` into the composer; the returned dir keeps the file alive.
+    pub(crate) fn attach_notes(fixture: &Fixture, cx: &mut TestAppContext) -> tempfile::TempDir {
+        let attachment = runner_client::test_support::sample_value("change-attachment.json")["row"]
+            ["row"]
+            .clone();
+        let thread = fixture.composer.read_with(cx, |c, _| c.thread_id());
+        fixture.daemon.respond(
+            &format!("POST /api/attachments?thread_id={}&name=notes.md", thread.0),
+            201,
+            attachment,
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let notes = dir.path().join("notes.md");
+        std::fs::write(&notes, b"# notes").unwrap();
+        cx.update_window(fixture.window, |_, window, cx| {
+            fixture
+                .composer
+                .update(cx, |c, cx| c.add_files(vec![notes.clone()], window, cx))
+        })
+        .unwrap();
+        cx.run_until_parked();
+        dir
     }
 
     #[gpui_kit::test]

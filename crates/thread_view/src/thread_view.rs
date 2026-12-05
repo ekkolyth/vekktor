@@ -190,6 +190,7 @@ impl ThreadView {
                 content,
                 model,
                 attachment_ids,
+                draft,
             } => {
                 let command = SendMessage::new(
                     self.thread_id,
@@ -200,7 +201,7 @@ impl ThreadView {
                 let request = self
                     .runner
                     .update(cx, |runner, cx| runner.send(command, cx));
-                let (composer, content) = (composer.downgrade(), content.clone());
+                let (composer, draft) = (composer.downgrade(), draft.clone());
                 window
                     .spawn(cx, async move |cx| {
                         if let Err(error) = request.await {
@@ -212,9 +213,7 @@ impl ThreadView {
                                 );
                                 // give the draft back so a failed send loses nothing
                                 composer
-                                    .update(cx, |composer, cx| {
-                                        composer.restore(content, window, cx)
-                                    })
+                                    .update(cx, |composer, cx| composer.restore(draft, window, cx))
                                     .ok();
                             })
                             .ok();
@@ -1222,6 +1221,61 @@ pub(crate) mod tests {
             );
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_refused_send_gives_back_the_draft_and_its_attachments(cx: &mut TestAppContext) {
+        let fixture = open_thread_with(cx, sample_value("message-page.json"), |daemon| {
+            let thread = sample::<protocol::MessagePage>("message-page.json").messages[0].thread_id;
+            let mut error = sample_value("command-error.json");
+            error["message"] = "Write a message first.".into();
+            daemon.respond(
+                &format!("POST /api/threads/{}/messages", thread.0),
+                422,
+                error,
+            );
+            let attachment = sample_value("change-attachment.json")["row"]["row"].clone();
+            daemon.respond(
+                &format!("POST /api/attachments?thread_id={}&name=notes.md", thread.0),
+                201,
+                attachment,
+            );
+        });
+        let composer = fixture
+            .view
+            .read_with(cx, |view, _| view.composer.as_ref().map(|(c, _)| c.clone()))
+            .expect("the composer opens with the thread");
+        let input = composer.read_with(cx, |composer, _| composer.input_element_id());
+        let dir = tempfile::tempdir().unwrap();
+        let notes = dir.path().join("notes.md");
+        std::fs::write(&notes, b"# notes").unwrap();
+        cx.update_window(fixture.window, |_, window, cx| {
+            composer.update(cx, |c, cx| c.add_files(vec![notes.clone()], window, cx))
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(input.clone(), cx);
+            window.input("see attached", cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(
+            fixture
+                .daemon
+                .requests()
+                .iter()
+                .any(|r| r.0 == format!("POST /api/threads/{}/messages", fixture.thread.0)),
+            "the message was sent"
+        );
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find(input.clone()).value(), Some("see attached"));
+        })
+        .unwrap();
+        assert_eq!(composer.read_with(cx, |c, _| c.attachment_count()), 1);
     }
 
     fn fixture_thread() -> protocol::Thread {

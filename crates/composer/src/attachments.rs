@@ -17,6 +17,7 @@ use protocol::attachments::{
 
 use crate::Composer;
 
+#[derive(Clone, Debug)]
 pub(crate) struct PendingAttachment {
     /// Stable across removals, so a finished upload finds its chip.
     key: u64,

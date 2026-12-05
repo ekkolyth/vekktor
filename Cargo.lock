@@ -9574,6 +9574,7 @@ dependencies = [
  "runner_client",
  "serde",
  "serde_json",
+ "tempfile",
  "thread_list",
  "ulid",
 ]
