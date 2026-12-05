@@ -346,14 +346,23 @@ async fn a_failing_session_close_keeps_retrying(app: Application) -> laravel::Re
             thread_id: ThreadId(thread.id),
         })
         .await;
-    for _ in 0..3 {
-        run.assert_retrying("close session");
+    run.assert_step_tries("close session", 1);
+    app.travel(5.seconds());
+    run.advance().await;
+    run.assert_step_tries("close session", 2);
+    app.travel(30.seconds());
+    run.advance().await;
+    run.assert_step_tries("close session", 3);
+    // the last delay is five minutes, and it repeats
+    for tries in 4..6 {
+        app.travel(4.minutes());
+        run.advance().await;
+        run.assert_step_tries("close session", tries - 1);
         app.travel(1.minutes());
         run.advance().await;
+        run.assert_retrying("close session")
+            .assert_step_tries("close session", tries);
     }
-
-    run.assert_retrying("close session")
-        .assert_step_tries("close session", 4);
     assert!(Thread::find(thread.id).await?.is_some());
     Ok(())
 }

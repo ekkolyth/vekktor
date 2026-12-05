@@ -23,9 +23,11 @@ use crate::worktrees;
 
 /// Waits between checks for a reply that is still stopping.
 const ACTIVE_TURN_RETRY_SECONDS: i64 = 5;
-/// Waits between tries of a cleanup step. Cleanup retries with no limit, because a run that
-/// fails leaves a deleted thread nothing will clean up again.
-const CLEANUP_RETRY_SECONDS: i64 = 5;
+/// Waits between tries of a cleanup step: 5 s, 30 s, then every 5 minutes. Cleanup retries with
+/// no limit, because a run that fails leaves a deleted thread nothing will clean up again.
+fn cleanup_backoff() -> [laravel::time::Span; 3] {
+    [5.seconds(), 30.seconds(), 5.minutes()]
+}
 /// Rows deleted per step.
 const PAGE_SIZE: usize = 100;
 
@@ -50,11 +52,11 @@ impl DeleteThread {
         }
         run.step("close session", close_session(self.thread_id, &factory))
             .tries(u32::MAX)
-            .backoff([CLEANUP_RETRY_SECONDS.seconds()])
+            .backoff(cleanup_backoff())
             .await?;
         run.step("remove folders", remove_folders(self.thread_id))
             .tries(u32::MAX)
-            .backoff([CLEANUP_RETRY_SECONDS.seconds()])
+            .backoff(cleanup_backoff())
             .await?;
         // step names differ per pass because a run replays its steps by name
         let mut page = 0;
@@ -114,13 +116,11 @@ pub async fn remove_folders(thread_id: ThreadId) -> laravel::Result<()> {
 pub async fn delete_page(thread_id: ThreadId, budget: usize) -> laravel::Result<bool> {
     let thread_id = thread_id.0;
     db::transaction_with_attempts(WRITE_ATTEMPTS, async move |_tx| {
-        let message_ids: Vec<Ulid> = Message::query()
-            .filter(Message::thread_id.eq(thread_id))
-            .get()
-            .await?
-            .into_iter()
-            .map(|message| message.id)
-            .collect();
+        let message_ids = || {
+            Message::query()
+                .filter(Message::thread_id.eq(thread_id))
+                .select_column(Message::id)
+        };
         let mut left = budget;
         macro_rules! page {
             ($model:ident, $filter:expr) => {
@@ -137,10 +137,8 @@ pub async fn delete_page(thread_id: ThreadId, budget: usize) -> laravel::Result<
                 }
             };
         }
-        if !message_ids.is_empty() {
-            page!(ToolEvent, ToolEvent::message_id.is_in(message_ids.clone()));
-            page!(Task, Task::message_id.is_in(message_ids.clone()));
-        }
+        page!(ToolEvent, ToolEvent::message_id.is_in(message_ids()));
+        page!(Task, Task::message_id.is_in(message_ids()));
         page!(Attachment, Attachment::thread_id.eq(thread_id));
         page!(QueuedMessage, QueuedMessage::thread_id.eq(thread_id));
         page!(Secret, Secret::thread_id.eq(thread_id));

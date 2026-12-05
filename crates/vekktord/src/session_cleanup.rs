@@ -2,7 +2,7 @@ use std::fs::Metadata;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use anyhow::bail;
+use anyhow::{Context, bail};
 use codex_app_server::{CodexClient, RpcError};
 use laravel::time::ToSpan;
 use serde_json::{Value, json};
@@ -132,8 +132,8 @@ pub async fn delete_codex_session(session_id: &str) -> anyhow::Result<()> {
     .await;
     client.shutdown().await;
     match confirmed {
-        Ok(Ok(())) => Ok(()),
-        _ => bail!("Codex did not confirm thread deletion."),
+        Ok(result) => result.context("Codex did not confirm thread deletion."),
+        Err(_) => bail!("Codex did not confirm thread deletion."),
     }
 }
 
@@ -156,9 +156,7 @@ async fn confirm_codex_delete(client: &CodexClient, session_id: &str) -> anyhow:
         Err(error)
             if error.downcast_ref::<RpcError>().is_some_and(|rpc| {
                 rpc.code == CODEX_INVALID_REQUEST
-                    && rpc
-                        .message
-                        .contains(&format!("thread not found: {session_id}"))
+                    && rpc.message == format!("thread not found: {session_id}")
             }) =>
         {
             Ok(())
