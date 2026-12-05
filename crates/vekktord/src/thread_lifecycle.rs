@@ -7,6 +7,7 @@ use crate::changes;
 use crate::commands::{self, WRITE_ATTEMPTS};
 use crate::errors::ApiError;
 use crate::models::Thread;
+use crate::secrets;
 use crate::threads::{self, live_thread, normalize_title};
 use crate::workflows::{ContinueOnReset, DeleteThread, SnoozeWake};
 use crate::worktrees::stored_precision;
@@ -48,6 +49,7 @@ pub async fn update(thread_id: ThreadId, input: UpdateThread) -> laravel::Result
                 .await?;
                 save(&thread).await?;
                 threads::stop_active_turn(thread.id).await?;
+                secrets::revoke_thread(thread.id).await?;
             }
             ThreadAction::Unarchive => {
                 update!(thread {

@@ -17,6 +17,7 @@ publish = false
 
 [workspace.dependencies]
 anyhow = "1"
+axum = "0.8"
 base64 = "0.22"
 claude_agent_sdk = { path = "crates/claude_agent_sdk" }
 codex_app_server = { path = "crates/codex_app_server" }
@@ -31,6 +32,7 @@ protocol = { path = "crates/protocol" }
 providers = { path = "crates/providers" }
 rand = "0.9"
 regex = "1"
+rmcp = { version = "3.12", features = ["server", "macros", "transport-streamable-http-server"] }
 sandbox = { path = "crates/sandbox" }
 schemars = "0.8.22"
 serde = { version = "1", features = ["derive"] }
@@ -42,6 +44,7 @@ test_stubs = { path = "crates/test_stubs" }
 thiserror = "2"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "process", "rt", "sync", "time"] }
 tracing = "0.1"
+tower = { version = "0.5", features = ["util"] }
 typify = "0.10.2"
 ulid = { version = "1", features = ["serde"] }
 

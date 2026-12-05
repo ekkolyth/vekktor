@@ -9,7 +9,9 @@ use providers::{ChecklistUpdate, ProviderEvent, TaskUpdate, ToolStart};
 use crate::changes;
 use crate::checklist;
 use crate::commands::WRITE_ATTEMPTS;
+use crate::diagnostics::redact_values;
 use crate::models::{Message, Task, TaskStatus, Thread, ToolEvent, ToolStatus, Turn};
+use crate::secrets;
 use crate::threads::TurnEnd;
 use crate::worktrees::stored_precision;
 
@@ -237,7 +239,12 @@ impl TurnWriter {
         if !self.is_dirty() {
             return Ok(());
         }
-        let writer = &*self;
+        // reloaded every time: a value answered mid-turn must be cut from the rest of the reply
+        let redactions = secrets::vault().redactions(self.thread_id)?;
+        let writer = Redacted {
+            writer: self,
+            redactions: &redactions,
+        };
         db::transaction_with_attempts(WRITE_ATTEMPTS, async |_tx| writer.write().await).await?;
         self.message_dirty = false;
         self.session_id = None;
@@ -253,10 +260,26 @@ impl TurnWriter {
         }
         Ok(())
     }
+}
+
+/// A writer whose stored text has the thread's secret values cut out.
+struct Redacted<'a> {
+    writer: &'a TurnWriter,
+    redactions: &'a [String],
+}
+
+impl Redacted<'_> {
+    fn text(&self, text: &str) -> String {
+        redact_values(text, self.redactions)
+    }
+
+    fn optional(&self, text: Option<&str>) -> Option<String> {
+        text.map(|text| self.text(text))
+    }
 
     async fn write(&self) -> laravel::Result<()> {
-        if let Some(session_id) = self.session_id.clone() {
-            let mut thread = Thread::find_or_fail(self.thread_id).await?;
+        if let Some(session_id) = self.writer.session_id.clone() {
+            let mut thread = Thread::find_or_fail(self.writer.thread_id).await?;
             if thread.provider_session_id.is_none() {
                 update!(thread {
                     provider_session_id: Some(session_id)
@@ -265,32 +288,38 @@ impl TurnWriter {
                 changes::record(Entity::Thread((&thread).into())).await?;
             }
         }
-        if self.message_dirty {
-            let mut message = Message::find_or_fail(self.message_id).await?;
+        if self.writer.message_dirty {
+            let mut message = Message::find_or_fail(self.writer.message_id).await?;
             update!(message {
-                content: self.content.clone(),
-                thinking: self.thinking.clone(),
-                events_truncated: self.events_truncated,
+                content: self.text(&self.writer.content),
+                thinking: self.optional(self.writer.thinking.as_deref()),
+                events_truncated: self.writer.events_truncated,
             })
             .await?;
             changes::record(Entity::Message((&message).into())).await?;
         }
-        for (index, task) in self.tasks.iter().enumerate().filter(|(_, task)| task.dirty) {
+        for (index, task) in self
+            .writer
+            .tasks
+            .iter()
+            .enumerate()
+            .filter(|(_, task)| task.dirty)
+        {
             self.write_task(index, task).await?;
         }
-        for tool in self.tools.iter().filter(|tool| tool.dirty) {
+        for tool in self.writer.tools.iter().filter(|tool| tool.dirty) {
             self.write_tool(tool).await?;
         }
-        if self.waiting_on_tasks.is_some() || !self.checklist.is_empty() {
-            let mut turn = Turn::find_or_fail(self.turn_id).await?;
-            if let Some(waiting) = self.waiting_on_tasks {
+        if self.writer.waiting_on_tasks.is_some() || !self.writer.checklist.is_empty() {
+            let mut turn = Turn::find_or_fail(self.writer.turn_id).await?;
+            if let Some(waiting) = self.writer.waiting_on_tasks {
                 update!(turn {
                     waiting_on_tasks: waiting
                 })
                 .await?;
                 changes::record(Entity::Turn((&turn).into())).await?;
             }
-            for update in self.checklist.clone() {
+            for update in self.writer.checklist.clone() {
                 // apply numbers the update and logs a refusal itself
                 checklist::apply(&turn, update).await?;
             }
@@ -299,10 +328,14 @@ impl TurnWriter {
     }
 
     async fn write_task(&self, index: usize, slot: &TaskSlot) -> laravel::Result<()> {
-        let update = slot.update.clone();
+        let mut update = slot.update.clone();
+        update.description = self.text(&update.description);
+        update.last_tool = self.optional(update.last_tool.as_deref());
+        update.summary = self.optional(update.summary.as_deref());
         // a parent announced after its child has no row yet; the child's next update links it
         let parent_task_id = update.parent_native_task_id.as_deref().and_then(|native| {
-            self.tasks
+            self.writer
+                .tasks
                 .iter()
                 .enumerate()
                 .find(|(_, task)| task.update.native_task_id == native)
@@ -333,7 +366,7 @@ impl TurnWriter {
         } else {
             create!(Task {
                 id: slot.id,
-                message_id: self.message_id,
+                message_id: self.writer.message_id,
                 native_task_id: update.native_task_id,
                 tool_id: update.tool_id,
                 parent_task_id,
@@ -356,14 +389,14 @@ impl TurnWriter {
 
     async fn write_tool(&self, slot: &ToolSlot) -> laravel::Result<()> {
         // Codex reports a subagent's tools on their own, naming the subagent's task
-        let task_id = self.task_id(slot.start.task_native_id.as_deref());
+        let task_id = self.writer.task_id(slot.start.task_native_id.as_deref());
         let tool = if slot.persisted {
             let mut tool = ToolEvent::find_or_fail(slot.id).await?;
             update!(tool {
                 task_id,
                 status: slot.status,
-                progress: slot.progress.clone(),
-                output: slot.output.clone(),
+                progress: self.optional(slot.progress.as_deref()),
+                output: self.optional(slot.output.as_deref()),
                 output_truncated: slot.output_truncated,
                 completed_at: slot.completed_at,
             })
@@ -372,14 +405,14 @@ impl TurnWriter {
         } else {
             create!(ToolEvent {
                 id: slot.id,
-                message_id: self.message_id,
+                message_id: self.writer.message_id,
                 task_id,
                 tool_id: slot.start.tool_id.clone(),
                 name: slot.start.name.clone(),
-                preview: slot.start.preview.clone(),
+                preview: self.optional(slot.start.preview.as_deref()),
                 status: slot.status,
-                progress: slot.progress.clone(),
-                output: slot.output.clone(),
+                progress: self.optional(slot.progress.as_deref()),
+                output: self.optional(slot.output.as_deref()),
                 output_truncated: slot.output_truncated,
                 risk_flagged: false,
                 started_at: slot.started_at,

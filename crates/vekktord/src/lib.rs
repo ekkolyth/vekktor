@@ -15,6 +15,7 @@ pub mod home;
 pub mod http;
 pub mod jobs;
 pub mod listeners;
+pub mod mcp;
 pub mod models;
 pub mod projects;
 pub mod providers_runtime;

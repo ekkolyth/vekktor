@@ -4,12 +4,15 @@ use laravel::routing::Router;
 
 use crate::auth::SessionGuard;
 use crate::http::handlers::{
-    attachments, changes, pair, projects, queued, snapshot, threads, worktrees,
+    attachments, changes, mcp, pair, projects, queued, secrets, snapshot, threads, worktrees,
 };
 use crate::http::middleware::check_protocol;
 
 pub fn routes(route: &mut Router) {
     route.post("/pair", pair::store).middleware(check_protocol);
+    // called by the provider CLIs, which can't send the protocol header; the bearer is checked
+    // by the handler
+    route.any("/mcp", mcp::handle);
     guarded(route, |route| {
         route.get("/snapshot", snapshot::show);
         route.get("/changes/stream", changes::stream);
@@ -28,6 +31,8 @@ pub fn routes(route: &mut Router) {
         route.patch("/queued/{queued}", queued::update);
         route.delete("/queued/{queued}", queued::destroy);
         route.post("/queued/{queued}/send-now", queued::send_now);
+        route.post("/secrets/{secret}/answer", secrets::answer);
+        route.post("/secrets/{secret}/decline", secrets::decline);
         // a body read into memory is capped at 2 MB by default; files may be up to 20 MiB
         route
             .post("/attachments", attachments::store)
@@ -38,7 +43,7 @@ pub fn routes(route: &mut Router) {
     route.fallback(async || laravel::abort(404));
 }
 
-/// Every route but `/pair` sits behind the session guard; the protocol check runs first.
+/// Every route but `/pair` and `/mcp` sits behind the session guard; the protocol check runs first.
 pub fn guarded(route: &mut Router, routes: impl FnOnce(&mut Router)) {
     route
         .middleware((check_protocol, Authenticate::via::<SessionGuard>()))

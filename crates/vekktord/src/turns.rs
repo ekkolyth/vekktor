@@ -111,6 +111,18 @@ pub async fn run(turn_id: TurnId, factory: &ProviderFactory) -> laravel::Result<
     if let Err(error) = writer.flush().await {
         tracing::error!(turn_id = %turn.id, error = %error, "failed to write reply");
     }
+    let end = match end {
+        TurnEnd::Failed {
+            error,
+            usage_resets_at,
+            usage_limited,
+        } => TurnEnd::Failed {
+            error: redacted_error(thread.id, &error),
+            usage_resets_at,
+            usage_limited,
+        },
+        end => end,
+    };
     set_process_identity(turn.id, None).await?;
     let turn = Turn::find_or_fail(turn.id).await?;
     threads::finish_turn_for_writer(turn, end, &writer_id).await
@@ -275,6 +287,8 @@ async fn session_config(
             (git::resolved(&chat), None)
         }
     };
+    // the sandbox drops a readable path that doesn't exist
+    secrets::Vault::new(home.clone()).create_folder(thread.id)?;
     let instructions = [
         thread_instructions(thread.id),
         checklist_instructions(thread.provider.into()),
@@ -451,6 +465,17 @@ pub async fn dispatch_pending(worktree_id: Ulid) -> laravel::Result<()> {
         }
     }
     Ok(())
+}
+
+/// A provider's error text may quote a secret value; unreadable values fall back to generic copy.
+fn redacted_error(thread_id: Ulid, error: &str) -> String {
+    match secrets::vault().redactions(thread_id) {
+        Ok(values) => crate::diagnostics::redact_values(error, &values),
+        Err(read) => {
+            tracing::error!(thread_id = %thread_id, error = %read, "failed to read secret values");
+            PROVIDER_FAILED.to_owned()
+        }
+    }
 }
 
 fn failed(message: &str) -> TurnEnd {

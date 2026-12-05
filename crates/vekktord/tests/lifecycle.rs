@@ -317,3 +317,48 @@ async fn a_cancelled_continue_does_nothing_when_it_wakes(app: Application) -> la
     );
     Ok(())
 }
+
+#[laravel::test(app = support::in_temp_home)]
+async fn archiving_revokes_the_threads_secrets(app: Application) -> laravel::Result<()> {
+    let _queue = queue::fake();
+    let token = support::token().await;
+    let id = chat(&app, &token).await;
+    let mut turn = Turn::query()
+        .filter(Turn::thread_id.eq(id.0))
+        .first()
+        .await?
+        .unwrap();
+    laravel::model::update!(turn {
+        status: TurnStatus::Running
+    })
+    .await?;
+    app::secrets::request(
+        id.0,
+        serde_json::from_value(
+            serde_json::json!({ "label": "k", "reason": "r", "fields": [{ "name": "K", "label": "k" }] }),
+        )?,
+    )
+    .await
+    .expect("request");
+    let vault = app::secrets::Vault::new(laravel::config().app.base_path.clone());
+    vault.write(
+        id.0,
+        laravel::str::Ulid::new(),
+        &std::collections::BTreeMap::from([("K".to_owned(), "v".to_owned())]),
+    )?;
+
+    act(&app, &token, id, ThreadAction::Archive)
+        .await
+        .assert_no_content();
+
+    assert!(!vault.folder(id.0).exists());
+    assert!(
+        app::models::Secret::query()
+            .first()
+            .await?
+            .unwrap()
+            .removed_at
+            .is_some()
+    );
+    Ok(())
+}

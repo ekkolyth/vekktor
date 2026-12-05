@@ -726,3 +726,96 @@ async fn attachments_reach_the_prompt(app: Application) -> laravel::Result<()> {
     assert_eq!(prompt.files.len(), 2);
     Ok(())
 }
+
+#[laravel::test(app = support::in_temp_home)]
+async fn secret_values_never_reach_stored_output(app: Application) -> laravel::Result<()> {
+    let _queue = queue::fake();
+    let (thread, turn) = pending_chat("use the token").await?;
+    let vault = app::secrets::Vault::new(laravel::config().app.base_path.clone());
+    vault.write(
+        thread.id,
+        laravel::str::Ulid::new(),
+        &std::collections::BTreeMap::from([("TOKEN".to_owned(), "ghp_live_value".to_owned())]),
+    )?;
+    let fake = scripted(vec![
+        ProviderEvent::Text("it is ghp_live_value".into()),
+        ProviderEvent::ToolStarted(ToolStart {
+            tool_id: "t".into(),
+            name: "Bash".into(),
+            preview: Some("echo ghp_live_value".into()),
+            task_native_id: None,
+        }),
+        ProviderEvent::ToolCompleted {
+            tool_id: "t".into(),
+            output: Some("ghp_live_value".into()),
+        },
+        ProviderEvent::Completed,
+    ]);
+    with_fake(&app, &fake);
+
+    app.job(RunTurn {
+        turn_id: TurnId(turn.id),
+    })
+    .await
+    .assert_succeeded();
+
+    let reply = Message::find(
+        Turn::find(turn.id)
+            .await?
+            .unwrap()
+            .assistant_message_id
+            .unwrap(),
+    )
+    .await?
+    .unwrap();
+    assert_eq!(reply.content, "it is [redacted]");
+    let tool = ToolEvent::query()
+        .filter(ToolEvent::message_id.eq(reply.id))
+        .first()
+        .await?
+        .unwrap();
+    assert_eq!(
+        (tool.preview.as_deref(), tool.output.as_deref()),
+        (Some("echo [redacted]"), Some("[redacted]"))
+    );
+    for (_, row) in support::changes("message")
+        .await
+        .into_iter()
+        .chain(support::changes("tool_event").await)
+    {
+        assert!(
+            !serde_json::to_string(&row)
+                .unwrap()
+                .contains("ghp_live_value")
+        );
+    }
+    Ok(())
+}
+
+#[laravel::test(app = support::in_temp_home)]
+async fn a_failed_turn_keeps_secret_values_out_of_its_error(
+    app: Application,
+) -> laravel::Result<()> {
+    let _queue = queue::fake();
+    let (thread, turn) = pending_chat("use the token").await?;
+    let vault = app::secrets::Vault::new(laravel::config().app.base_path.clone());
+    vault.write(
+        thread.id,
+        laravel::str::Ulid::new(),
+        &std::collections::BTreeMap::from([("TOKEN".to_owned(), "ghp_live_value".to_owned())]),
+    )?;
+    let fake = scripted(vec![ProviderEvent::Failed(
+        "auth failed for ghp_live_value".into(),
+    )]);
+    with_fake(&app, &fake);
+
+    app.job(RunTurn {
+        turn_id: TurnId(turn.id),
+    })
+    .await
+    .assert_succeeded();
+
+    let turn = Turn::find(turn.id).await?.unwrap();
+    assert_eq!(turn.error.as_deref(), Some("auth failed for [redacted]"));
+    Ok(())
+}
