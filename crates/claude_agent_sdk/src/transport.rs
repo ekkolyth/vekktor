@@ -1,0 +1,119 @@
+//! The `claude` child process: its command line, its environment and its bounded stdout reader.
+use crate::{Error, Options};
+use std::{ffi::OsString, process::Stdio};
+use tokio::{
+    io::{AsyncBufRead, AsyncBufReadExt as _},
+    process::{Child, ChildStderr, ChildStdin, ChildStdout, Command},
+};
+
+pub(crate) fn build_args(options: &Options) -> Vec<OsString> {
+    let mut args: Vec<OsString> = ["--output-format", "stream-json", "--verbose"]
+        .map(OsString::from)
+        .into();
+    if let Some(prompt) = &options.append_system_prompt {
+        args.push(format!("--append-system-prompt={prompt}").into());
+    }
+    if let Some(model) = &options.model {
+        args.push(format!("--model={model}").into());
+    }
+    if options.can_use_tool.is_some() {
+        args.push("--permission-prompt-tool=stdio".into());
+    }
+    if let Some(mode) = options.permission_mode {
+        args.push(format!("--permission-mode={}", mode.as_arg()).into());
+    }
+    if let Some(session) = &options.resume {
+        args.push(format!("--resume={session}").into());
+    }
+    if let Some(config) = &options.mcp_config {
+        args.push("--mcp-config".into());
+        args.push(config.to_string().into());
+    }
+    args.push("--input-format".into());
+    args.push("stream-json".into());
+    args
+}
+
+pub(crate) struct Spawned {
+    pub child: Child,
+    pub stdin: ChildStdin,
+    pub stdout: ChildStdout,
+    pub stderr: Option<ChildStderr>,
+}
+
+pub(crate) fn spawn(options: &Options) -> Result<Spawned, Error> {
+    let args = build_args(options);
+    let (program, args) = match &options.wrap {
+        Some(wrap) => wrap(options.cli_path.clone(), args),
+        None => (options.cli_path.clone(), args),
+    };
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .current_dir(&options.cwd)
+        .env_remove("CLAUDECODE")
+        .env("CLAUDE_CODE_ENTRYPOINT", "sdk-rs")
+        .envs(options.env.iter().map(|(key, value)| (key, value)))
+        .env("CLAUDE_AGENT_SDK_VERSION", env!("CARGO_PKG_VERSION"))
+        .env("PWD", &options.cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .process_group(0);
+    if options.stderr.is_some() {
+        command.stderr(Stdio::piped());
+    }
+    let mut child = command.spawn().map_err(|error| match error.kind() {
+        std::io::ErrorKind::NotFound => Error::CliNotFound(options.cli_path.clone()),
+        _ => Error::Spawn(error),
+    })?;
+    let missing_pipe = |name: &str| {
+        Error::Spawn(std::io::Error::other(format!(
+            "the Claude Code process has no {name}"
+        )))
+    };
+    Ok(Spawned {
+        stdin: child.stdin.take().ok_or_else(|| missing_pipe("stdin"))?,
+        stdout: child.stdout.take().ok_or_else(|| missing_pipe("stdout"))?,
+        stderr: child.stderr.take(),
+        child,
+    })
+}
+
+pub(crate) enum Line {
+    Complete,
+    TooLong,
+    EndOfStream,
+}
+
+/// Reads up to the next `\n` into `line` (without the `\n` or a trailing `\r`), never holding more
+/// than `limit` bytes. A last line with no `\n` counts as complete.
+pub(crate) async fn read_line(
+    reader: &mut (impl AsyncBufRead + Unpin),
+    line: &mut Vec<u8>,
+    limit: usize,
+) -> std::io::Result<Line> {
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            return Ok(if line.is_empty() {
+                Line::EndOfStream
+            } else {
+                Line::Complete
+            });
+        }
+        let newline = available.iter().position(|byte| *byte == b'\n');
+        let chunk = newline.unwrap_or(available.len());
+        if line.len() + chunk > limit {
+            return Ok(Line::TooLong);
+        }
+        line.extend_from_slice(&available[..chunk]);
+        reader.consume(chunk + usize::from(newline.is_some()));
+        if newline.is_some() {
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+            return Ok(Line::Complete);
+        }
+    }
+}

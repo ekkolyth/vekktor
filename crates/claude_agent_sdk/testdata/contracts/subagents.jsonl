@@ -1,0 +1,7 @@
+{"type":"system","session_id":"session","uuid":"00000000-0000-4000-8000-000000000001","subtype":"task_started","task_id":"task","run_id":"001","task_type":"local_agent","tool_use_id":"spawn","is_backgrounded":true,"description":"Inspect source"}
+{"type":"system","session_id":"session","uuid":"00000000-0000-4000-8000-000000000001","subtype":"background_tasks_changed","tasks":[{"task_id":"task","run_id":"001","task_type":"local_agent","description":"Inspect source"}]}
+{"type":"system","session_id":"session","uuid":"00000000-0000-4000-8000-000000000001","subtype":"task_updated","task_id":"task","run_id":"001","patch":{"is_backgrounded":true}}
+{"type":"system","session_id":"session","uuid":"00000000-0000-4000-8000-000000000001","subtype":"task_progress","task_id":"task","run_id":"001","description":"Inspect source","last_tool_name":"Read","usage":{"total_tokens":42,"tool_uses":1,"duration_ms":21}}
+{"type":"user","parent_tool_use_id":"spawn","session_id":"session","message":{"content":[{"type":"tool_result","tool_use_id":"read","content":[{"type":"text","text":"Result"}]}]}}
+{"type":"system","session_id":"session","uuid":"00000000-0000-4000-8000-000000000001","subtype":"task_notification","task_id":"task","run_id":"001","status":"completed","summary":"Inspected source","output_file":"/example/task","usage":{"total_tokens":42,"tool_uses":1,"duration_ms":21}}
+{"type":"system","session_id":"session","uuid":"00000000-0000-4000-8000-000000000001","subtype":"background_tasks_changed","tasks":[]}

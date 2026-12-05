@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/claude_agent_sdk",
     "crates/codex_app_server",
     "crates/codex_schema_gen",
     "crates/protocol",
@@ -15,6 +16,7 @@ publish = false
 
 [workspace.dependencies]
 anyhow = "1"
+claude_agent_sdk = { path = "crates/claude_agent_sdk" }
 codex_app_server = { path = "crates/codex_app_server" }
 futures = "0.3"
 hex = "0.4"
@@ -24,6 +26,7 @@ libc = "0.2"
 mimalloc = "0.1"
 prettyplease = "0.2"
 protocol = { path = "crates/protocol" }
+rand = "0.9"
 regex = "1"
 sandbox = { path = "crates/sandbox" }
 schemars = "0.8.22"

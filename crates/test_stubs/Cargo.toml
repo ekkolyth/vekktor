@@ -8,6 +8,10 @@ publish.workspace = true
 path = "src/test_stubs.rs"
 
 [[bin]]
+name = "claude_replay_stub"
+path = "src/bin/claude_replay_stub.rs"
+
+[[bin]]
 name = "codex_replay_stub"
 path = "src/bin/codex_replay_stub.rs"
 
