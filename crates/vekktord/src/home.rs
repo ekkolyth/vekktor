@@ -38,7 +38,10 @@ pub fn take_home_flag(arguments: Vec<OsString>) -> Result<HomeArgs, HomeFlagErro
     let mut arguments = arguments.into_iter();
     while let Some(argument) = arguments.next() {
         if argument == HOME_FLAG {
-            let value = arguments.next().ok_or(HomeFlagError::MissingValue)?;
+            let value = arguments
+                .next()
+                .filter(|value| !value.is_empty())
+                .ok_or(HomeFlagError::MissingValue)?;
             home = Some(PathBuf::from(value));
         } else if let Some(value) = argument
             .to_str()
@@ -119,6 +122,18 @@ mod tests {
     fn flag_without_value_is_an_error() {
         assert_eq!(
             take_home_flag(arguments(["vekktord", "--home"])).unwrap_err(),
+            HomeFlagError::MissingValue
+        );
+    }
+
+    #[test]
+    fn flag_with_empty_value_is_an_error() {
+        assert_eq!(
+            take_home_flag(arguments(["vekktord", "--home", ""])).unwrap_err(),
+            HomeFlagError::MissingValue
+        );
+        assert_eq!(
+            take_home_flag(arguments(["vekktord", "--home="])).unwrap_err(),
             HomeFlagError::MissingValue
         );
     }

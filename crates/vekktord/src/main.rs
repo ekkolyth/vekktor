@@ -32,8 +32,10 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    if let Err(error) = std::fs::create_dir_all(&home) {
-        eprintln!("vekktord: {}: {error}", home.display());
+    // the log folder is `logs` under the home folder (src/config/logging.rs)
+    let logs = home.join("logs");
+    if let Err(error) = std::fs::create_dir_all(&logs) {
+        eprintln!("vekktord: {}: {error}", logs.display());
         return ExitCode::FAILURE;
     }
 
