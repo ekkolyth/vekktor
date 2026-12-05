@@ -1,5 +1,5 @@
 [package]
-name = "claude-agent-sdk"
+name = "claude_agent_sdk"
 version = "0.1.0"
 edition.workspace = true
 publish.workspace = true
