@@ -11,12 +11,13 @@ on:
             - ".github/workflows/release.yml"
     workflow_dispatch:
 
-# "Latest CLI release" is resolved as the first tag in GitHub's newest-first
+# "Latest release" is resolved as the first v* tag in GitHub's newest-first
 # /releases list, which orders by release creation time, not by version. Two
 # overlapping runs can create releases out of version order, making an older
 # build resolve as latest. Serializing the workflow keeps creation order equal
-# to version order; cancel-in-progress stays false so a queued release is never
-# dropped.
+# to version order; cancel-in-progress stays false so a running release is never
+# cut short. GitHub keeps one queued run per group, so a newer push can replace
+# a queued one; the surviving run reads the newer version and releases that.
 concurrency:
     group: release
     cancel-in-progress: false
@@ -133,8 +134,8 @@ jobs:
               with:
                   app-id: ${{ vars.EKKOLYTH_BOT_APP_ID }}
                   private-key: ${{ secrets.EKKOLYTH_BOT_PRIVATE_KEY }}
+                  repositories: vekktor
 
-            - uses: actions/checkout@v7
             - uses: actions/download-artifact@v8
               with:
                   path: artifacts
