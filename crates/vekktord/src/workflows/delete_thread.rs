@@ -23,6 +23,9 @@ use crate::worktrees;
 
 /// Waits between checks for a reply that is still stopping.
 const ACTIVE_TURN_RETRY_SECONDS: i64 = 5;
+/// Waits between tries of a cleanup step. Cleanup retries with no limit, because a run that
+/// fails leaves a deleted thread nothing will clean up again.
+const CLEANUP_RETRY_SECONDS: i64 = 5;
 /// Rows deleted per step.
 const PAGE_SIZE: usize = 100;
 
@@ -46,8 +49,12 @@ impl DeleteThread {
             check += 1;
         }
         run.step("close session", close_session(self.thread_id, &factory))
+            .tries(u32::MAX)
+            .backoff([CLEANUP_RETRY_SECONDS.seconds()])
             .await?;
         run.step("remove folders", remove_folders(self.thread_id))
+            .tries(u32::MAX)
+            .backoff([CLEANUP_RETRY_SECONDS.seconds()])
             .await?;
         // step names differ per pass because a run replays its steps by name
         let mut page = 0;

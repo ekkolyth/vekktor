@@ -324,3 +324,36 @@ async fn cleanup_leaves_a_worktree_another_removal_is_running_on(
     assert!(path.exists());
     Ok(())
 }
+
+#[laravel::test]
+async fn a_failing_session_close_keeps_retrying(app: Application) -> laravel::Result<()> {
+    let _queue = queue::fake();
+    let now = laravel::now().timestamp();
+    let thread = laravel::model::create!(Thread {
+        title: "Fix the login redirect",
+        provider: app::models::Provider::Claude,
+        model: "claude-sonnet-5-5",
+        provider_session_id: Some("../etc".to_owned()),
+        archived_at: Some(now),
+        deleted_at: Some(now),
+        created_at: now,
+        last_message_at: now,
+    })
+    .await?;
+
+    let run = app
+        .workflow(DeleteThread {
+            thread_id: ThreadId(thread.id),
+        })
+        .await;
+    for _ in 0..3 {
+        run.assert_retrying("close session");
+        app.travel(1.minutes());
+        run.advance().await;
+    }
+
+    run.assert_retrying("close session")
+        .assert_step_tries("close session", 4);
+    assert!(Thread::find(thread.id).await?.is_some());
+    Ok(())
+}
