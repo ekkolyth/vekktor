@@ -1,0 +1,292 @@
+mod support;
+
+use app::models::*;
+use app::worktrees::{SETUP_IN_PROGRESS, STOP_REPLIES};
+use laravel::db::Json;
+use laravel::model::{create, update};
+use laravel::testing::prelude::*;
+use protocol::{CommandError, CommandId, CommandOnly, ErrorCode};
+
+async fn project_at(path: &str) -> laravel::Result<Project> {
+    create!(Project {
+        key: "EKK",
+        name: "EkkoOS",
+        path,
+        default_branch: Some("trunk".to_owned()),
+        setup_commands: Json(vec![]),
+        env_globs: Json(vec![]),
+    })
+    .await
+}
+
+async fn worktree(
+    project: &Project,
+    name: &str,
+    path: Option<String>,
+    minutes_ago: i64,
+) -> laravel::Result<Worktree> {
+    let at = laravel::now().timestamp() - minutes_ago.minutes();
+    create!(Worktree {
+        project_id: project.id,
+        name,
+        folder: name.replace('/', "-"),
+        branch: name,
+        path,
+        setup_status: SetupStatus::Ready,
+        created_at: at,
+        last_used_at: at,
+    })
+    .await
+}
+
+fn delete_body() -> CommandOnly {
+    CommandOnly {
+        command_id: CommandId::new(),
+    }
+}
+
+#[laravel::test]
+async fn worktrees_are_listed_newest_first_without_removed_ones(
+    app: Application,
+) -> laravel::Result<()> {
+    let project = project_at("/tmp/ekk").await?;
+    let older = worktree(&project, "EKK-T/aaaaaaaa", None, 10).await?;
+    let newer = worktree(&project, "EKK-T/bbbbbbbb", None, 1).await?;
+    let mut removed = worktree(&project, "EKK-T/cccccccc", None, 0).await?;
+    update!(removed {
+        removed_at: Some(laravel::now().timestamp())
+    })
+    .await?;
+    let token = app::auth::issue_session("tests").await?;
+
+    let response = app
+        .get(format!("/api/projects/{}/worktrees", project.id))
+        .token(&token)
+        .await;
+    response.assert_ok();
+    let listed: Vec<protocol::Worktree> = serde_json::from_value(response.json())?;
+    assert_eq!(
+        listed,
+        vec![
+            protocol::Worktree::from(&newer),
+            protocol::Worktree::from(&older)
+        ]
+    );
+    Ok(())
+}
+
+#[laravel::test]
+async fn removal_is_refused_while_a_reply_runs(app: Application) -> laravel::Result<()> {
+    let seeded = support::seed().await?;
+    let mut worktree = seeded.worktree.clone();
+    update!(worktree {
+        setup_status: SetupStatus::Ready
+    })
+    .await?;
+    let token = app::auth::issue_session("tests").await?;
+
+    let response = app
+        .delete(format!("/api/worktrees/{}", worktree.id))
+        .token(&token)
+        .json(delete_body())
+        .await;
+    response.assert_conflict();
+    let error: CommandError = serde_json::from_value(response.json())?;
+    assert_eq!(
+        error,
+        CommandError {
+            code: ErrorCode::Conflict,
+            message: STOP_REPLIES.to_owned()
+        }
+    );
+    Ok(())
+}
+
+#[laravel::test]
+async fn removal_is_refused_while_setup_runs(app: Application) -> laravel::Result<()> {
+    let project = project_at("/tmp/ekk").await?;
+    let mut pending = worktree(&project, "EKK-T/dddddddd", None, 0).await?;
+    update!(pending {
+        setup_status: SetupStatus::Running
+    })
+    .await?;
+    let token = app::auth::issue_session("tests").await?;
+    let response = app
+        .delete(format!("/api/worktrees/{}", pending.id))
+        .token(&token)
+        .json(delete_body())
+        .await;
+    response.assert_conflict();
+    assert_eq!(
+        serde_json::from_value::<CommandError>(response.json())?.message,
+        SETUP_IN_PROGRESS
+    );
+    Ok(())
+}
+
+#[laravel::test(app = support::in_temp_home)]
+async fn removal_runs_git_worktree_remove(app: Application) -> laravel::Result<()> {
+    let repository = support::git_repository().await;
+    let checkout = laravel::config()
+        .app
+        .base_path
+        .join("checkouts")
+        .join("EKK-T-eeeeeeee");
+    support::fixture_git(
+        &repository,
+        &[
+            "worktree",
+            "add",
+            "--no-track",
+            "-b",
+            "EKK-T/eeeeeeee",
+            "--",
+            &checkout.to_string_lossy(),
+            "origin/trunk",
+        ],
+    )
+    .await;
+    let project = project_at(&repository.to_string_lossy()).await?;
+    let row = worktree(
+        &project,
+        "EKK-T/eeeeeeee",
+        Some(checkout.to_string_lossy().into_owned()),
+        0,
+    )
+    .await?;
+    let token = app::auth::issue_session("tests").await?;
+
+    app.delete(format!("/api/worktrees/{}", row.id))
+        .token(&token)
+        .json(delete_body())
+        .await
+        .assert_no_content();
+    assert!(!checkout.exists());
+    let row = Worktree::find_or_fail(row.id).await?;
+    assert!(row.removed_at.is_some(), "the row stays, marked removed");
+    assert_eq!(row.path, None);
+    let change = ChangeRow::query()
+        .latest(ChangeRow::sequence)
+        .first()
+        .await?
+        .expect("change")
+        .to_protocol()?;
+    assert_eq!(change.row, Some(protocol::Entity::Worktree((&row).into())));
+
+    app.delete(format!("/api/worktrees/{}", row.id))
+        .token(&token)
+        .json(delete_body())
+        .await
+        .assert_no_content();
+    Ok(())
+}
+
+/// A checkout plus its row, for the removal tests that need git to run.
+async fn checkout(name: &str) -> laravel::Result<(std::path::PathBuf, Worktree)> {
+    let repository = support::git_repository().await;
+    let folder = name.replace('/', "-");
+    let checkout = laravel::config()
+        .app
+        .base_path
+        .join("checkouts")
+        .join(&folder);
+    support::fixture_git(
+        &repository,
+        &[
+            "worktree",
+            "add",
+            "--no-track",
+            "-b",
+            name,
+            "--",
+            &checkout.to_string_lossy(),
+            "origin/trunk",
+        ],
+    )
+    .await;
+    let project = project_at(&repository.to_string_lossy()).await?;
+    let row = worktree(
+        &project,
+        name,
+        Some(checkout.to_string_lossy().into_owned()),
+        0,
+    )
+    .await?;
+    Ok((checkout, row))
+}
+
+#[laravel::test(app = support::in_temp_home)]
+async fn a_removal_git_refuses_puts_the_worktree_back(app: Application) -> laravel::Result<()> {
+    let (checkout, row) = checkout("EKK-T/ffffffff").await?;
+    std::fs::write(checkout.join("scratch.txt"), "untracked\n")?;
+    let token = app::auth::issue_session("tests").await?;
+
+    let response = app
+        .delete(format!("/api/worktrees/{}", row.id))
+        .token(&token)
+        .json(delete_body())
+        .await;
+    response.assert_conflict();
+    assert_eq!(
+        serde_json::from_value::<CommandError>(response.json())?.message,
+        app::worktrees::DIRTY
+    );
+    let row = Worktree::find_or_fail(row.id).await?;
+    assert_eq!(row.removed_at, None, "the worktree is back");
+    assert_eq!(
+        row.path.as_deref(),
+        Some(checkout.to_string_lossy().as_ref())
+    );
+    assert!(checkout.exists());
+    let change = ChangeRow::query()
+        .latest(ChangeRow::sequence)
+        .first()
+        .await?
+        .expect("change")
+        .to_protocol()?;
+    assert_eq!(
+        change.row,
+        Some(protocol::Entity::Worktree((&row).into())),
+        "clients see it back"
+    );
+    Ok(())
+}
+
+#[laravel::test(app = support::in_temp_home)]
+async fn a_removal_that_stopped_while_git_ran_is_finished_at_boot(
+    _app: Application,
+) -> laravel::Result<()> {
+    let (checkout, mut row) = checkout("EKK-T/gggggggg").await?;
+    // What a daemon that died between the claim and git leaves behind.
+    update!(row {
+        removed_at: Some(laravel::now().timestamp())
+    })
+    .await?;
+
+    app::worktrees::finish_removals().await?;
+    assert!(!checkout.exists());
+    let row = Worktree::find_or_fail(row.id).await?;
+    assert!(row.removed_at.is_some());
+    assert_eq!(row.path, None);
+    Ok(())
+}
+
+#[laravel::test]
+async fn an_unknown_worktree_is_not_found(app: Application) -> laravel::Result<()> {
+    let token = app::auth::issue_session("tests").await?;
+    let response = app
+        .delete(format!("/api/worktrees/{}", laravel::str::ulid()))
+        .token(&token)
+        .json(delete_body())
+        .await;
+    response.assert_not_found();
+    let error: CommandError = serde_json::from_value(response.json())?;
+    assert_eq!(
+        error,
+        CommandError {
+            code: ErrorCode::NotFound,
+            message: <Worktree as app::errors::NotFound>::NOT_FOUND.to_owned()
+        }
+    );
+    Ok(())
+}

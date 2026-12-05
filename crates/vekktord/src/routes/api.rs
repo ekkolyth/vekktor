@@ -2,7 +2,7 @@ use laravel::auth::Authenticate;
 use laravel::routing::Router;
 
 use crate::auth::SessionGuard;
-use crate::http::handlers::{changes, pair, snapshot};
+use crate::http::handlers::{changes, pair, projects, snapshot, worktrees};
 use crate::http::middleware::check_protocol;
 
 pub fn routes(route: &mut Router) {
@@ -10,6 +10,11 @@ pub fn routes(route: &mut Router) {
     guarded(route, |route| {
         route.get("/snapshot", snapshot::show);
         route.get("/changes/stream", changes::stream);
+        route.post("/projects", projects::store);
+        route.patch("/projects/{project}", projects::update);
+        route.delete("/projects/{project}", projects::destroy);
+        route.get("/projects/{project}/worktrees", worktrees::index);
+        route.delete("/worktrees/{worktree}", worktrees::destroy);
     });
 
     route.fallback(async || laravel::abort(404));

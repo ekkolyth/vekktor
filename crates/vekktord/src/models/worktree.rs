@@ -2,7 +2,7 @@ use laravel::model::model;
 use laravel::str::Ulid;
 use laravel::time::Timestamp;
 
-use super::SetupStatus;
+use super::{SetupStatus, Thread, Turn, TurnStatus};
 
 #[model]
 pub struct Worktree {
@@ -35,5 +35,28 @@ impl From<&Worktree> for protocol::Worktree {
             last_used_at: worktree.last_used_at,
             removed_at: worktree.removed_at,
         }
+    }
+}
+
+impl Worktree {
+    /// Whether the latest turn of any live thread here is still open.
+    pub async fn has_active_turn(&self) -> laravel::Result<bool> {
+        let threads = Thread::query()
+            .filter(Thread::worktree_id.eq(self.id) & Thread::deleted_at.is_null())
+            .get()
+            .await?;
+        for thread in threads {
+            let latest = Turn::query()
+                .filter(Turn::thread_id.eq(thread.id))
+                .latest(Turn::created_at)
+                .first()
+                .await?;
+            if latest.is_some_and(|turn| {
+                matches!(turn.status, TurnStatus::Pending | TurnStatus::Running)
+            }) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }

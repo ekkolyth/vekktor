@@ -1,11 +1,13 @@
 #![allow(dead_code)]
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use app::changes;
 use app::models::*;
+use laravel::Application;
 use laravel::db::{self, Json};
 use laravel::model::{create, update};
+use laravel::process::Process;
 use protocol::Entity;
 use serde_json::Value;
 
@@ -50,6 +52,69 @@ pub fn assert_same_shape(actual: &Value, expected: &Value, path: &str) {
         }
         (actual, expected) => assert_eq!(kind(actual), kind(expected), "type differs at {path}"),
     }
+}
+
+/// An application whose base path (the runner home) is a fresh folder under Cargo's
+/// per-target temp dir, with its own SQLite file there.
+pub fn in_temp_home() -> Application {
+    let home = Path::new(env!("CARGO_TARGET_TMPDIR")).join(laravel::str::ulid().to_string());
+    std::fs::create_dir_all(&home).expect("temp home");
+    app::testing::configure()
+        .with_env("APP_BASE_PATH", home.to_string_lossy().into_owned())
+        .with_env(
+            "DATABASE_URL",
+            format!(
+                "sqlite://{}?mode=rwc",
+                home.join("testing.sqlite").display()
+            ),
+        )
+        .create()
+}
+
+/// Runs git for a fixture, isolated from the user's global git config (signing, hooks,
+/// templates), with a fixed identity.
+pub async fn fixture_git(cwd: &Path, args: &[&str]) {
+    let result = Process::new(std::iter::once("git").chain(args.iter().copied()))
+        .path(cwd)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_NAME", "Vekktor Tests")
+        .env("GIT_AUTHOR_EMAIL", "tests@vekktor.invalid")
+        .env("GIT_COMMITTER_NAME", "Vekktor Tests")
+        .env("GIT_COMMITTER_EMAIL", "tests@vekktor.invalid")
+        .run()
+        .await
+        .expect("git starts");
+    assert!(
+        result.successful(),
+        "git {args:?}: {}",
+        result.error_output()
+    );
+}
+
+/// A bare `origin` whose default branch is `trunk`, and a clone of it (which records
+/// `refs/remotes/origin/HEAD`). Returns the clone's path.
+pub async fn git_repository() -> PathBuf {
+    let root = laravel::config()
+        .app
+        .base_path
+        .join("fixtures")
+        .join(laravel::str::ulid().to_string());
+    std::fs::create_dir_all(root.join("seed")).expect("fixture dir");
+    fixture_git(
+        &root,
+        &["init", "--bare", "--initial-branch=trunk", "origin.git"],
+    )
+    .await;
+    let seed = root.join("seed");
+    fixture_git(&seed, &["init", "--initial-branch=trunk"]).await;
+    std::fs::write(seed.join("README.md"), "fixture\n").expect("readme");
+    std::fs::write(seed.join(".gitignore"), ".env.local\n").expect("gitignore");
+    fixture_git(&seed, &["add", "README.md", ".gitignore"]).await;
+    fixture_git(&seed, &["commit", "--message", "seed"]).await;
+    fixture_git(&seed, &["push", "../origin.git", "trunk"]).await;
+    fixture_git(&root, &["clone", "origin.git", "project"]).await;
+    root.join("project")
 }
 
 pub struct Seeded {
