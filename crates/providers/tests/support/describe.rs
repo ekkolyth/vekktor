@@ -43,3 +43,17 @@ pub fn describe(event: &ProviderEvent) -> String {
         other => format!("{other:?}"),
     }
 }
+
+/// Keeps the last of each run of consecutive `Text` events; the daemon coalesces writes the same way.
+pub fn collapse_text(events: Vec<ProviderEvent>) -> Vec<ProviderEvent> {
+    let mut collapsed: Vec<ProviderEvent> = Vec::new();
+    for event in events {
+        if matches!(event, ProviderEvent::Text(_))
+            && matches!(collapsed.last(), Some(ProviderEvent::Text(_)))
+        {
+            collapsed.pop();
+        }
+        collapsed.push(event);
+    }
+    collapsed
+}

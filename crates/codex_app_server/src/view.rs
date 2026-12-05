@@ -173,6 +173,35 @@ pub fn item(thread_item: &ThreadItem) -> Item<'_> {
     }
 }
 
+/// The thread a notification belongs to; `None` for notifications the providers do not read.
+pub fn thread_id(notification: &ServerNotification) -> Option<&str> {
+    match event(notification) {
+        Event::Error(p) => Some(&p.thread_id),
+        Event::ThreadStarted(p) => Some(&p.thread.id),
+        Event::TurnStarted(p) => Some(&p.thread_id),
+        Event::TurnCompleted(p) => Some(&p.thread_id),
+        Event::PlanUpdated(p) => Some(&p.thread_id),
+        Event::ItemStarted(p) => Some(&p.thread_id),
+        Event::ItemCompleted(p) => Some(&p.thread_id),
+        Event::AgentMessageDelta(p) => Some(&p.thread_id),
+        Event::RateLimitsUpdated(_) | Event::Other(_) => None,
+    }
+}
+
+/// The turn a notification belongs to; `None` for notifications that carry no turn.
+pub fn turn_id(notification: &ServerNotification) -> Option<&str> {
+    match event(notification) {
+        Event::Error(p) => Some(&p.turn_id),
+        Event::TurnStarted(p) => Some(&p.turn.id),
+        Event::TurnCompleted(p) => Some(&p.turn.id),
+        Event::PlanUpdated(p) => Some(&p.turn_id),
+        Event::ItemStarted(p) => Some(&p.turn_id),
+        Event::ItemCompleted(p) => Some(&p.turn_id),
+        Event::AgentMessageDelta(p) => Some(&p.turn_id),
+        Event::ThreadStarted(_) | Event::RateLimitsUpdated(_) | Event::Other(_) => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

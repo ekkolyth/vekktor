@@ -2,6 +2,7 @@ use futures::{future::BoxFuture, stream::BoxStream};
 use std::{path::PathBuf, sync::Arc};
 
 pub mod claude;
+pub mod codex;
 pub mod fake;
 pub mod limits;
 pub mod messages;
