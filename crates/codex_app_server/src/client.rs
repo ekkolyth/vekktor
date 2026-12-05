@@ -301,12 +301,16 @@ async fn read_frames(
         match read_line(&mut reader, &mut line, MAX_FRAME_BYTES).await {
             Ok(Line::Complete) => handle_frame(&line, &shared, &notifications),
             Ok(Line::TooLong) => {
-                tracing::warn!("codex frame over the size limit, stopping the process");
+                tracing::warn!(limit = MAX_FRAME_BYTES, "frame too large");
                 shared.oversized_frame.store(true, Ordering::SeqCst);
                 shared.kill.notify_one();
                 break;
             }
-            Ok(Line::EndOfStream) | Err(_) => break,
+            Ok(Line::EndOfStream) => break,
+            Err(error) => {
+                tracing::warn!(%error, "failed to read codex output");
+                break;
+            }
         }
     }
     let pending = shared
@@ -395,12 +399,17 @@ async fn read_stderr(stderr: ChildStderr, shared: Arc<Shared>) {
                 String::from_utf8_lossy(line.strip_suffix(b"\r").unwrap_or(&line)).into_owned()
             }
             Ok(Line::TooLong) => {
-                if skip_rest_of_line(&mut reader).await.is_err() {
+                if let Err(error) = skip_rest_of_line(&mut reader).await {
+                    tracing::warn!(%error, "failed to read codex stderr");
                     break;
                 }
                 "[oversized stderr line omitted]".to_owned()
             }
-            Ok(Line::EndOfStream) | Err(_) => break,
+            Ok(Line::EndOfStream) => break,
+            Err(error) => {
+                tracing::warn!(%error, "failed to read codex stderr");
+                break;
+            }
         };
         let mut lines = shared.stderr_lines.lock().expect("stderr lock");
         if lines.len() == STDERR_LINES_KEPT {

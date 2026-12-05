@@ -87,10 +87,18 @@ pub fn event(notification: &ServerNotification) -> Event<'_> {
     }
 }
 
+/// Each arm names its item type, so a regenerated schema that renumbers the variants fails to
+/// compile instead of reading one item as another.
 pub fn item(thread_item: &ThreadItem) -> Item<'_> {
     match thread_item {
-        ThreadItem::Variant2 { id, text, .. } => Item::AgentMessage { id, text },
+        ThreadItem::Variant2 {
+            type_: n::AgentMessageThreadItemType::AgentMessage,
+            id,
+            text,
+            ..
+        } => Item::AgentMessage { id, text },
         ThreadItem::Variant6 {
+            type_: n::CommandExecutionThreadItemType::CommandExecution,
             id,
             command,
             aggregated_output,
@@ -104,8 +112,14 @@ pub fn item(thread_item: &ThreadItem) -> Item<'_> {
             started_at_ms: *started_at_ms,
             completed_at_ms: *completed_at_ms,
         },
-        ThreadItem::Variant7 { id, changes, .. } => Item::FileChange { id, changes },
+        ThreadItem::Variant7 {
+            type_: n::FileChangeThreadItemType::FileChange,
+            id,
+            changes,
+            ..
+        } => Item::FileChange { id, changes },
         ThreadItem::Variant8 {
+            type_: n::McpToolCallThreadItemType::McpToolCall,
             id,
             tool,
             arguments,
@@ -120,6 +134,7 @@ pub fn item(thread_item: &ThreadItem) -> Item<'_> {
             error: error.as_ref(),
         },
         ThreadItem::Variant9 {
+            type_: n::DynamicToolCallThreadItemType::DynamicToolCall,
             id,
             tool,
             arguments,
@@ -132,6 +147,7 @@ pub fn item(thread_item: &ThreadItem) -> Item<'_> {
             content_items: content_items.as_deref(),
         },
         ThreadItem::Variant10 {
+            type_: n::CollabAgentToolCallThreadItemType::CollabAgentToolCall,
             id,
             tool,
             status,
@@ -150,6 +166,7 @@ pub fn item(thread_item: &ThreadItem) -> Item<'_> {
             prompt: prompt.as_deref(),
         },
         ThreadItem::Variant11 {
+            type_: n::SubAgentActivityThreadItemType::SubAgentActivity,
             id,
             agent_path,
             agent_thread_id,
@@ -162,13 +179,21 @@ pub fn item(thread_item: &ThreadItem) -> Item<'_> {
             kind,
         },
         ThreadItem::Variant12 {
-            id, query, results, ..
+            type_: n::WebSearchThreadItemType::WebSearch,
+            id,
+            query,
+            results,
+            ..
         } => Item::WebSearch {
             id,
             query,
             results: results.as_deref(),
         },
-        ThreadItem::Variant18 { id, .. } => Item::ContextCompaction { id },
+        ThreadItem::Variant18 {
+            type_: n::ContextCompactionThreadItemType::ContextCompaction,
+            id,
+            ..
+        } => Item::ContextCompaction { id },
         other => Item::Other(other),
     }
 }
