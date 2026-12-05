@@ -27,6 +27,14 @@ impl Sandbox for Bwrap {
             "Sandbox cwd is not absolute: {}",
             cwd.display()
         );
+        // The X server's abstract socket stays reachable through a shared network, so its
+        // cookie must not be readable.
+        let mut policy = policy.clone();
+        policy.hidden.extend(x_cookies(
+            std::env::var_os("HOME"),
+            std::env::var_os("XAUTHORITY"),
+        ));
+        let policy = &policy;
         let mut out: Vec<OsString> = Vec::new();
         let program_path = match policy.memory_max_bytes {
             Some(bytes) => {
@@ -76,12 +84,23 @@ impl Sandbox for Bwrap {
                 "XDG_RUNTIME_DIR",
                 "--unsetenv",
                 "DBUS_SESSION_BUS_ADDRESS",
+                "--unsetenv",
+                "DISPLAY",
+                "--unsetenv",
+                "WAYLAND_DISPLAY",
+                "--unsetenv",
+                "XAUTHORITY",
             ]
             .map(OsString::from),
         );
         for mount in mounts(policy)? {
             match mount {
                 Mount::Hide(path) => out.extend(["--tmpfs".into(), path.into_os_string()]),
+                Mount::HideFile(path) => out.extend([
+                    "--ro-bind".into(),
+                    "/dev/null".into(),
+                    path.into_os_string(),
+                ]),
                 Mount::Write(path) => out.extend([
                     "--bind".into(),
                     path.clone().into_os_string(),
@@ -115,6 +134,16 @@ impl Sandbox for Bwrap {
             temp_dir: None,
         })
     }
+}
+
+/// The X11 cookie files the sandboxed process would inherit. A relative or
+/// empty `XAUTHORITY` is skipped because a policy path must be absolute.
+fn x_cookies(home: Option<OsString>, xauthority: Option<OsString>) -> Vec<PathBuf> {
+    home.map(|home| PathBuf::from(home).join(".Xauthority"))
+        .into_iter()
+        .chain(xauthority.map(PathBuf::from))
+        .filter(|path| path.is_absolute())
+        .collect()
 }
 
 #[cfg(test)]
@@ -225,7 +254,84 @@ mod tests {
                 .windows(2)
                 .any(|w| w == ["--unsetenv", "DBUS_SESSION_BUS_ADDRESS"])
         );
+        for name in ["DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY"] {
+            assert!(
+                bwrap.windows(2).any(|w| w == ["--unsetenv", name]),
+                "{name} is not unset"
+            );
+        }
         assert!(wrapped.env_remove.is_empty());
         assert_eq!(wrapped.temp_dir, None);
+    }
+
+    #[test]
+    fn a_hidden_file_is_masked_with_dev_null_and_a_symlink_at_its_target() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().canonicalize().unwrap();
+        let home = base.join("home");
+        let runner = home.join("vktr");
+        let worktree = home.join("work");
+        let cookie = home.join(".Xauthority");
+        let linked_target = base.join("run/xauth_abc");
+        let linked = home.join("xauth-link");
+        for dir in [&runner, &worktree, linked_target.parent().unwrap()] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(&cookie, "cookie").unwrap();
+        std::fs::write(&linked_target, "cookie").unwrap();
+        std::os::unix::fs::symlink(&linked_target, &linked).unwrap();
+        let policy = Policy {
+            writable: vec![worktree.clone()],
+            readable: Vec::new(),
+            hidden: vec![runner.clone(), cookie.clone(), linked],
+            memory_max_bytes: None,
+            allow_network: true,
+        };
+        let wrapped = Bwrap {
+            unit_prefix: "vekktor-test".into(),
+        }
+        .wrap(Path::new("true"), &[], &worktree, &policy)
+        .unwrap();
+        let args: Vec<String> = wrapped
+            .args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let position = |window: &[&str]| {
+            args.windows(window.len())
+                .position(|w| w == window)
+                .unwrap_or_else(|| panic!("missing {window:?} in {args:?}"))
+        };
+        let hide_dir = position(&["--tmpfs", runner.to_str().unwrap()]);
+        let mask_cookie = position(&["--ro-bind", "/dev/null", cookie.to_str().unwrap()]);
+        let mask_linked = position(&["--ro-bind", "/dev/null", linked_target.to_str().unwrap()]);
+        let bind = position(&[
+            "--bind",
+            worktree.to_str().unwrap(),
+            worktree.to_str().unwrap(),
+        ]);
+        assert!(
+            hide_dir < bind && mask_cookie < bind && mask_linked < bind,
+            "hides come before binds at equal depth"
+        );
+    }
+
+    #[test]
+    fn x_cookies_are_home_xauthority_and_the_absolute_xauthority_path() {
+        assert_eq!(
+            x_cookies(
+                Some("/home/u".into()),
+                Some("/run/user/1000/xauth_X".into())
+            ),
+            [
+                PathBuf::from("/home/u/.Xauthority"),
+                PathBuf::from("/run/user/1000/xauth_X")
+            ]
+        );
+        assert_eq!(
+            x_cookies(Some("/home/u".into()), Some("relative".into())),
+            [PathBuf::from("/home/u/.Xauthority")]
+        );
+        assert_eq!(x_cookies(None, Some("".into())), Vec::<PathBuf>::new());
     }
 }

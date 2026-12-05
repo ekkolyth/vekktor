@@ -130,6 +130,7 @@ fn exact_existing_paths(paths: &[PathBuf]) -> anyhow::Result<Vec<PathBuf>> {
 #[cfg(any(target_os = "linux", test))]
 enum Mount {
     Hide(PathBuf),
+    HideFile(PathBuf),
     Write(PathBuf),
     Read(PathBuf),
 }
@@ -139,7 +140,13 @@ enum Mount {
 #[cfg(any(target_os = "linux", test))]
 fn mounts(policy: &Policy) -> anyhow::Result<Vec<Mount>> {
     let mut mounts: Vec<Mount> = Vec::new();
-    mounts.extend(existing_paths(&policy.hidden)?.into_iter().map(Mount::Hide));
+    mounts.extend(existing_paths(&policy.hidden)?.into_iter().map(|path| {
+        if path.is_file() {
+            Mount::HideFile(path)
+        } else {
+            Mount::Hide(path)
+        }
+    }));
     mounts.extend(
         exact_existing_paths(&policy.writable)?
             .into_iter()
@@ -151,7 +158,7 @@ fn mounts(policy: &Policy) -> anyhow::Result<Vec<Mount>> {
             .map(Mount::Read),
     );
     mounts.sort_by_key(|mount| match mount {
-        Mount::Hide(path) => (path.components().count(), 0),
+        Mount::Hide(path) | Mount::HideFile(path) => (path.components().count(), 0),
         Mount::Write(path) => (path.components().count(), 1),
         Mount::Read(path) => (path.components().count(), 2),
     });
