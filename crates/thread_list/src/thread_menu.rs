@@ -1,6 +1,6 @@
 use std::cell::Cell;
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
@@ -60,20 +60,21 @@ pub fn build(
             ThreadAction::Unsnooze,
         ));
     }
-    let title = thread.title.clone();
-    let rename_runner = runner.clone();
-    menu = menu.item(
-        PopupMenuItem::new("Rename…").on_click(move |_, window, cx| {
-            open_rename(rename_runner.clone(), thread_id, title.clone(), window, cx)
-        }),
-    );
+    menu = menu.separator();
     if archived {
+        let runner = runner.clone();
         menu = menu.item(
             PopupMenuItem::new("Delete")
+                .danger()
                 .on_click(move |_, window, cx| open_delete(runner.clone(), thread_id, window, cx)),
         );
     }
-    menu
+    let title = thread.title.clone();
+    menu.item(
+        PopupMenuItem::new("Rename…").on_click(move |_, window, cx| {
+            open_rename(runner.clone(), thread_id, title.clone(), window, cx)
+        }),
+    )
 }
 
 fn update_item(
@@ -102,7 +103,7 @@ fn open_rename(
 ) {
     // The dialog builder may run again while open, so the input and footer are made once here.
     let input = cx.new(|cx| InputState::new(window, cx).default_value(title));
-    let footer = cx.new(|cx| RenameFooter::new(runner, thread_id, input.clone(), cx));
+    let footer = cx.new(|cx| RenameFooter::new(runner, thread_id, input.clone(), window, cx));
     let focus_input = Cell::new(true);
     window.open_dialog(cx, move |dialog, window, cx| {
         if focus_input.replace(false) {
@@ -127,13 +128,18 @@ impl RenameFooter {
         runner: Entity<Runner>,
         thread_id: ThreadId,
         input: Entity<InputState>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> RenameFooter {
-        let subscription = cx.subscribe(&input, |_, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                cx.notify();
-            }
-        });
+        let subscription = cx.subscribe_in(
+            &input,
+            window,
+            |footer, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { .. } => footer.save(window, cx),
+                _ => {}
+            },
+        );
         RenameFooter {
             runner,
             thread_id,
@@ -145,27 +151,30 @@ impl RenameFooter {
     fn title(&self, cx: &App) -> String {
         self.input.read(cx).value().trim().to_string()
     }
+
+    fn save(&self, window: &mut Window, cx: &mut App) {
+        let title = self.title(cx);
+        if title.is_empty() {
+            return;
+        }
+        send(
+            &self.runner,
+            UpdateThreadCmd::new(self.thread_id, ThreadAction::Rename(title)),
+            window,
+            cx,
+        );
+        window.close_dialog(cx);
+    }
 }
 
 impl Render for RenameFooter {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let title = self.title(cx);
-        let runner = self.runner.clone();
-        let thread_id = self.thread_id;
         DialogFooter::new().child(
             Button::new("rename-save")
                 .primary()
                 .label("Save")
-                .disabled(title.is_empty())
-                .on_click(move |_, window, cx| {
-                    send(
-                        &runner,
-                        UpdateThreadCmd::new(thread_id, ThreadAction::Rename(title.clone())),
-                        window,
-                        cx,
-                    );
-                    window.close_dialog(cx);
-                }),
+                .disabled(self.title(cx).is_empty())
+                .on_click(cx.listener(|footer, _, window, cx| footer.save(window, cx))),
         )
     }
 }
@@ -177,6 +186,7 @@ fn open_delete(runner: Entity<Runner>, thread_id: ThreadId, window: &mut Window,
             .title("Delete thread?")
             .description("This permanently deletes the thread, its messages, and its attachments.")
             .ok_text("Delete")
+            .ok_variant(ButtonVariant::Danger)
             .show_cancel(true)
             .on_ok(move |_, window, cx| {
                 send(&runner, DeleteThread::new(thread_id), window, cx);
