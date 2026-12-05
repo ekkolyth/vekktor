@@ -26,6 +26,9 @@ const LOGIN_SHELL: &str = r#"case "${SHELL##*/}" in bash|zsh|ksh|fish) exec "$SH
 pub(crate) struct Tools {
     pub ssh: String,
     pub vktr: String,
+    /// Off in tests, so a local `vktr` runs under plain `sh` without the developer's
+    /// profile.
+    pub login_shell: bool,
 }
 
 impl Default for Tools {
@@ -33,6 +36,7 @@ impl Default for Tools {
         Self {
             ssh: "ssh".into(),
             vktr: "vktr".into(),
+            login_shell: true,
         }
     }
 }
@@ -115,9 +119,15 @@ async fn run_vktr<T: DeserializeOwned>(
     let command_line = format!("{} {args}", shell_word(&tools.vktr));
     let output = match &config.kind {
         RunnerKind::Local => {
-            smol::process::Command::new("sh")
-                .args(["-c", LOGIN_SHELL, &command_line])
+            let mut command = smol::process::Command::new("sh");
+            if tools.login_shell {
+                command.args(["-c", LOGIN_SHELL, &command_line]);
+            } else {
+                command.args(["-c", &command_line]);
+            }
+            command
                 .stdin(Stdio::null())
+                .kill_on_drop(true)
                 .output()
                 .await?
         }
@@ -132,6 +142,7 @@ async fn run_vktr<T: DeserializeOwned>(
                     single_quote(&command_line)
                 ))
                 .stdin(Stdio::null())
+                .kill_on_drop(true)
                 .output()
                 .await?
         }
@@ -210,7 +221,10 @@ async fn open_tunnel(tools: &Tools, target: &str, remote_port: u16) -> Result<En
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()?;
-    let mut stderr = child.stderr.take().context("ssh stderr is not piped")?;
+    let stderr = child.stderr.take().context("ssh stderr is not piped")?;
+    // read for as long as ssh runs: a full pipe would block ssh's next write and stall
+    // the tunnel (a debug log level can fill it before the forward even listens)
+    let stderr = smol::spawn(read_tail(stderr));
     let exited = {
         let listening = wait_for_listener(local_port);
         let exit = child.status();
@@ -221,19 +235,32 @@ async fn open_tunnel(tools: &Tools, target: &str, remote_port: u16) -> Result<En
         }
     };
     if let Some(status) = exited {
-        let mut output = String::new();
-        stderr.read_to_string(&mut output).await.ok();
+        let output = stderr.await;
         bail!(
             "the ssh tunnel to {target} exited ({status}): {}",
             stderr_tail(&output)
         );
     }
-    // keep the pipe open so ssh never writes to a closed stderr
-    child.stderr = Some(stderr);
+    stderr.detach();
     Ok(Endpoint {
         port: local_port,
         tunnel: Some(child),
     })
+}
+
+/// Reads until ssh closes the pipe, keeping only the end that `stderr_tail` can show.
+async fn read_tail(mut stderr: smol::process::ChildStderr) -> String {
+    let mut kept = Vec::new();
+    let mut chunk = [0u8; 4096];
+    while let Ok(read @ 1..) = stderr.read(&mut chunk).await {
+        kept.extend_from_slice(&chunk[..read]);
+        // bytes, not chars: four bytes per char covers any UTF-8 tail of STDERR_LIMIT chars
+        let keep = STDERR_LIMIT * 4;
+        if kept.len() > keep * 2 {
+            kept.drain(..kept.len() - keep);
+        }
+    }
+    String::from_utf8_lossy(&kept).into_owned()
 }
 
 async fn wait_for_listener(port: u16) {
@@ -287,6 +314,14 @@ mod tests {
         path.to_str().unwrap().to_string()
     }
 
+    fn tools(ssh: &str, vktr: &str) -> Tools {
+        Tools {
+            ssh: ssh.into(),
+            vktr: vktr.into(),
+            login_shell: false,
+        }
+    }
+
     fn local() -> RunnerConfig {
         RunnerConfig {
             id: ulid::Ulid::nil(),
@@ -315,14 +350,7 @@ mod tests {
                 cli_sample("cli-launch.json")
             ),
         );
-        let endpoint = smol::block_on(launch_with(
-            &local(),
-            &Tools {
-                ssh: "ssh".into(),
-                vktr,
-            },
-        ))
-        .unwrap();
+        let endpoint = smol::block_on(launch_with(&local(), &tools("ssh", &vktr))).unwrap();
         assert_eq!(endpoint.port, expected.port);
         assert!(endpoint.tunnel.is_none());
         assert_eq!(
@@ -339,15 +367,9 @@ mod tests {
             "vktr",
             r#"echo "vekktord is not installed; run vktr install" >&2; exit 3"#,
         );
-        let error = smol::block_on(launch_with(
-            &local(),
-            &Tools {
-                ssh: "ssh".into(),
-                vktr,
-            },
-        ))
-        .err()
-        .expect("launch fails");
+        let error = smol::block_on(launch_with(&local(), &tools("ssh", &vktr)))
+            .err()
+            .expect("launch fails");
         assert!(
             error.to_string().contains("vekktord is not installed"),
             "{error}"
@@ -371,15 +393,8 @@ cat '{sample}'"#,
             ),
         );
         let config = ssh_config();
-        let launching = std::thread::spawn(move || {
-            smol::block_on(launch_with(
-                &config,
-                &Tools {
-                    ssh,
-                    vktr: "vktr".into(),
-                },
-            ))
-        });
+        let launching =
+            std::thread::spawn(move || smol::block_on(launch_with(&config, &tools(&ssh, "vktr"))));
 
         let lines = wait_for_lines(&log, 2);
         std::thread::sleep(Duration::from_millis(300));
@@ -444,19 +459,126 @@ cat '{}'"#,
                 cli_sample("cli-launch.json")
             ),
         );
-        let error = smol::block_on(launch_with(
-            &ssh_config(),
-            &Tools {
-                ssh,
-                vktr: "vktr".into(),
-            },
-        ))
-        .err()
-        .expect("launch fails");
+        let error = smol::block_on(launch_with(&ssh_config(), &tools(&ssh, "vktr")))
+            .err()
+            .expect("launch fails");
         assert!(
             error.to_string().contains("Permission denied (publickey)"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn a_tunnel_writing_a_lot_to_stderr_keeps_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("ssh.log");
+        let (before, after) = (dir.path().join("before"), dir.path().join("after"));
+        // more than a pipe buffer holds, before and after the forward listens
+        let ssh = script(
+            &dir,
+            "ssh",
+            &format!(
+                r#"echo "$*" >> {log}
+case "$*" in
+  *" -N "*)
+    head -c 262144 /dev/zero | tr '\0' x >&2; touch {before}
+    while [ ! -e {after}.go ]; do sleep 0.05; done
+    head -c 262144 /dev/zero | tr '\0' x >&2; touch {after}
+    exec sleep 30 ;;
+esac
+cat '{sample}'"#,
+                log = log.display(),
+                before = before.display(),
+                after = after.display(),
+                sample = cli_sample("cli-launch.json")
+            ),
+        );
+        let config = ssh_config();
+        let launching =
+            std::thread::spawn(move || smol::block_on(launch_with(&config, &tools(&ssh, "vktr"))));
+        let lines = wait_for_lines(&log, 2);
+        wait_for_file(&before);
+        let local_port: u16 = lines[1]
+            .split(" -L ")
+            .nth(1)
+            .unwrap()
+            .split(':')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let _forward = std::net::TcpListener::bind(("127.0.0.1", local_port)).unwrap();
+        let endpoint = launching.join().unwrap().unwrap();
+        std::fs::write(dir.path().join("after.go"), "").unwrap();
+        wait_for_file(&after);
+        drop(endpoint);
+    }
+
+    #[test]
+    fn dropping_a_launch_kills_the_ssh_running_vktr() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let ssh = script(
+            &dir,
+            "ssh",
+            &format!(
+                "echo $$ > {}.tmp; mv {0}.tmp {0}; exec sleep 30",
+                pid_file.display()
+            ),
+        );
+        let (config, tools) = (ssh_config(), tools(&ssh, "vktr"));
+        smol::block_on(async {
+            let launch = launch_with(&config, &tools);
+            let started = async {
+                while !pid_file.exists() {
+                    smol::Timer::after(Duration::from_millis(10)).await;
+                }
+            };
+            futures::pin_mut!(launch, started);
+            assert!(matches!(
+                futures::future::select(launch, started).await,
+                Either::Right(_)
+            ));
+        });
+        let pid = std::fs::read_to_string(&pid_file).unwrap();
+        let stat = format!("/proc/{}/stat", pid.trim());
+        for _ in 0..200 {
+            // a killed child shows as a zombie until the reaper collects it
+            match std::fs::read_to_string(&stat) {
+                Err(_) => return,
+                Ok(fields) if fields.contains(") Z ") => return,
+                Ok(_) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+        panic!("ssh {} still runs after the launch was dropped", pid.trim());
+    }
+
+    /// The fake ssh runs the remote command it is given the way sshd would, so both quoting
+    /// layers meet a real shell.
+    #[test]
+    fn ssh_runs_a_vktr_path_with_a_space_and_a_quote() {
+        let dir = tempfile::tempdir().unwrap();
+        let expected: protocol::PairingToken = crate::test_support::sample("pairing-token.json");
+        std::fs::create_dir(dir.path().join("it's tools")).unwrap();
+        let vktr = script(
+            &dir,
+            "it's tools/vktr",
+            &format!(
+                r#"[ "$1 $2" = "pair --json" ] && cat '{}'"#,
+                cli_sample("pairing-token.json")
+            ),
+        );
+        let ssh = script(
+            &dir,
+            "ssh",
+            &format!(
+                r#"for last; do :; done
+HOME='{}' SHELL=/bin/sh exec sh -c "$last""#,
+                dir.path().display()
+            ),
+        );
+        let token = smol::block_on(pair_with(&ssh_config(), &tools(&ssh, &vktr))).unwrap();
+        assert_eq!(token, expected.token);
     }
 
     #[test]
@@ -471,14 +593,7 @@ cat '{}'"#,
                 cli_sample("pairing-token.json")
             ),
         );
-        let token = smol::block_on(pair_with(
-            &local(),
-            &Tools {
-                ssh: "ssh".into(),
-                vktr,
-            },
-        ))
-        .unwrap();
+        let token = smol::block_on(pair_with(&local(), &tools("ssh", &vktr))).unwrap();
         assert_eq!(token, expected.token);
 
         let ssh = script(
@@ -489,14 +604,7 @@ cat '{}'"#,
                 cli_sample("pairing-token.json")
             ),
         );
-        let token = smol::block_on(pair_with(
-            &ssh_config(),
-            &Tools {
-                ssh,
-                vktr: "vktr".into(),
-            },
-        ))
-        .unwrap();
+        let token = smol::block_on(pair_with(&ssh_config(), &tools(&ssh, "vktr"))).unwrap();
         assert_eq!(token, expected.token);
     }
 
@@ -544,6 +652,16 @@ cat '{}'"#,
                 target: "lab".into(),
             },
         }
+    }
+
+    fn wait_for_file(path: &std::path::Path) {
+        for _ in 0..500 {
+            if path.exists() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("{} never appeared", path.display());
     }
 
     fn wait_for_lines(path: &std::path::Path, count: usize) -> Vec<String> {

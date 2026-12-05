@@ -1616,7 +1616,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    async fn an_empty_keychain_pairs_and_a_401_re_pairs_once(cx: &mut TestAppContext) {
+    async fn a_401_on_the_snapshot_re_pairs_once(cx: &mut TestAppContext) {
         // scripted by hand: `paired_with` would queue a 200 snapshot ahead of the 401
         let daemon = FakeDaemon::new();
         daemon.respond("POST /api/pair", 200, sample_value("pair-response.json"));
