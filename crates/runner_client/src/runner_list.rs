@@ -41,7 +41,15 @@ impl Global for GlobalRunnerList {}
 
 impl RunnerList {
     pub fn init(path: PathBuf, connector_for: ConnectorFactory, cx: &mut App) {
-        let file = read_client_file(&path);
+        let mut file = read_client_file(&path);
+        // a hand-edited file can name no runner or a missing one; with no active runner
+        // the window has no switcher and no way to pick one
+        if !file
+            .active
+            .is_some_and(|id| file.runners.iter().any(|config| config.id == id))
+        {
+            file.active = file.runners.first().map(|config| config.id);
+        }
         let list = cx.new(|cx| {
             let runners = file
                 .runners
@@ -192,7 +200,7 @@ fn read_client_file(path: &Path) -> ClientFile {
     };
     serde_json::from_slice(&bytes).unwrap_or_else(|error| {
         // The next save would overwrite the file, so keep the user's runners next to it.
-        let moved_to = path.with_extension("json.bad");
+        let moved_to = free_bad_path(path);
         log::error!(
             "failed to parse client file path={} moved_to={} error={error:#}",
             path.display(),
@@ -206,6 +214,18 @@ fn read_client_file(path: &Path) -> ClientFile {
         }
         ClientFile::default()
     })
+}
+
+/// `client.json.bad`, or `client.json.bad.2` and up when earlier bad copies are still there.
+fn free_bad_path(path: &Path) -> PathBuf {
+    let first = path.with_extension("json.bad");
+    if !first.exists() {
+        return first;
+    }
+    (2..)
+        .map(|n| path.with_extension(format!("json.bad.{n}")))
+        .find(|candidate| !candidate.exists())
+        .expect("some numbered name is unused")
 }
 
 // a crash mid-write leaves the old file, never half a list
@@ -323,5 +343,96 @@ mod tests {
         );
         let saved: ClientFile = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(saved.runners.len(), 1);
+    }
+
+    #[gpui_kit::test]
+    fn a_second_unparseable_file_keeps_the_first_bad_copy(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("client.json");
+        for broken in [b"first,".as_slice(), b"second,".as_slice()] {
+            std::fs::write(&path, broken).unwrap();
+            cx.update(|cx| {
+                RunnerList::init(path.clone(), Arc::new(|_| FakeConnector::never()), cx)
+            });
+        }
+        assert_eq!(
+            std::fs::read(dir.path().join("client.json.bad")).unwrap(),
+            b"first,"
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("client.json.bad.2")).unwrap(),
+            b"second,"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn an_active_id_naming_no_runner_falls_back_to_the_first(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("client.json");
+        let id = Ulid::new();
+        for active in [serde_json::Value::Null, serde_json::json!(Ulid::new())] {
+            std::fs::write(
+                &path,
+                serde_json::to_vec(&serde_json::json!({
+                    "runners": [{ "id": id, "name": "lab", "kind": "local" }],
+                    "active": active,
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            cx.update(|cx| {
+                RunnerList::init(path.clone(), Arc::new(|_| FakeConnector::never()), cx)
+            });
+            cx.update(|cx| {
+                let list = RunnerList::global(cx).read(cx);
+                assert_eq!(list.active().unwrap().read(cx).config().id, id);
+            });
+        }
+    }
+
+    #[gpui_kit::test]
+    fn removing_the_active_runner_activates_the_next_and_forgets_its_project(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("client.json");
+        let factory: ConnectorFactory = Arc::new(|_| FakeConnector::never());
+        cx.update(|cx| RunnerList::init(path.clone(), factory.clone(), cx));
+        let runner = |name: &str| RunnerConfig {
+            id: Ulid::new(),
+            name: name.into(),
+            kind: RunnerKind::Local,
+        };
+        let (first, second) = (runner("first"), runner("second"));
+        let project = protocol::ProjectId(Ulid::new());
+        cx.update(|cx| {
+            RunnerList::global(cx).update(cx, |list, cx| {
+                list.add(first.clone(), cx);
+                list.add(second.clone(), cx);
+                list.set_last_project(first.id, Some(project), cx);
+                list.set_last_project(second.id, Some(project), cx);
+                list.set_active(second.id, cx);
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|cx| RunnerList::init(path.clone(), factory.clone(), cx));
+        cx.update(|cx| {
+            let list = RunnerList::global(cx).read(cx);
+            assert_eq!(
+                list.active().unwrap().read(cx).config().id,
+                second.id,
+                "set_active is saved"
+            );
+        });
+
+        cx.update(|cx| RunnerList::global(cx).update(cx, |list, cx| list.remove(second.id, cx)));
+        cx.run_until_parked();
+        cx.update(|cx| RunnerList::init(path.clone(), factory, cx));
+        cx.update(|cx| {
+            let list = RunnerList::global(cx).read(cx);
+            assert_eq!(list.active().unwrap().read(cx).config().id, first.id);
+            assert_eq!(list.last_project(second.id), None);
+            assert_eq!(list.last_project(first.id), Some(project));
+        });
     }
 }
