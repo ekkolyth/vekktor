@@ -261,7 +261,7 @@ impl Session for ClaudeSession {
                 // an interrupt request would stop only the foreground work, so subagents keep
                 // running; the lineage goes with its process group
                 self.shared.reusable.store(false, Ordering::SeqCst);
-                kill_group(turn.group);
+                process::kill_group(turn.group);
                 turn.stop.notify_one();
                 return Ok(());
             }
@@ -334,7 +334,7 @@ impl Turn {
         match step {
             Step::Stopped => self.finish(ProviderEvent::Interrupted, false),
             Step::Silent => {
-                kill_group(self.control.group);
+                process::kill_group(self.control.group);
                 self.finish(
                     ProviderEvent::Failed(AGENT_STOPPED_RESPONDING.to_owned()),
                     false,
@@ -425,17 +425,6 @@ fn stderr_tail_or(stderr: &StderrTail, fallback: &str) -> String {
         fallback.to_owned()
     } else {
         tail
-    }
-}
-
-fn kill_group(group: Option<u32>) {
-    let Some(group) = group.and_then(|group| i32::try_from(group).ok()) else {
-        return;
-    };
-    // SAFETY: killpg only sends a signal. The group id is the CLI's pid, because it was spawned
-    // with process_group(0); once every member is gone the call fails with ESRCH, which is ignored.
-    unsafe {
-        libc::killpg(group, libc::SIGKILL);
     }
 }
 

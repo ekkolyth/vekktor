@@ -254,3 +254,40 @@ async fn the_process_group_is_known_only_while_a_turn_runs() {
     );
     session.close().await;
 }
+
+#[tokio::test]
+async fn closing_the_session_ends_a_running_turn() {
+    let provider = stub(Duration::from_secs(900), None);
+    let mut session = provider
+        .open(config(vec![OsString::from(DIR), "--hang".into()], None))
+        .await
+        .unwrap();
+    let events = session.send(prompt("hi")).await.unwrap();
+    session.close().await;
+    let events: Vec<_> = tokio::time::timeout(Duration::from_secs(10), events.collect())
+        .await
+        .expect("closing the session stops app-server");
+    assert!(matches!(events.last(), Some(ProviderEvent::Failed(_))));
+}
+
+#[tokio::test]
+async fn dropping_an_older_stream_keeps_the_newer_turns_handles() {
+    let provider = stub(Duration::from_secs(900), None);
+    let mut session = provider
+        .open(config(vec![OsString::from(DIR), "--hang".into()], None))
+        .await
+        .unwrap();
+    let older = session.send(prompt("first")).await.unwrap();
+    let newer = session.send(prompt("second")).await.unwrap();
+    drop(older);
+    assert!(
+        session.process_group_id().is_some(),
+        "the newer turn's process is still known"
+    );
+    session.interrupt().await.unwrap();
+    let events: Vec<_> = tokio::time::timeout(Duration::from_secs(10), newer.collect())
+        .await
+        .expect("interrupt reaches the newer turn");
+    assert_eq!(events.last(), Some(&ProviderEvent::Interrupted));
+    session.close().await;
+}

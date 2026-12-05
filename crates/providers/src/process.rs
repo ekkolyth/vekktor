@@ -39,3 +39,14 @@ fn start_token(pid: i32) -> Option<String> {
 fn start_token(_pid: i32) -> Option<String> {
     None
 }
+
+pub fn kill_group(group: Option<u32>) {
+    let Some(group) = group.and_then(|group| i32::try_from(group).ok()) else {
+        return;
+    };
+    // SAFETY: killpg only sends a signal. The group id is the provider process's pid, because it was
+    // spawned with process_group(0); once every member is gone the call fails with ESRCH, which is ignored.
+    unsafe {
+        libc::killpg(group, libc::SIGKILL);
+    }
+}

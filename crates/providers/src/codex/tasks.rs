@@ -1,5 +1,9 @@
 use super::normalize::CodexNormalizer;
-use crate::{ProviderEvent, TaskUpdate, limits::truncate_middle, messages::CODEX_WAKE_PROMPT};
+use crate::{
+    ProviderEvent, TaskUpdate,
+    limits::truncate_middle,
+    messages::{CODEX_SUBAGENT_ATTACH_FAILED, CODEX_WAKE_PROMPT},
+};
 use codex_app_server::{
     generated::servernotification::{
         self as notification, CollabAgentStatus, CollabAgentTool, ServerNotification, ThreadItem,
@@ -131,10 +135,11 @@ impl CodexTasks {
             return Vec::new();
         }
         let thread_id = thread.id.as_str();
+        let mut valid = true;
         if child.turn_id.is_none() {
             let started =
                 json!({"method": "turn/started", "params": {"threadId": thread_id, "turn": turn}});
-            self.apply_json(root, started, parent_idle, false, now);
+            valid &= self.apply_json(root, started, parent_idle, false, now);
         }
         let live_assistant_id = self.children[index]
             .normalizer
@@ -163,11 +168,21 @@ impl CodexTasks {
             } else {
                 json!({"method": "item/completed", "params": {"threadId": thread_id, "turnId": turn.id, "item": item_json, "completedAtMs": 0}})
             };
-            self.apply_json(root, frame, parent_idle, true, now);
+            valid &= self.apply_json(root, frame, parent_idle, true, now);
         }
         if !in_progress {
             let completed = json!({"method": "turn/completed", "params": {"threadId": thread_id, "turn": turn}});
-            self.apply_json(root, completed, parent_idle, false, now);
+            valid &= self.apply_json(root, completed, parent_idle, false, now);
+        }
+        if !valid {
+            self.complete(
+                root,
+                index,
+                TaskStatus::Failed,
+                parent_idle,
+                Some(CODEX_SUBAGENT_ATTACH_FAILED),
+                now,
+            );
         }
         self.flush()
     }
@@ -486,9 +501,16 @@ impl CodexTasks {
         parent_idle: bool,
         hydrating: bool,
         now: Timestamp,
-    ) {
-        if let Ok(frame) = serde_json::from_value::<ServerNotification>(frame) {
-            self.apply_frame(root, &frame, parent_idle, hydrating, now);
+    ) -> bool {
+        match serde_json::from_value::<ServerNotification>(frame) {
+            Ok(frame) => {
+                self.apply_frame(root, &frame, parent_idle, hydrating, now);
+                true
+            }
+            Err(error) => {
+                tracing::warn!(%error, "invalid hydrate frame");
+                false
+            }
         }
     }
 
@@ -593,4 +615,17 @@ impl CodexTasks {
 
 fn cap_text(text: &str) -> String {
     truncate_middle(text, TASK_TEXT_LIMIT).0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_frame_that_does_not_parse_is_reported() {
+        let mut tasks = CodexTasks::new();
+        let invalid = json!({"method": "turn/started", "params": {}});
+        assert!(!tasks.apply_json("root", invalid, false, false, Timestamp::UNIX_EPOCH));
+    }
 }

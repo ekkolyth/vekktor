@@ -77,8 +77,7 @@ impl Provider for CodexProvider {
                 thread_id: config.resume.clone(),
                 usage_resets_at: None,
             })),
-            group: Arc::default(),
-            interrupt: Arc::default(),
+            handles: Arc::default(),
             config,
         };
         async move { Ok(Box::new(session) as Box<dyn Session>) }.boxed()
@@ -97,9 +96,17 @@ struct CodexSession {
     skills_root: Option<PathBuf>,
     config: SessionConfig,
     carry: Arc<Mutex<Carry>>,
-    group: Arc<Mutex<Option<ProcessIdentity>>>,
+    handles: Arc<Mutex<Handles>>,
+}
+
+/// What a session can reach of the turn that runs now. A turn that ends or is dropped late clears
+/// its handles only while it is still the newest turn, so `generation` counts the sends.
+#[derive(Default)]
+struct Handles {
+    generation: u64,
+    group: Option<ProcessIdentity>,
     /// wakes the running turn's stream so it can interrupt
-    interrupt: Arc<Mutex<Option<Arc<Notify>>>>,
+    interrupt: Option<Arc<Notify>>,
 }
 
 impl CodexSession {
@@ -170,10 +177,17 @@ impl Session for CodexSession {
                     return Err(error);
                 }
             };
-            *self.group.lock().expect("group lock") = client
-                .pid()
-                .and_then(|pid| i32::try_from(pid).ok())
-                .and_then(process::identity);
+            let wake = Arc::new(Notify::new());
+            let generation = {
+                let mut handles = self.handles.lock().expect("handles lock");
+                handles.generation += 1;
+                handles.group = client
+                    .pid()
+                    .and_then(|pid| i32::try_from(pid).ok())
+                    .and_then(process::identity);
+                handles.interrupt = Some(Arc::clone(&wake));
+                handles.generation
+            };
 
             let (resume, usage_resets_at) = {
                 let carry = self.carry.lock().expect("carry lock");
@@ -191,8 +205,6 @@ impl Session for CodexSession {
                 usage_resets_at,
             );
             let start = turn.start();
-            let wake = Arc::new(Notify::new());
-            *self.interrupt.lock().expect("interrupt lock") = Some(Arc::clone(&wake));
             let mut run = Run {
                 notifications: client.notifications().boxed(),
                 client: Some(Arc::new(client)),
@@ -202,8 +214,8 @@ impl Session for CodexSession {
                 stall: self.stall,
                 wake,
                 carry: Arc::clone(&self.carry),
-                group: Arc::clone(&self.group),
-                interrupt: Arc::clone(&self.interrupt),
+                handles: Arc::clone(&self.handles),
+                generation,
                 done: false,
             };
             run.dispatch(start);
@@ -225,7 +237,7 @@ impl Session for CodexSession {
 
     fn interrupt(&mut self) -> BoxFuture<'_, anyhow::Result<()>> {
         async move {
-            let wake = self.interrupt.lock().expect("interrupt lock").clone();
+            let wake = self.handles.lock().expect("handles lock").interrupt.clone();
             if let Some(wake) = wake {
                 wake.notify_one();
             }
@@ -235,6 +247,11 @@ impl Session for CodexSession {
     }
 
     fn close(self: Box<Self>) -> BoxFuture<'static, ()> {
+        // the running turn's stream sees app-server exit and shuts its client down
+        process::kill_group(
+            self.process_group_id()
+                .and_then(|group| u32::try_from(group.pgid).ok()),
+        );
         async {}.boxed()
     }
 
@@ -243,7 +260,7 @@ impl Session for CodexSession {
     }
 
     fn process_group_id(&self) -> Option<ProcessIdentity> {
-        self.group.lock().expect("group lock").clone()
+        self.handles.lock().expect("handles lock").group.clone()
     }
 }
 
@@ -261,8 +278,8 @@ struct Run {
     stall: Duration,
     wake: Arc<Notify>,
     carry: Arc<Mutex<Carry>>,
-    group: Arc<Mutex<Option<ProcessIdentity>>>,
-    interrupt: Arc<Mutex<Option<Arc<Notify>>>>,
+    handles: Arc<Mutex<Handles>>,
+    generation: u64,
     done: bool,
 }
 
@@ -344,8 +361,15 @@ impl Run {
         {
             client.shutdown().await;
         }
-        *self.group.lock().expect("group lock") = None;
-        *self.interrupt.lock().expect("interrupt lock") = None;
+        self.release_handles();
+    }
+
+    fn release_handles(&self) {
+        let mut handles = self.handles.lock().expect("handles lock");
+        if handles.generation == self.generation {
+            handles.group = None;
+            handles.interrupt = None;
+        }
     }
 }
 
@@ -353,8 +377,7 @@ impl Drop for Run {
     // a stream dropped before its turn ended takes its process down with it
     fn drop(&mut self) {
         if !self.done {
-            *self.group.lock().expect("group lock") = None;
-            *self.interrupt.lock().expect("interrupt lock") = None;
+            self.release_handles();
         }
     }
 }

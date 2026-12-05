@@ -482,3 +482,190 @@ fn split_end(mut events: Vec<ProviderEvent>) -> (Vec<ProviderEvent>, Vec<Provide
     }
     (events, end)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::TaskUpdate;
+    use protocol::TaskStatus;
+
+    const NOW: Timestamp = Timestamp::UNIX_EPOCH;
+    const SPAWN: &str = r#"{"method":"item/completed","params":{"threadId":"root","turnId":"parent-turn","item":{"type":"collabAgentToolCall","id":"spawn","tool":"spawnAgent","senderThreadId":"root","receiverThreadIds":["child"],"status":"completed","prompt":"Inspect source","agentsStates":{"child":{"status":"running","message":null}}},"completedAtMs":1795992600000}}"#;
+    const ROOT_COMPLETED: &str = r#"{"method":"turn/completed","params":{"threadId":"root","turn":{"id":"parent-turn","status":"completed","error":null,"items":[]}}}"#;
+    const CHILD_ANSWER: &str = r#"{"method":"item/completed","params":{"threadId":"child","turnId":"child-turn","item":{"type":"agentMessage","id":"answer","text":"Inspected source"},"completedAtMs":1795992600000}}"#;
+    const CHILD_COMPLETED: &str = r#"{"method":"turn/completed","params":{"threadId":"child","turn":{"id":"child-turn","status":"completed","error":null,"items":[]}}}"#;
+
+    fn frame(json: &str) -> ServerNotification {
+        serde_json::from_str(json).expect("a valid notification")
+    }
+
+    fn requests(out: &Output) -> Vec<(u64, &'static str, &Value)> {
+        out.actions
+            .iter()
+            .filter_map(|action| match action {
+                Action::Request(request) => Some((request.tag, request.method, &request.params)),
+                Action::Initialized => None,
+            })
+            .collect()
+    }
+
+    fn task_updates(out: &Output) -> Vec<&TaskUpdate> {
+        out.events
+            .iter()
+            .filter_map(|event| match event {
+                ProviderEvent::TaskUpdated(update) => Some(update),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A turn that finished its handshake and runs as `parent-turn` on thread `root`.
+    fn running_turn() -> CodexTurn {
+        let mut turn = CodexTurn::new(
+            Launch {
+                cwd: "/".into(),
+                model: "model".into(),
+                instructions: None,
+                resume: None,
+                input: Vec::new(),
+            },
+            None,
+        );
+        let out = turn.start();
+        let tag = requests(&out)[0].0;
+        let out = turn.response(tag, Ok(json!({})), NOW);
+        let tag = requests(&out)[0].0;
+        let out = turn.response(tag, Ok(json!({"thread": {"id": "root"}})), NOW);
+        let tag = requests(&out)[0].0;
+        turn.response(tag, Ok(json!({"turn": {"id": "parent-turn"}})), NOW);
+        turn
+    }
+
+    #[test]
+    fn the_parent_waits_on_a_running_subagent_and_wakes_with_its_result() {
+        let mut turn = running_turn();
+        let out = turn.notification(&frame(SPAWN), NOW);
+        assert_eq!(requests(&out)[0].1, "thread/resume");
+
+        let out = turn.notification(&frame(ROOT_COMPLETED), NOW);
+        assert!(!turn.finished(), "a running subagent keeps the turn open");
+        assert!(out.events.contains(&ProviderEvent::WaitingOnTasks(true)));
+        assert!(!out.events.contains(&ProviderEvent::Completed));
+
+        turn.notification(&frame(CHILD_ANSWER), NOW);
+        let out = turn.notification(&frame(CHILD_COMPLETED), NOW);
+        let wake = requests(&out);
+        assert_eq!(wake.len(), 1);
+        assert_eq!(wake[0].1, "turn/start");
+        assert_eq!(wake[0].2["threadId"], "root");
+        let prompt = wake[0].2["input"][0]["text"].as_str().unwrap();
+        assert!(
+            prompt.starts_with(crate::messages::CODEX_WAKE_PROMPT),
+            "{prompt}"
+        );
+        assert!(prompt.contains(r#""taskId":"child""#), "{prompt}");
+        assert!(
+            prompt.contains(r#""result":"Inspected source""#),
+            "{prompt}"
+        );
+        assert!(!turn.finished());
+    }
+
+    #[test]
+    fn the_turn_completes_once_the_woken_parent_finishes_with_no_subagent_left() {
+        let mut turn = running_turn();
+        turn.notification(&frame(SPAWN), NOW);
+        turn.notification(&frame(ROOT_COMPLETED), NOW);
+        turn.notification(&frame(CHILD_ANSWER), NOW);
+        let out = turn.notification(&frame(CHILD_COMPLETED), NOW);
+        let tag = requests(&out)[0].0;
+        turn.response(tag, Ok(json!({"turn": {"id": "wake-turn"}})), NOW);
+        let out = turn.notification(
+            &frame(
+                r#"{"method":"turn/completed","params":{"threadId":"root","turn":{"id":"wake-turn","status":"completed","error":null,"items":[]}}}"#,
+            ),
+            NOW,
+        );
+        assert!(turn.finished());
+        assert_eq!(out.events.last(), Some(&ProviderEvent::Completed));
+    }
+
+    #[test]
+    fn interrupting_with_a_running_subagent_stops_it_and_sends_no_turn_interrupt() {
+        let mut turn = running_turn();
+        turn.notification(&frame(SPAWN), NOW);
+        let out = turn.interrupt(NOW);
+        assert!(
+            requests(&out).is_empty(),
+            "only killing the process stops subagents"
+        );
+        assert!(turn.finished());
+        let updates = task_updates(&out);
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].native_task_id, "child");
+        assert_eq!(updates[0].status, TaskStatus::Stopped);
+        assert_eq!(out.events.last(), Some(&ProviderEvent::Interrupted));
+    }
+
+    #[test]
+    fn interrupting_without_subagents_asks_codex_to_interrupt() {
+        let mut turn = running_turn();
+        let out = turn.interrupt(NOW);
+        assert_eq!(requests(&out)[0].1, "turn/interrupt");
+        assert!(!turn.finished());
+    }
+
+    fn child_thread(turns: Value) -> Value {
+        json!({"thread": {
+            "id": "child",
+            "source": {"subAgent": {"thread_spawn": {"parent_thread_id": "root", "depth": 1, "agent_path": "/root/child"}}},
+            "cliVersion": "0.172.0",
+            "createdAt": 1_795_992_569,
+            "cwd": "/",
+            "ephemeral": false,
+            "modelProvider": "openai",
+            "preview": "",
+            "projectId": null,
+            "sessionId": "root",
+            "status": {"type": "idle"},
+            "turns": turns,
+            "updatedAt": 1_795_992_569
+        }})
+    }
+
+    #[test]
+    fn a_child_thread_resume_reply_hydrates_the_turns_it_ran_before_the_subscription() {
+        let mut turn = running_turn();
+        let out = turn.notification(&frame(SPAWN), NOW);
+        let tag = requests(&out)[0].0;
+        let reply = child_thread(json!([{
+            "id": "child-turn",
+            "status": "completed",
+            "error": null,
+            "items": [{"type": "agentMessage", "id": "answer", "text": "Inspected source"}]
+        }]));
+        let out = turn.response(tag, Ok(reply), NOW);
+        let updates = task_updates(&out);
+        let last = updates.last().expect("the child is announced");
+        assert_eq!(last.native_task_id, "child");
+        assert_eq!(last.status, TaskStatus::Completed);
+        assert_eq!(last.summary.as_deref(), Some("Inspected source"));
+    }
+
+    #[test]
+    fn a_child_thread_resume_reply_for_another_thread_fails_the_subagent() {
+        let mut turn = running_turn();
+        let out = turn.notification(&frame(SPAWN), NOW);
+        let tag = requests(&out)[0].0;
+        let mut reply = child_thread(json!([]));
+        reply["thread"]["id"] = json!("someone-else");
+        let out = turn.response(tag, Ok(reply), NOW);
+        let updates = task_updates(&out);
+        let last = updates.last().expect("the child is announced");
+        assert_eq!(last.status, TaskStatus::Failed);
+        assert_eq!(
+            last.summary.as_deref(),
+            Some(crate::messages::CODEX_SUBAGENT_ATTACH_FAILED)
+        );
+    }
+}
