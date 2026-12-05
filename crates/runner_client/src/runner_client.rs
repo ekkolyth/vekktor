@@ -848,9 +848,21 @@ mod tests {
         );
         // the query decodes back to the request shape the daemon reads
         let url = Url::parse(&format!("http://runner{}", &path["POST ".len()..])).unwrap();
-        let pairs: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
-        assert_eq!(pairs["thread_id"], query.thread_id.0.to_string());
-        assert_eq!(pairs["name"], name);
+        let pairs: serde_json::Map<String, serde_json::Value> = url
+            .query_pairs()
+            .into_owned()
+            .map(|(key, value)| (key, serde_json::Value::String(value)))
+            .collect();
+        let sent: protocol::UploadAttachment =
+            serde_json::from_value(serde_json::Value::Object(pairs))
+                .expect("the query decodes as the daemon's UploadAttachment");
+        assert_eq!(
+            sent,
+            protocol::UploadAttachment {
+                name: name.into(),
+                ..query
+            }
+        );
     }
 
     #[gpui_kit::test]

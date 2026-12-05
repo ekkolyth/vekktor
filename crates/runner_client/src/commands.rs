@@ -9,7 +9,7 @@ use protocol::{
     AnswerSecret, AttachmentId, CommandId, CommandOnly, CreateProject, CreateThread, MessageId,
     MessagePage, Pair, PairResponse, ProjectId, Provider, ProviderTaskId, QueuedMessageId,
     RespondProviderTask, SecretId, Snapshot, ThreadAction, ThreadId, UpdateProject, UpdateQueued,
-    UpdateThread, Worktree, WorktreeChoice, WorktreeId,
+    UpdateThread, WorktreeChoice, WorktreeId,
 };
 use serde::{
     Serialize,
@@ -56,20 +56,6 @@ impl Command for GetMessages {
             Some(before) => format!("/threads/{}/messages?before={}", self.thread_id.0, before.0),
             None => format!("/threads/{}/messages", self.thread_id.0),
         }
-    }
-}
-
-#[derive(Serialize)]
-pub struct ListWorktrees {
-    #[serde(skip)]
-    pub project_id: ProjectId,
-}
-
-impl Command for ListWorktrees {
-    type Response = Vec<Worktree>;
-    const METHOD: Method = Method::GET;
-    fn path(&self) -> String {
-        format!("/projects/{}/worktrees", self.project_id.0)
     }
 }
 
@@ -644,13 +630,6 @@ mod tests {
             serde_json::to_value(GetMessages {
                 thread_id,
                 before: None
-            })
-            .unwrap(),
-            serde_json::json!({})
-        );
-        assert_eq!(
-            serde_json::to_value(ListWorktrees {
-                project_id: protocol::ProjectId(id)
             })
             .unwrap(),
             serde_json::json!({})
