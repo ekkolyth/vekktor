@@ -6,6 +6,7 @@ members = [
     "crates/codex_schema_gen",
     "crates/protocol",
     "crates/providers",
+    "crates/runner_client",
     "crates/sandbox",
     "crates/test_stubs",
     "crates/vekktord",
@@ -25,10 +26,14 @@ claude_agent_sdk = { path = "crates/claude_agent_sdk" }
 clap = "4.6"
 codex_app_server = { path = "crates/codex_app_server" }
 futures = "0.3"
+gpui-kit = "0.12"
+gpui-pre-http-client = "=0.3.15"
+gpui-pre-reqwest-client = "=0.3.15"
 hex = "0.4"
 jiff = { version = "1", features = ["serde"] }
 laravel-rust = { version = "0.2", features = ["database-sqlite"] }
 libc = "0.2"
+log = "0.4"
 mimalloc = "0.1"
 prettyplease = "0.2"
 protocol = { path = "crates/protocol" }
@@ -36,6 +41,7 @@ providers = { path = "crates/providers" }
 rand = "0.9"
 regex = "1"
 rmcp = { version = "3.12", features = ["server", "macros", "transport-streamable-http-server"] }
+runner_client = { path = "crates/runner_client" }
 sandbox = { path = "crates/sandbox" }
 schemars = "0.8.22"
 serde = { version = "1", features = ["derive"] }
