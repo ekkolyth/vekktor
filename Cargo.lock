@@ -8769,9 +8769,7 @@ dependencies = [
 name = "shell"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "gpui-kit",
- "jiff 1.1.0",
  "protocol",
  "runner_client",
  "serde",

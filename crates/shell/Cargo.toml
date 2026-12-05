@@ -12,10 +12,7 @@ path = "src/shell.rs"
 doctest = false
 
 [dependencies]
-anyhow.workspace = true
 gpui-kit.workspace = true
-jiff.workspace = true
-protocol.workspace = true
 runner_client.workspace = true
 serde.workspace = true
 settings_views.workspace = true
@@ -25,5 +22,6 @@ ulid.workspace = true
 
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }
+protocol.workspace = true
 runner_client = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true

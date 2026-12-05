@@ -7,7 +7,7 @@ use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{Disableable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::{
     App, AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, SharedString,
-    Styled as _, Subscription, Window,
+    Styled as _, Subscription, Window, prelude::FluentBuilder as _,
 };
 use runner_client::runner_list::RunnerList;
 use runner_client::{RunnerConfig, RunnerKind};
@@ -25,6 +25,9 @@ pub fn open(window: &mut Window, cx: &mut App) {
             .footer(footer.clone())
     });
 }
+
+const SSH_TARGET_DESCRIPTION: &str =
+    "Leave empty for this machine. Uses your ssh config, keys and agent.";
 
 struct RunnersDialog {
     runners: Entity<RunnerList>,
@@ -107,25 +110,24 @@ impl Render for RunnersDialog {
                     )
             });
 
+        let has_rows = !self.runners.read(cx).runners().is_empty();
         v_flex()
             .gap_4()
-            .child(v_flex().gap_2().children(rows))
+            .when(has_rows, |this| this.child(v_flex().gap_2().children(rows)))
             .child(
-            Form::vertical()
-                .child(
-                    Field::new()
-                        .label("Name")
-                        .child(Input::new(&self.name).id("runner-name")),
-                )
-                .child(
-                    Field::new()
-                        .label("SSH target")
-                        .description(
-                            "Leave empty for this machine. Uses your ssh config, keys and agent.",
-                        )
-                        .child(Input::new(&self.target).id("runner-ssh-target")),
-                ),
-        )
+                Form::vertical()
+                    .child(
+                        Field::new()
+                            .label("Name")
+                            .child(Input::new(&self.name).id("runner-name")),
+                    )
+                    .child(
+                        Field::new()
+                            .label("SSH target")
+                            .description(SSH_TARGET_DESCRIPTION)
+                            .child(Input::new(&self.target).id("runner-ssh-target")),
+                    ),
+            )
     }
 }
 
@@ -182,9 +184,11 @@ mod tests {
             let list = runner_client::runner_list::RunnerList::global(cx).read(cx);
             let config = list.runners()[0].read(cx).config().clone();
             assert_eq!(config.name, "lab");
-            assert!(
-                matches!(config.kind, runner_client::RunnerKind::Ssh { target } if target == "ekko@lab")
-            );
+            let target = match config.kind {
+                runner_client::RunnerKind::Ssh { target } => target,
+                runner_client::RunnerKind::Local => panic!("added as a local runner"),
+            };
+            assert_eq!(target, "ekko@lab");
         });
     }
 

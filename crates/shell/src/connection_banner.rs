@@ -10,18 +10,24 @@ use runner_client::{ConnectionState, Runner};
 pub fn render(state: &ConnectionState, runner: Entity<Runner>) -> Option<AnyElement> {
     match state {
         ConnectionState::Connecting | ConnectionState::Connected => None,
-        ConnectionState::Reconnecting { .. } => Some(
-            Alert::warning("connection", "Reconnecting…")
-                .test_text("Reconnecting…")
-                .into_any_element(),
-        ),
-        ConnectionState::Offline(reason) => Some(
-            Alert::error("connection", reason.clone())
-                .title("Runner offline")
-                .test_text("Runner offline")
-                .test_text(reason.clone())
-                .into_any_element(),
-        ),
+        ConnectionState::Reconnecting { .. } => {
+            let message = "Reconnecting…";
+            Some(
+                Alert::warning("connection", message)
+                    .test_text(message)
+                    .into_any_element(),
+            )
+        }
+        ConnectionState::Offline(reason) => {
+            let title = "Runner offline";
+            Some(
+                Alert::error("connection", reason.clone())
+                    .title(title)
+                    .test_text(title)
+                    .test_text(reason.clone())
+                    .into_any_element(),
+            )
+        }
         // Kit's Alert has no action slot, so the retry button sits under it.
         ConnectionState::Incompatible { daemon } => {
             let message = runner_client::incompatible_message(*daemon);

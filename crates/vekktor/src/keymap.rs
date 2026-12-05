@@ -54,15 +54,22 @@ mod tests {
         cx.update(|cx| {
             gpui_kit::init(cx);
             shell::init(cx);
-            for (json, new_thread) in [(super::MACOS, "cmd-n"), (super::LINUX, "ctrl-n")] {
+            for (json, new_thread, quit) in [
+                (super::MACOS, "cmd-n", "cmd-q"),
+                (super::LINUX, "ctrl-n", "ctrl-q"),
+            ] {
                 super::load(json, cx).unwrap();
-                let bindings = cx.all_bindings_for_input(&[Keystroke::parse(new_thread).unwrap()]);
-                assert!(
-                    bindings
-                        .iter()
-                        .any(|binding| binding.action().name() == "shell::NewThread"),
-                    "{new_thread}"
-                );
+                for (keystroke, action) in [(new_thread, "shell::NewThread"), (quit, "shell::Quit")]
+                {
+                    let bindings =
+                        cx.all_bindings_for_input(&[Keystroke::parse(keystroke).unwrap()]);
+                    assert!(
+                        bindings
+                            .iter()
+                            .any(|binding| binding.action().name() == action),
+                        "{keystroke} binds {action}"
+                    );
+                }
             }
         });
     }
