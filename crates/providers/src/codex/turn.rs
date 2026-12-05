@@ -954,4 +954,172 @@ mod tests {
             Some(crate::messages::CODEX_SUBAGENT_ATTACH_FAILED)
         );
     }
+
+    fn checklist_state(name: &str) -> protocol::checklist::ChecklistState {
+        let samples: Value = serde_json::from_str(include_str!(
+            "../../../protocol/testdata/contracts/checklist/checklist-state.json"
+        ))
+        .unwrap();
+        serde_json::from_value(samples[name].clone()).unwrap()
+    }
+
+    fn checklist_launch(state: &str) -> Launch {
+        Launch {
+            cwd: "/".into(),
+            model: "model".into(),
+            instructions: None,
+            resume: None,
+            input: Vec::new(),
+            checklist: Some(ChecklistTurn {
+                turn_id: "turn-1".into(),
+                writer_id: "writer-1".into(),
+                thread_id: "thread-1".into(),
+                thread_title: "Thread".into(),
+                thread_instructions: String::new(),
+                state: checklist_state(state),
+            }),
+        }
+    }
+
+    /// A Checklist turn whose handshake is done up to the `turn/start` request; returns its tag.
+    fn checklist_turn_before_start(state: &str) -> (CodexTurn, u64) {
+        let mut turn = CodexTurn::new(checklist_launch(state), None);
+        let out = turn.start();
+        let tag = requests(&out)[0].0;
+        let out = turn.response(tag, Ok(json!({})), NOW);
+        let tag = requests(&out)[0].0;
+        let out = turn.response(tag, Ok(json!({"thread": {"id": "root"}})), NOW);
+        let tag = requests(&out)[0].0;
+        (turn, tag)
+    }
+
+    fn compaction_turn_frames(turn_id: &str) -> [ServerNotification; 2] {
+        [
+            frame(&format!(
+                r#"{{"method":"item/started","params":{{"item":{{"type":"contextCompaction","id":"compact-{turn_id}"}},"turnId":"{turn_id}","threadId":"root","startedAtMs":1795992600000}}}}"#
+            )),
+            frame(&format!(
+                r#"{{"method":"turn/completed","params":{{"threadId":"root","turn":{{"id":"{turn_id}","status":"completed","error":null,"items":[]}}}}}}"#
+            )),
+        ]
+    }
+
+    fn steers(out: &Output) -> Vec<(u64, &Value)> {
+        requests(out)
+            .into_iter()
+            .filter(|(_, method, _)| *method == "turn/steer")
+            .map(|(tag, _, params)| (tag, params))
+            .collect()
+    }
+
+    fn compact(turn: &mut CodexTurn, turn_id: &str) -> Output {
+        let [started, completed] = compaction_turn_frames(turn_id);
+        turn.notification(&started, NOW);
+        turn.notification(&completed, NOW)
+    }
+
+    #[test]
+    fn a_finished_compaction_turn_steers_the_checklist_back_into_the_running_turn() {
+        let (mut turn, tag) = checklist_turn_before_start("active");
+        let context = checklist_context(&checklist_state("active"));
+        assert!(!context.is_empty());
+        let out = turn.response(tag, Ok(json!({"turn": {"id": "parent-turn"}})), NOW);
+        assert!(steers(&out).is_empty(), "turn/start already carried it");
+
+        let [started, completed] = compaction_turn_frames("compact-turn");
+        let out = turn.notification(&started, NOW);
+        assert!(steers(&out).is_empty(), "no steer while compacting");
+        let out = turn.notification(&completed, NOW);
+        let sent = steers(&out);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            sent[0].1,
+            &to_value(params::turn_steer(
+                "root".into(),
+                "parent-turn".into(),
+                context
+            ))
+        );
+    }
+
+    #[test]
+    fn a_refused_steer_is_not_retried_until_the_next_compaction() {
+        let (mut turn, tag) = checklist_turn_before_start("active");
+        turn.response(tag, Ok(json!({"turn": {"id": "parent-turn"}})), NOW);
+        let out = compact(&mut turn, "compact-1");
+        let (steer, _) = steers(&out)[0];
+
+        let refusal = RpcError {
+            method: "turn/steer".into(),
+            code: -32600,
+            message: "no active turn".into(),
+        };
+        let out = turn.response(steer, Err(refusal), NOW);
+        assert!(
+            steers(&out).is_empty(),
+            "the refused version is not re-sent"
+        );
+        turn.notification(&frame(SPAWN), NOW);
+        turn.notification(&frame(ROOT_COMPLETED), NOW);
+        turn.notification(&frame(CHILD_ANSWER), NOW);
+        let out = turn.notification(&frame(CHILD_COMPLETED), NOW);
+        let (wake, method, _) = requests(&out)[0];
+        assert_eq!(method, "turn/start");
+        let out = turn.response(wake, Ok(json!({"turn": {"id": "wake-turn"}})), NOW);
+        assert!(
+            steers(&out).is_empty(),
+            "nor when the woken parent starts a turn"
+        );
+
+        let (mut turn, tag) = checklist_turn_before_start("active");
+        turn.response(tag, Ok(json!({"turn": {"id": "parent-turn"}})), NOW);
+        let out = compact(&mut turn, "compact-1");
+        let (steer, _) = steers(&out)[0];
+        let out = turn.response(steer, Ok(json!({"turnId": "another-turn"})), NOW);
+        assert!(
+            steers(&out).is_empty(),
+            "a reply for another turn is a refusal"
+        );
+        let out = compact(&mut turn, "compact-2");
+        assert_eq!(steers(&out).len(), 1, "a newer compaction is delivered");
+    }
+
+    #[test]
+    fn a_compaction_during_a_steer_is_delivered_once_the_older_steer_answers() {
+        let (mut turn, tag) = checklist_turn_before_start("active");
+        turn.response(tag, Ok(json!({"turn": {"id": "parent-turn"}})), NOW);
+        let out = compact(&mut turn, "compact-1");
+        let (first, _) = steers(&out)[0];
+        let out = compact(&mut turn, "compact-2");
+        assert!(steers(&out).is_empty(), "one steer in flight at a time");
+
+        let out = turn.response(first, Ok(json!({"turnId": "parent-turn"})), NOW);
+        let retry = steers(&out);
+        assert_eq!(retry.len(), 1, "the newer context goes out");
+        let out = turn.response(retry[0].0, Ok(json!({"turnId": "parent-turn"})), NOW);
+        assert!(steers(&out).is_empty(), "the current version is delivered");
+    }
+
+    #[test]
+    fn delegating_before_turn_start_answers_reminds_the_model_once_the_turn_is_accepted() {
+        let (mut turn, tag) = checklist_turn_before_start("empty");
+        turn.notification(
+            &frame(
+                r#"{"method":"turn/started","params":{"threadId":"root","turn":{"id":"parent-turn","rootTurnId":"parent-turn","items":[],"itemsView":"notLoaded","status":"inProgress","error":null,"startedAt":1795992576,"completedAt":null,"durationMs":null}}}"#,
+            ),
+            NOW,
+        );
+        let out = turn.notification(&frame(SPAWN), NOW);
+        assert!(steers(&out).is_empty(), "the turn is not accepted yet");
+
+        let out = turn.response(tag, Ok(json!({"turn": {"id": "parent-turn"}})), NOW);
+        let sent = steers(&out);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].1["input"][0]["text"], MISSING_CHECKLIST_REMINDER);
+        assert_eq!(sent[0].1["expectedTurnId"], "parent-turn");
+
+        turn.response(sent[0].0, Ok(json!({"turnId": "parent-turn"})), NOW);
+        let out = turn.notification(&frame(SPAWN), NOW);
+        assert!(steers(&out).is_empty(), "one reminder per turn");
+    }
 }

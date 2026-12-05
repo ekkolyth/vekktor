@@ -109,6 +109,15 @@ impl Harness {
         self.drain();
     }
 
+    fn send(&mut self, frame: serde_json::Value) {
+        let raw = frame.to_string();
+        let message = parse_line(&raw)
+            .unwrap()
+            .and_then(|frame| frame.as_message().cloned());
+        assert!(message.is_some(), "{raw}");
+        self.accept(&Line { raw, message });
+    }
+
     fn finish_root(&mut self) {
         self.tracker.end_root(&self.open_root);
         let root = self.open_root.clone();
@@ -126,6 +135,31 @@ impl Harness {
             .find(|task| task.id == id)
             .unwrap_or_else(|| panic!("no task {id}"))
     }
+}
+
+const ROOT_SESSION: &str = "a8eaf0db-c95d-4f41-b356-14d108c6d258";
+const CHILD_AGENT: &str = "ae56ded58451f0609";
+
+fn child_scope(frame: serde_json::Value) -> serde_json::Value {
+    let mut frame = frame;
+    frame["session_id"] = ROOT_SESSION.into();
+    frame["agent_id"] = CHILD_AGENT.into();
+    frame["parent_tool_use_id"] = "toolu_01BFkCmpCUPm87WtiMXJ3d4Q".into();
+    frame
+}
+
+fn child_update(id: &str, input: serde_json::Value) -> serde_json::Value {
+    child_scope(serde_json::json!({
+        "type": "assistant",
+        "message": {"content": [{"type": "tool_use", "id": id, "name": "TaskUpdate", "input": input}]},
+    }))
+}
+
+fn child_acknowledgement(tool_use_id: &str, content: &str) -> serde_json::Value {
+    child_scope(serde_json::json!({
+        "type": "user",
+        "message": {"content": [{"type": "tool_result", "tool_use_id": tool_use_id, "content": content}]},
+    }))
 }
 
 #[test]
@@ -181,7 +215,14 @@ fn replays_native_child_creation_and_worker_resume() {
     }
     h.finish_root();
     h.open("delegate");
-    for line in &lines[16..33] {
+    for line in &lines[16..31] {
+        h.accept(line);
+    }
+    h.send(child_update(
+        "old-attempt",
+        serde_json::json!({"taskId": "3", "subject": "Late update"}),
+    ));
+    for line in &lines[31..33] {
         h.accept(line);
     }
     let workers: Vec<_> = h
@@ -218,6 +259,40 @@ fn replays_native_child_creation_and_worker_resume() {
     for line in &lines[38..45] {
         h.accept(line);
     }
+    // the earlier attempt's late acknowledgement must not reach the resumed worker
+    h.send(child_acknowledgement(
+        "old-attempt",
+        "Updated task #3 subject",
+    ));
+    let workers: Vec<_> = h
+        .saved()
+        .runs
+        .iter()
+        .filter(|run| run.parent_agent_id.is_some())
+        .collect();
+    let [old_worker, new_worker] = workers[..] else {
+        panic!("two worker runs: {workers:?}");
+    };
+    assert_eq!(new_worker.agent_id, old_worker.agent_id);
+    assert_eq!(new_worker.assigned_task_id.as_deref(), Some("b"));
+    assert_eq!(new_worker.execution_state, ExecutionState::Running);
+    assert_ne!(new_worker.id, old_worker.id);
+    let attempt = h
+        .saved()
+        .identity
+        .attempts
+        .iter()
+        .find(|attempt| attempt.run_id == new_worker.id)
+        .expect("the resumed worker has an attempt");
+    assert!(
+        matches!(
+            &attempt.key,
+            Some(NativeAttemptKey::Claude { agent_id, native_run_id, .. })
+                if agent_id == CHILD_AGENT && native_run_id == "0mx54w99a-b3dc86e0"
+        ),
+        "{:?}",
+        attempt.key
+    );
     assert_eq!(
         (h.task("c").title.as_str(), h.task("c").status),
         ("Task c renamed", ChecklistTaskStatus::InProgress)
