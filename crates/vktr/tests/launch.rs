@@ -99,3 +99,68 @@ fn launch_output_matches_the_contract_sample() {
     assert_eq!(keys(&line), keys(&sample));
     vktr(home.path(), &["stop"]);
 }
+
+fn wait_for(path: &Path) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !path.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{} never appeared",
+            path.display()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_live_daemon_slow_to_answer_is_adopted_not_replaced() {
+    let home = installed_home();
+    let mut daemon = Command::new(env!("CARGO_BIN_EXE_fake-vekktord"))
+        .arg("--home")
+        .arg(home.path())
+        .arg("run")
+        .env("FAKE_VEKKTORD_UP_DELAY_MS", "2000")
+        .spawn()
+        .unwrap();
+    let pid_file = home.path().join("vekktord.pid");
+    wait_for(&home.path().join("vekktord.port"));
+    let port: u16 = std::fs::read_to_string(home.path().join("vekktord.port"))
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    let output = vktr(home.path(), &["launch", "--json"]);
+    let recorded = std::fs::read_to_string(&pid_file).unwrap_or_default();
+    daemon.kill().ok();
+    smol::block_on(daemon.status()).ok();
+    vktr(home.path(), &["stop"]);
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let adopted: LaunchOutput = last_json(&output);
+    assert_eq!((adopted.port, adopted.adopted), (port, true));
+    assert_eq!(recorded, daemon.id().to_string());
+}
+
+#[test]
+fn a_restart_after_a_crash_keeps_the_recorded_port() {
+    let home = installed_home();
+    let started: LaunchOutput = last_json(&vktr(home.path(), &["launch", "--json"]));
+    let pid: i32 = std::fs::read_to_string(home.path().join("vekktord.pid"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    // SAFETY: SIGKILL to the fake daemon this test just launched, so it leaves its files behind.
+    unsafe { libc::kill(pid, libc::SIGKILL) };
+    while vktr::process::alive(pid) {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    let restarted: LaunchOutput = last_json(&vktr(home.path(), &["launch", "--json"]));
+    vktr(home.path(), &["stop"]);
+
+    assert_eq!((restarted.port, restarted.adopted), (started.port, false));
+}

@@ -1,5 +1,7 @@
 //! Stands in for `vekktord` in `vktr`'s tests: `--home <h> run` serves 200 to every request and
 //! writes the pid and port files; `--home <h> pair:create --json` prints a pairing token line.
+//! `FAKE_VEKKTORD_UP_DELAY_MS` holds every answer back that long after the files are written, the
+//! way a busy or restarting daemon is alive but slow to answer `/up`.
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
@@ -29,6 +31,12 @@ fn run(home: PathBuf) -> ExitCode {
     let port = listener.local_addr().expect("address").port();
     std::fs::write(home.join("vekktord.pid"), std::process::id().to_string()).expect("pid file");
     std::fs::write(home.join("vekktord.port"), port.to_string()).expect("port file");
+    if let Some(delay) = std::env::var("FAKE_VEKKTORD_UP_DELAY_MS")
+        .ok()
+        .and_then(|text| text.parse().ok())
+    {
+        std::thread::sleep(std::time::Duration::from_millis(delay));
+    }
     for stream in listener.incoming() {
         let Ok(mut stream) = stream else { continue };
         BufReader::new(&stream).read_line(&mut String::new()).ok();

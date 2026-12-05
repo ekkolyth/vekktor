@@ -51,16 +51,25 @@ pub fn launch(home: &Path, vekktord: &Path) -> anyhow::Result<LaunchOutput> {
         anyhow::bail!(NOT_INSTALLED);
     }
     let _lock = LaunchLock::acquire(home)?;
-    if let (Some(pid), Some(port)) = (read_pid(home), read_port(home))
-        && alive(pid)
-        && ready(port)
-    {
-        return Ok(LaunchOutput {
-            port,
-            adopted: true,
-        });
+    // A live daemon can be slow to answer while it is busy or restarting `serve`. Replacing it
+    // would start a second runner on the same database, so it is only ever waited for.
+    if let Some(pid) = read_pid(home).filter(|pid| alive(*pid)) {
+        let deadline = Instant::now() + START_WAIT;
+        while Instant::now() < deadline && alive(pid) {
+            if let Some(port) = read_port(home)
+                && ready(port)
+            {
+                return Ok(LaunchOutput {
+                    port,
+                    adopted: true,
+                });
+            }
+            std::thread::sleep(POLL);
+        }
+        anyhow::bail!("vekktord didn't start.");
     }
-    remove_run_files(home)?;
+    // The port file stays: vekktord reuses the recorded port so tunnels to it survive a restart.
+    remove_file(&home.join(PID_FILE))?;
 
     let logs = home.join("logs");
     private_dir(&logs)?;
@@ -86,7 +95,10 @@ pub fn launch(home: &Path, vekktord: &Path) -> anyhow::Result<LaunchOutput> {
     // once the daemon answers.
     let deadline = Instant::now() + START_WAIT;
     while Instant::now() < deadline && matches!(child.try_status(), Ok(None)) {
-        if let Some(port) = read_port(home)
+        // vekktord writes its pid file before its port file, so once the pid file names the
+        // child the port file is the child's too.
+        if read_pid(home) == Some(group)
+            && let Some(port) = read_port(home)
             && ready(port)
         {
             return Ok(LaunchOutput {
@@ -174,10 +186,14 @@ fn read_number<T: std::str::FromStr>(path: &Path) -> Option<T> {
 
 fn remove_run_files(home: &Path) -> std::io::Result<()> {
     for file in [PID_FILE, PORT_FILE] {
-        match std::fs::remove_file(home.join(file)) {
-            Err(error) if error.kind() != ErrorKind::NotFound => return Err(error),
-            _ => {}
-        }
+        remove_file(&home.join(file))?;
     }
     Ok(())
+}
+
+fn remove_file(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(error) if error.kind() != ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
 }
