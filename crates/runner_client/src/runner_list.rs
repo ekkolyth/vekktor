@@ -1,0 +1,266 @@
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use gpui_kit::{App, AppContext as _, Context, Entity, Global, Task};
+use protocol::ProjectId;
+use serde::{Deserialize, Serialize};
+use ulid::Ulid;
+
+use crate::launcher::credential_url;
+use crate::{Connector, Runner, RunnerConfig};
+
+pub type ConnectorFactory = Arc<dyn Fn(&RunnerConfig) -> Arc<dyn Connector> + Send + Sync>;
+
+/// `~/.vktr/client.json`, under the same home `vekktord` and `vktr` use.
+pub fn client_file_path() -> PathBuf {
+    protocol::home::resolve(None, std::env::var_os("VKTR_HOME")).join("client.json")
+}
+
+/// The persisted part of the list. `last_sequence` is not here: the app refetches the
+/// snapshot at start.
+#[derive(Serialize, Deserialize, Default)]
+pub struct ClientFile {
+    pub runners: Vec<RunnerConfig>,
+    pub active: Option<Ulid>,
+    pub last_project: BTreeMap<Ulid, ProjectId>,
+}
+
+pub struct RunnerList {
+    runners: Vec<Entity<Runner>>,
+    file: ClientFile,
+    path: PathBuf,
+    connector_for: ConnectorFactory,
+    saving: Option<Task<()>>,
+}
+
+struct GlobalRunnerList(Entity<RunnerList>);
+
+impl Global for GlobalRunnerList {}
+
+impl RunnerList {
+    pub fn init(path: PathBuf, connector_for: ConnectorFactory, cx: &mut App) {
+        let file = read_client_file(&path);
+        let list = cx.new(|cx| {
+            let runners = file
+                .runners
+                .iter()
+                .map(|config| new_runner(config.clone(), &connector_for, cx))
+                .collect();
+            RunnerList {
+                runners,
+                file,
+                path,
+                connector_for,
+                saving: None,
+            }
+        });
+        cx.set_global(GlobalRunnerList(list));
+    }
+
+    pub fn global(cx: &App) -> Entity<RunnerList> {
+        cx.global::<GlobalRunnerList>().0.clone()
+    }
+
+    pub fn runners(&self) -> &[Entity<Runner>] {
+        &self.runners
+    }
+
+    pub fn active(&self) -> Option<Entity<Runner>> {
+        let id = self.file.active?;
+        self.position(id).map(|ix| self.runners[ix].clone())
+    }
+
+    pub fn set_active(&mut self, id: Ulid, cx: &mut Context<Self>) {
+        if self.position(id).is_none() || self.file.active == Some(id) {
+            return;
+        }
+        self.file.active = Some(id);
+        self.save(cx);
+        cx.notify();
+    }
+
+    pub fn add(&mut self, config: RunnerConfig, cx: &mut Context<Self>) -> Entity<Runner> {
+        let runner = new_runner(config.clone(), &self.connector_for, cx);
+        if self.file.active.is_none() {
+            self.file.active = Some(config.id);
+        }
+        self.file.runners.push(config);
+        self.runners.push(runner.clone());
+        self.save(cx);
+        cx.notify();
+        runner
+    }
+
+    pub fn remove(&mut self, id: Ulid, cx: &mut Context<Self>) {
+        let Some(ix) = self.position(id) else {
+            return;
+        };
+        // Dropping the runner drops its endpoint, which kills an SSH tunnel.
+        self.runners.remove(ix);
+        self.file.runners.remove(ix);
+        self.file.last_project.remove(&id);
+        if self.file.active == Some(id) {
+            self.file.active = self.file.runners.first().map(|config| config.id);
+        }
+        let forget = cx.delete_credentials(&credential_url(id));
+        cx.background_spawn(async move {
+            if let Err(error) = forget.await {
+                log::warn!("failed to delete session token error={error:#}");
+            }
+        })
+        .detach();
+        self.save(cx);
+        cx.notify();
+    }
+
+    pub fn last_project(&self, runner: Ulid) -> Option<ProjectId> {
+        self.file.last_project.get(&runner).copied()
+    }
+
+    pub fn set_last_project(
+        &mut self,
+        runner: Ulid,
+        project: Option<ProjectId>,
+        cx: &mut Context<Self>,
+    ) {
+        let changed = match project {
+            Some(project) => self.file.last_project.insert(runner, project) != Some(project),
+            None => self.file.last_project.remove(&runner).is_some(),
+        };
+        if changed {
+            self.save(cx);
+            cx.notify();
+        }
+    }
+
+    fn position(&self, id: Ulid) -> Option<usize> {
+        self.file.runners.iter().position(|config| config.id == id)
+    }
+
+    fn save(&mut self, cx: &mut Context<Self>) {
+        let contents = match serde_json::to_vec_pretty(&self.file) {
+            Ok(contents) => contents,
+            Err(error) => {
+                log::error!("failed to encode client file error={error:#}");
+                return;
+            }
+        };
+        let path = self.path.clone();
+        // Each write waits for the one before it, so the file ends with the latest list.
+        let previous = self.saving.take();
+        self.saving = Some(cx.background_spawn(async move {
+            if let Some(previous) = previous {
+                previous.await;
+            }
+            if let Err(error) = write_atomically(&path, &contents) {
+                log::error!(
+                    "failed to save client file path={} error={error:#}",
+                    path.display()
+                );
+            }
+        }));
+    }
+}
+
+fn new_runner(
+    config: RunnerConfig,
+    connector_for: &ConnectorFactory,
+    cx: &mut App,
+) -> Entity<Runner> {
+    let connector = connector_for(&config);
+    let http = cx.http_client();
+    cx.new(|cx| {
+        let mut runner = Runner::new(config, connector, http, cx);
+        runner.connect(cx);
+        runner
+    })
+}
+
+fn read_client_file(path: &Path) -> ClientFile {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return ClientFile::default(),
+        Err(error) => {
+            log::error!(
+                "failed to read client file path={} error={error:#}",
+                path.display()
+            );
+            return ClientFile::default();
+        }
+    };
+    serde_json::from_slice(&bytes).unwrap_or_else(|error| {
+        log::error!(
+            "failed to parse client file path={} error={error:#}",
+            path.display()
+        );
+        ClientFile::default()
+    })
+}
+
+// a crash mid-write leaves the old file, never half a list
+fn write_atomically(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let temporary = path.with_extension("json.tmp");
+    std::fs::write(&temporary, contents)?;
+    std::fs::rename(&temporary, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::RunnerKind;
+    use crate::test_support::FakeConnector;
+    use gpui_kit::TestAppContext;
+
+    #[gpui_kit::test]
+    fn runners_and_last_project_survive_a_reload(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("client.json");
+        let factory: ConnectorFactory = Arc::new(|_| FakeConnector::never());
+        cx.update(|cx| RunnerList::init(path.clone(), factory.clone(), cx));
+        let lab = RunnerConfig {
+            id: Ulid::new(),
+            name: "lab".into(),
+            kind: RunnerKind::Ssh {
+                target: "lab".into(),
+            },
+        };
+        let project = protocol::ProjectId(Ulid::new());
+        cx.update(|cx| {
+            RunnerList::global(cx).update(cx, |list, cx| {
+                list.add(lab.clone(), cx);
+                list.set_last_project(lab.id, Some(project), cx);
+            })
+        });
+        cx.run_until_parked();
+
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            raw["runners"][0]["kind"],
+            serde_json::json!({ "ssh": { "target": "lab" } }),
+            "the persisted runner shape"
+        );
+        let local = RunnerConfig {
+            id: Ulid::nil(),
+            name: "here".into(),
+            kind: RunnerKind::Local,
+        };
+        assert_eq!(
+            serde_json::to_value(&local).unwrap()["kind"],
+            serde_json::json!("local")
+        );
+        let saved: ClientFile = serde_json::from_value(raw).unwrap();
+        assert_eq!(saved.runners.len(), 1);
+        assert_eq!(saved.active, Some(lab.id));
+        cx.update(|cx| RunnerList::init(path.clone(), factory, cx));
+        cx.update(|cx| {
+            let list = RunnerList::global(cx).read(cx);
+            assert_eq!(list.runners()[0].read(cx).config().name, "lab");
+            assert_eq!(list.last_project(lab.id), Some(project));
+        });
+    }
+}

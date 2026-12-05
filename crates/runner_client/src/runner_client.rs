@@ -1,5 +1,6 @@
 pub mod commands;
 pub mod launcher;
+pub mod runner_list;
 mod sse;
 pub mod store;
 #[cfg(any(test, feature = "test-support"))]
@@ -47,14 +48,22 @@ pub fn init(cx: &mut App) {
     cx.set_http_client(Arc::new(http));
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Shown when the runner's daemon speaks another protocol version.
+pub fn incompatible_message(daemon: u32) -> String {
+    format!(
+        "This runner speaks protocol {daemon} and this app speaks {PROTOCOL_VERSION}. Run `vktr update` on the runner."
+    )
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RunnerConfig {
     pub id: Ulid,
     pub name: String,
     pub kind: RunnerKind,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum RunnerKind {
     Local,
     Ssh { target: String },
