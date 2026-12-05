@@ -479,3 +479,40 @@ async fn a_turn_failed_by_its_job_closes_its_writer_and_forgets_its_process(_app
     assert_eq!(turn.status, TurnStatus::Failed);
     assert!(turn.process_identity.is_none());
 }
+
+#[laravel::test]
+async fn checklist_change_rows_match_their_samples(_app: Application) {
+    let (thread, turn) = claimed_turn().await;
+    let state = app::checklist::open(ThreadId(thread.id), TurnId(turn.id), "writer")
+        .await
+        .unwrap();
+    let mut checklist = tracker(&thread, &turn, state);
+    for notification in &codex_lines() {
+        checklist.accept(notification);
+    }
+    for update in checklist.take_updates() {
+        app::checklist::write(&update).await.unwrap();
+    }
+
+    for (entity, file) in [
+        ("checklist", "change-checklist.json"),
+        ("checklist_task", "change-checklist-task.json"),
+        ("checklist_agent_run", "change-checklist-agent-run.json"),
+    ] {
+        let change = app::models::ChangeRow::query()
+            .filter(app::models::ChangeRow::entity.eq(entity))
+            .latest(app::models::ChangeRow::sequence)
+            .first()
+            .await
+            .unwrap()
+            .unwrap_or_else(|| panic!("no {entity} change row"))
+            .to_protocol()
+            .expect("decodes as protocol::Change");
+        assert_eq!(change.op, protocol::ChangeOp::Upsert, "{file}");
+        support::assert_same_shape(
+            &serde_json::to_value(&change).unwrap(),
+            &support::sample(file),
+            file,
+        );
+    }
+}
