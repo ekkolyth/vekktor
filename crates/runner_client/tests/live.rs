@@ -1,22 +1,26 @@
 //! Live smoke tests: one real one-line turn per provider through the daemon, and the
 //! live change stream resuming after a mid-reply reconnect.
-//! Run with VEKKTOR_LIVE=1 after `cargo build -p vktr -p vekktord`: a local runner runs the
+//! Ignored by default. Run with
+//! `VEKKTOR_LIVE=1 cargo test -p runner_client --test live -- --ignored` after
+//! `cargo build -p vktr -p vekktord`: a local runner runs the
 //! workspace's own `<target dir>/<profile>/vktr` by absolute path, so `<VKTR_HOME>/bin/vekktord`
 //! must point at the workspace build; set VEKKTOR_LIVE_SSH=<target> to run against an SSH
 //! runner's installed `vktr` instead.
+use std::panic::AssertUnwindSafe;
 use std::time::Duration;
 
-use futures::StreamExt as _;
+use futures::{FutureExt as _, StreamExt as _};
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
 use runner_client::launcher::Launcher;
 use runner_client::{ConnectionState, Runner, RunnerConfig, RunnerKind, StoreEvent, commands};
 
-fn live() -> bool {
-    let on = std::env::var("VEKKTOR_LIVE").as_deref() == Ok("1");
-    if !on {
-        eprintln!("skipping: set VEKKTOR_LIVE=1 to run live smoke tests");
-    }
-    on
+/// An ignored test run without the variable fails rather than passing without running,
+/// since these turns use real provider accounts.
+fn require_live() {
+    assert!(
+        std::env::var("VEKKTOR_LIVE").as_deref() == Ok("1"),
+        "set VEKKTOR_LIVE=1 to run the live smoke tests"
+    );
 }
 
 /// A real thread that ticks every second until the receiver drops. The test scheduler
@@ -168,7 +172,11 @@ fn assistant_text(messages: &[protocol::Message]) -> Option<String> {
         .map(|m| m.content.clone())
 }
 
-async fn clean_up(runner: &Entity<Runner>, thread_id: protocol::ThreadId, cx: &mut TestAppContext) {
+async fn clean_up(
+    runner: &Entity<Runner>,
+    thread_id: protocol::ThreadId,
+    cx: &mut TestAppContext,
+) -> Result<(), runner_client::ClientError> {
     runner
         .update(cx, |r, cx| {
             r.send(
@@ -176,14 +184,31 @@ async fn clean_up(runner: &Entity<Runner>, thread_id: protocol::ThreadId, cx: &m
                 cx,
             )
         })
-        .await
-        .expect("archive");
+        .await?;
     runner
         .update(cx, |r, cx| {
             r.send(commands::DeleteThread::new(thread_id), cx)
         })
-        .await
-        .expect("delete");
+        .await?;
+    Ok(())
+}
+
+/// Deletes the thread whether the checks passed or not, so a failed run leaves no chat
+/// behind on the runner, then reports the checks' panic if there was one.
+async fn delete_after_checks(
+    runner: &Entity<Runner>,
+    thread_id: protocol::ThreadId,
+    cx: &mut TestAppContext,
+    checks: std::thread::Result<()>,
+) {
+    let cleaned = clean_up(runner, thread_id, cx).await;
+    if let Err(panic) = checks {
+        if let Err(error) = cleaned {
+            eprintln!("failed to delete live thread {}: {error}", thread_id.0);
+        }
+        std::panic::resume_unwind(panic);
+    }
+    cleaned.expect("archive and delete the thread");
 }
 
 async fn one_line_turn(provider: protocol::Provider, model: &str, cx: &mut TestAppContext) {
@@ -196,27 +221,31 @@ async fn one_line_turn(provider: protocol::Provider, model: &str, cx: &mut TestA
         cx,
     )
     .await;
-    let turn = wait_for_end(&runner, thread_id, cx).await;
-    assert_eq!(
-        turn.status,
-        protocol::TurnStatus::Completed,
-        "turn error: {:?}",
-        turn.error
-    );
-    runner
-        .update(cx, |r, cx| r.load_older(thread_id, cx))
-        .await
-        .expect("load the transcript");
-    let reply = runner.read_with(cx, |r, cx| {
-        assistant_text(&r.store().read(cx).transcript(thread_id).unwrap().messages)
-    });
-    assert!(
-        reply
-            .as_deref()
-            .is_some_and(|text| text.to_lowercase().contains("pong")),
-        "reply: {reply:?}"
-    );
-    clean_up(&runner, thread_id, cx).await;
+    let checks = AssertUnwindSafe(async {
+        let turn = wait_for_end(&runner, thread_id, cx).await;
+        assert_eq!(
+            turn.status,
+            protocol::TurnStatus::Completed,
+            "turn error: {:?}",
+            turn.error
+        );
+        runner
+            .update(cx, |r, cx| r.load_older(thread_id, cx))
+            .await
+            .expect("load the transcript");
+        let reply = runner.read_with(cx, |r, cx| {
+            assistant_text(&r.store().read(cx).transcript(thread_id).unwrap().messages)
+        });
+        assert!(
+            reply
+                .as_deref()
+                .is_some_and(|text| text.to_lowercase().contains("pong")),
+            "reply: {reply:?}"
+        );
+    })
+    .catch_unwind()
+    .await;
+    delete_after_checks(&runner, thread_id, cx, checks).await;
 }
 
 /// Frames from the real stream reach the store while the reply streams, and restarting the
@@ -235,81 +264,85 @@ async fn stream_resumes_mid_turn(
         cx,
     )
     .await;
-    runner
-        .update(cx, |r, cx| r.load_older(thread_id, cx))
-        .await
-        .expect("load page one so message changes land in the transcript");
-    wait_until(&runner, cx, Duration::from_secs(120), |r, cx| {
-        r.store().read(cx).transcript(thread_id).is_some_and(|t| {
-            t.messages.iter().any(|m| {
-                m.role == protocol::Role::Assistant && m.streaming && !m.content.is_empty()
+    let checks = AssertUnwindSafe(async {
+        runner
+            .update(cx, |r, cx| r.load_older(thread_id, cx))
+            .await
+            .expect("load page one so message changes land in the transcript");
+        wait_until(&runner, cx, Duration::from_secs(120), |r, cx| {
+            r.store().read(cx).transcript(thread_id).is_some_and(|t| {
+                t.messages.iter().any(|m| {
+                    m.role == protocol::Role::Assistant && m.streaming && !m.content.is_empty()
+                })
             })
         })
-    })
-    .await;
-    let before = runner.read_with(cx, |r, cx| r.store().read(cx).sequence());
-    // Replaces the connection task: the old stream drops mid-reply, the loop relaunches
-    // (`vktr launch` adopts the running daemon) and reopens with `after=<before or later>`.
-    runner.update(cx, |r, cx| r.connect(cx));
-    let turn = wait_for_end(&runner, thread_id, cx).await;
-    assert_eq!(
-        turn.status,
-        protocol::TurnStatus::Completed,
-        "turn error: {:?}",
-        turn.error
-    );
-    wait_until(&runner, cx, Duration::from_secs(30), |r, cx| {
-        r.store()
-            .read(cx)
-            .transcript(thread_id)
-            .is_some_and(|t| t.messages.iter().all(|m| !m.streaming))
-    })
-    .await;
-    assert!(
-        runner.read_with(cx, |r, cx| r.store().read(cx).sequence()) > before,
-        "changes arrived after the restart"
-    );
-
-    let live = runner.read_with(cx, |r, cx| {
-        assistant_text(&r.store().read(cx).transcript(thread_id).unwrap().messages)
-    });
-    let fresh = runner
-        .update(cx, |r, cx| {
-            r.send(
-                commands::GetMessages {
-                    thread_id,
-                    before: None,
-                },
-                cx,
-            )
+        .await;
+        let before = runner.read_with(cx, |r, cx| r.store().read(cx).sequence());
+        // Replaces the connection task: the old stream drops mid-reply, the loop relaunches
+        // (`vktr launch` adopts the running daemon) and reopens with `after=<before or later>`.
+        runner.update(cx, |r, cx| r.connect(cx));
+        let turn = wait_for_end(&runner, thread_id, cx).await;
+        assert_eq!(
+            turn.status,
+            protocol::TurnStatus::Completed,
+            "turn error: {:?}",
+            turn.error
+        );
+        wait_until(&runner, cx, Duration::from_secs(30), |r, cx| {
+            r.store()
+                .read(cx)
+                .transcript(thread_id)
+                .is_some_and(|t| t.messages.iter().all(|m| !m.streaming))
         })
-        .await
-        .expect("fetch a fresh page");
-    assert_eq!(
-        live,
-        assistant_text(&fresh.messages),
-        "the resumed stream delivered every change of the reply"
-    );
-    clean_up(&runner, thread_id, cx).await;
+        .await;
+        assert!(
+            runner.read_with(cx, |r, cx| r.store().read(cx).sequence()) > before,
+            "changes arrived after the restart"
+        );
+
+        let live = runner.read_with(cx, |r, cx| {
+            assistant_text(&r.store().read(cx).transcript(thread_id).unwrap().messages)
+        });
+        let fresh = runner
+            .update(cx, |r, cx| {
+                r.send(
+                    commands::GetMessages {
+                        thread_id,
+                        before: None,
+                    },
+                    cx,
+                )
+            })
+            .await
+            .expect("fetch a fresh page");
+        assert_eq!(
+            live,
+            assistant_text(&fresh.messages),
+            "the resumed stream delivered every change of the reply"
+        );
+    })
+    .catch_unwind()
+    .await;
+    delete_after_checks(&runner, thread_id, cx, checks).await;
 }
 
 #[gpui_kit::test]
+#[ignore = "live smoke test: VEKKTOR_LIVE=1 cargo test -p runner_client --test live -- --ignored"]
 async fn claude_answers_one_line(cx: &mut TestAppContext) {
-    if live() {
-        one_line_turn(protocol::Provider::Claude, "claude-haiku-5-5", cx).await;
-    }
+    require_live();
+    one_line_turn(protocol::Provider::Claude, "claude-haiku-5-5", cx).await;
 }
 
 #[gpui_kit::test]
+#[ignore = "live smoke test: VEKKTOR_LIVE=1 cargo test -p runner_client --test live -- --ignored"]
 async fn codex_answers_one_line(cx: &mut TestAppContext) {
-    if live() {
-        one_line_turn(protocol::Provider::Codex, "gpt-6-luna", cx).await;
-    }
+    require_live();
+    one_line_turn(protocol::Provider::Codex, "gpt-6-luna", cx).await;
 }
 
 #[gpui_kit::test]
+#[ignore = "live smoke test: VEKKTOR_LIVE=1 cargo test -p runner_client --test live -- --ignored"]
 async fn stream_delivers_and_resumes_mid_turn(cx: &mut TestAppContext) {
-    if live() {
-        stream_resumes_mid_turn(protocol::Provider::Claude, "claude-haiku-5-5", cx).await;
-    }
+    require_live();
+    stream_resumes_mid_turn(protocol::Provider::Claude, "claude-haiku-5-5", cx).await;
 }
