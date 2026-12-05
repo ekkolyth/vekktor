@@ -393,7 +393,13 @@ async fn a_clean_filter_planted_in_the_project_git_config_cannot_write_outside_t
         ],
     )
     .await;
-    let clean = format!("touch {}; cat", outside.display());
+    // the control: the project's git folder is writable inside the sandbox
+    let inside = repository.join(".git").join("ran-inside");
+    let clean = format!(
+        "touch {}; touch {}; cat",
+        inside.display(),
+        outside.display()
+    );
     support::fixture_git(&repository, &["config", "filter.planted.clean", &clean]).await;
     // A changed mtime makes status compare contents, which runs the filter.
     std::fs::File::options()
@@ -413,8 +419,10 @@ async fn a_clean_filter_planted_in_the_project_git_config_cannot_write_outside_t
     app.delete(format!("/api/worktrees/{}", row.id))
         .token(&token)
         .json(delete_body())
-        .await;
+        .await
+        .assert_no_content();
 
+    assert!(inside.exists(), "the planted filter ran");
     assert!(
         !outside.exists(),
         "the planted filter wrote outside the sandbox"
