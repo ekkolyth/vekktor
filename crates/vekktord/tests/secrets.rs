@@ -194,6 +194,17 @@ async fn declining_tells_the_agent_not_to_ask_again(app: Application) -> laravel
         QueuedMessage::query().first().await?.unwrap().content,
         "Declined \"Fly token\". Don't ask for it again in this thread unless I say so."
     );
+
+    app.post(&format!("/api/secrets/{}/decline", secret.id))
+        .client(&token)
+        .json(&protocol::CommandOnly {
+            command_id: support::command_id(),
+        })
+        .await
+        .assert_status(409)
+        .assert_json(
+            serde_json::json!({ "code": "conflict", "message": "This request is no longer open." }),
+        );
     Ok(())
 }
 

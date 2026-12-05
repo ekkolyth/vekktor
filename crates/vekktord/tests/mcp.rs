@@ -222,6 +222,37 @@ async fn bad_field_names_and_idle_threads_get_tool_errors(app: Application) -> l
 }
 
 #[laravel::test(app = support::in_temp_home)]
+async fn archived_and_deleted_threads_get_tool_errors(app: Application) -> laravel::Result<()> {
+    let _queue = queue::fake();
+    let (mut thread, capability) = running_thread(&app).await?;
+    let session = connect(&app, &capability).await;
+    let request =
+        || call(json!({ "label": "x", "reason": "y", "fields": [{ "name": "A", "label": "a" }] }));
+
+    let now = laravel::now().timestamp();
+    laravel::model::update!(thread {
+        archived_at: Some(now)
+    })
+    .await?;
+    let (_, reply) = rpc(&app, &capability, Some(&session), request()).await;
+    assert!(
+        reply
+            .unwrap()
+            .to_string()
+            .contains("This thread is archived.")
+    );
+
+    laravel::model::update!(thread {
+        deleted_at: Some(now)
+    })
+    .await?;
+    let (_, reply) = rpc(&app, &capability, Some(&session), request()).await;
+    assert!(reply.unwrap().to_string().contains("Thread not found."));
+    assert!(Secret::query().first().await?.is_none());
+    Ok(())
+}
+
+#[laravel::test(app = support::in_temp_home)]
 async fn a_url_with_a_backslash_in_its_host_is_refused(app: Application) -> laravel::Result<()> {
     let _queue = queue::fake();
     let (_, capability) = running_thread(&app).await?;
