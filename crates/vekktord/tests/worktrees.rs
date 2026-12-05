@@ -322,3 +322,67 @@ async fn an_unknown_worktree_is_not_found(app: Application) -> laravel::Result<(
     );
     Ok(())
 }
+
+#[laravel::test(app = support::in_temp_home)]
+async fn a_clean_filter_planted_in_the_project_git_config_cannot_write_outside_the_sandbox(
+    app: Application,
+) -> laravel::Result<()> {
+    let repository = support::git_repository().await;
+    // The dirty check runs `git status`, which re-hashes a file whose stat data changed through
+    // `filter.<x>.clean`.
+    let outside = support::outside_marker("clean");
+    std::fs::write(
+        repository.join(".gitattributes"),
+        "README.md filter=planted\n",
+    )?;
+    support::fixture_git(&repository, &["add", ".gitattributes"]).await;
+    support::fixture_git(&repository, &["commit", "--message", "attributes"]).await;
+    support::fixture_git(&repository, &["push", "origin", "trunk"]).await;
+    let name = "EKK-T/hhhhhhhh";
+    let checkout = laravel::config()
+        .app
+        .base_path
+        .join("checkouts")
+        .join(name.replace('/', "-"));
+    support::fixture_git(
+        &repository,
+        &[
+            "worktree",
+            "add",
+            "--no-track",
+            "-b",
+            name,
+            "--",
+            &checkout.to_string_lossy(),
+            "origin/trunk",
+        ],
+    )
+    .await;
+    let clean = format!("touch {}; cat", outside.display());
+    support::fixture_git(&repository, &["config", "filter.planted.clean", &clean]).await;
+    // A changed mtime makes status compare contents, which runs the filter.
+    std::fs::File::options()
+        .write(true)
+        .open(checkout.join("README.md"))?
+        .set_modified(std::time::SystemTime::UNIX_EPOCH)?;
+    let project = project_at(&repository.to_string_lossy()).await?;
+    let row = worktree(
+        &project,
+        name,
+        Some(checkout.to_string_lossy().into_owned()),
+        0,
+    )
+    .await?;
+    let token = app::auth::issue_session("tests").await?;
+
+    app.delete(format!("/api/worktrees/{}", row.id))
+        .token(&token)
+        .json(delete_body())
+        .await;
+
+    assert!(
+        !outside.exists(),
+        "the planted filter wrote outside the sandbox"
+    );
+    Ok(())
+}

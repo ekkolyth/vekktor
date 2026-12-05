@@ -101,6 +101,15 @@ pub fn outside_home(name: &str) -> PathBuf {
     home.with_file_name(folder).join(name)
 }
 
+/// A marker path a planted program can write only if it escapes the sandbox. It sits in the
+/// host's temp folder: outside the runner home and every writable path (the user caches can
+/// contain Cargo's own temp folder), and the sandbox gives its own process a private `/tmp`.
+pub fn outside_marker(name: &str) -> PathBuf {
+    let folder = std::env::temp_dir().join(format!("vekktor-{name}-{}", laravel::str::ulid()));
+    std::fs::create_dir_all(&folder).expect("marker folder");
+    folder.join("ran")
+}
+
 /// A bare `origin` whose default branch is `trunk`, and a clone of it (which records
 /// `refs/remotes/origin/HEAD`). Returns the clone's path.
 pub async fn git_repository() -> PathBuf {

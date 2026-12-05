@@ -395,10 +395,8 @@ async fn a_smudge_filter_planted_in_the_project_git_config_cannot_write_outside_
 ) -> laravel::Result<()> {
     let repository = support::git_repository().await;
     // The smudge command runs when git checks the new worktree out; it tries a file outside every
-    // writable path and one inside the worktree (the control that proves it ran). `/var/tmp`
-    // is the host's own: the user cache dirs the sandbox allows can contain the test folders.
-    let outside = std::path::PathBuf::from("/var/tmp")
-        .join(format!("vekktor-smudge-{}", laravel::str::ulid()));
+    // writable path and one inside the worktree (the control that proves it ran).
+    let outside = support::outside_marker("smudge");
     let smudge = format!("touch ran-inside; touch {}; cat", outside.display());
     std::fs::write(
         repository.join(".gitattributes"),

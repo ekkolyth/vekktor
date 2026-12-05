@@ -7,14 +7,15 @@ use laravel::time::ToSpan;
 // Config that stops git running hooks or a file-system monitor. It does not stop a program named
 // by the repository's own config or attributes (a `filter.<x>.smudge`, `core.sshCommand`); a
 // turn can write to a clone's `.git`, so the calls that could launch one (`fetch`,
-// `worktree add`) go through `git_sandboxed`.
+// `worktree add`, and the `status` that checks a worktree before its removal) go through
+// `git_sandboxed`.
 const SAFE_CONFIG: [&str; 4] = [
     "-c",
     "core.hooksPath=/dev/null",
     "-c",
     "core.fsmonitor=false",
 ];
-const DEFAULT_TIMEOUT_SECONDS: i64 = 120;
+pub const DEFAULT_TIMEOUT_SECONDS: i64 = 120;
 pub const NETWORK_TIMEOUT_SECONDS: i64 = 300;
 pub const FAILED: &str = "Git command failed";
 const STDERR_LINES: usize = 20;

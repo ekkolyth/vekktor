@@ -97,20 +97,7 @@ async fn finish(worktree: Worktree) -> laravel::Result<Result<(), String>> {
     let path = worktree.path.clone().unwrap_or_default();
     if tokio::fs::try_exists(&path).await.unwrap_or(false) {
         let project = Project::find_or_fail(worktree.project_id).await?;
-        if let Err(error) = git::git(
-            Path::new(&project.path),
-            &["worktree", "remove", "--", &path],
-        )
-        .await
-        {
-            let message = if error
-                .message
-                .contains("contains modified or untracked files")
-            {
-                DIRTY
-            } else {
-                REFUSED
-            };
+        if let Err(message) = remove_checkout(&project, &path).await {
             db::transaction(async move |_tx| {
                 update!(worktree { removed_at: None }).await?;
                 changes::record(Entity::Worktree((&worktree).into())).await
@@ -125,6 +112,31 @@ async fn finish(worktree: Worktree) -> laravel::Result<Result<(), String>> {
     })
     .await?;
     Ok(Ok(()))
+}
+
+/// `git worktree remove` runs `git status` itself, which re-hashes a changed file through the
+/// repository's `filter.<x>.clean`, a program a turn can plant in the config. So the dirty check
+/// runs here, sandboxed, and the removal is forced (git then skips its own check). The sandbox
+/// can't hold the removal itself: git deletes the checkout folder, which a bind-mounted
+/// writable path refuses ("Device or resource busy").
+async fn remove_checkout(project: &Project, path: &str) -> Result<(), &'static str> {
+    let repository = Path::new(&project.path);
+    let writable = [repository.join(".git"), PathBuf::from(path)];
+    let status = git::git_sandboxed(
+        Path::new(path),
+        &["status", "--porcelain", "--ignore-submodules=none"],
+        git::DEFAULT_TIMEOUT_SECONDS,
+        &writable,
+    )
+    .await
+    .map_err(|_| REFUSED)?;
+    if !status.is_empty() {
+        return Err(DIRTY);
+    }
+    git::git(repository, &["worktree", "remove", "--force", "--", path])
+        .await
+        .map_err(|_| REFUSED)?;
+    Ok(())
 }
 
 pub fn root() -> PathBuf {
