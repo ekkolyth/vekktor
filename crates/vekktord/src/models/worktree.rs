@@ -39,10 +39,11 @@ impl From<&Worktree> for protocol::Worktree {
 }
 
 impl Worktree {
-    /// Whether the latest turn of any live thread here is still open.
+    /// Whether the latest turn of any thread here is still open. Deleted threads count: their
+    /// reply may still be stopping.
     pub async fn has_active_turn(&self) -> laravel::Result<bool> {
         let threads = Thread::query()
-            .filter(Thread::worktree_id.eq(self.id) & Thread::deleted_at.is_null())
+            .filter(Thread::worktree_id.eq(self.id))
             .get()
             .await?;
         for thread in threads {

@@ -103,6 +103,41 @@ async fn removal_is_refused_while_a_reply_runs(app: Application) -> laravel::Res
 }
 
 #[laravel::test]
+async fn removal_is_refused_while_a_deleted_threads_reply_is_stopping(
+    app: Application,
+) -> laravel::Result<()> {
+    let seeded = support::seed().await?;
+    let mut worktree = seeded.worktree.clone();
+    update!(worktree {
+        setup_status: SetupStatus::Ready
+    })
+    .await?;
+    let mut thread = seeded.thread.clone();
+    let now = laravel::now().timestamp();
+    update!(thread {
+        archived_at: Some(now),
+        deleted_at: Some(now)
+    })
+    .await?;
+    let mut turn = seeded.turn.clone();
+    update!(turn {
+        interrupt_requested: true
+    })
+    .await?;
+    let token = app::auth::issue_session("tests").await?;
+
+    let response = app
+        .delete(format!("/api/worktrees/{}", worktree.id))
+        .token(&token)
+        .json(delete_body())
+        .await;
+    response.assert_conflict();
+    let error: CommandError = serde_json::from_value(response.json())?;
+    assert_eq!(error.message, STOP_REPLIES);
+    Ok(())
+}
+
+#[laravel::test]
 async fn removal_is_refused_while_setup_runs(app: Application) -> laravel::Result<()> {
     let project = project_at("/tmp/ekk").await?;
     let mut pending = worktree(&project, "EKK-T/dddddddd", None, 0).await?;
