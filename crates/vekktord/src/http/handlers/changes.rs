@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::time::Duration;
 
-use futures::{Stream, StreamExt, stream};
+use futures::{Stream, StreamExt, future, stream};
 use laravel::http::Query;
 use laravel::http::sse::{Event, EventStream};
 use protocol::{Change, StreamFrame};
@@ -23,14 +23,16 @@ pub async fn stream(Query(query): Query<StreamQuery>) -> laravel::Result<EventSt
         return Ok(EventStream::new(stream::iter([event])).without_end_event());
     }
 
-    let events = frames(query.after).filter_map(|frame| async move {
-        match frame_event(&frame) {
+    // a frame that fails to encode ends the stream, so the client resumes from the last change
+    // it received instead of skipping this one
+    let events = frames(query.after).scan((), |(), frame| {
+        future::ready(match frame_event(&frame) {
             Ok(event) => Some(event),
             Err(error) => {
-                tracing::error!(%error, "could not encode a stream frame");
+                tracing::error!(%error, "failed to encode stream frame");
                 None
             }
-        }
+        })
     });
     Ok(EventStream::new(events).without_end_event())
 }
@@ -83,7 +85,7 @@ pub fn frames(cursor: i64) -> impl Stream<Item = StreamFrame> {
                     return Some((StreamFrame::SnapshotRequired, state));
                 }
                 Err(error) => {
-                    tracing::error!(%error, "change stream read failed");
+                    tracing::error!(%error, "failed to read change stream");
                     return None;
                 }
             }
@@ -91,7 +93,7 @@ pub fn frames(cursor: i64) -> impl Stream<Item = StreamFrame> {
     })
 }
 
-fn frame_event(frame: &StreamFrame) -> laravel::Result<Event> {
+pub fn frame_event(frame: &StreamFrame) -> laravel::Result<Event> {
     let event = Event::new(frame.event_name(), serde_json::to_string(frame)?);
     Ok(match frame {
         StreamFrame::Change(change) => event.id(change.sequence.to_string()),

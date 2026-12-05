@@ -279,7 +279,7 @@ async fn the_frame_stream_sends_changes_then_ends_on_a_pruned_gap(
 }
 
 #[laravel::test]
-async fn an_idle_frame_stream_polls_only_while_it_is_polled(
+async fn an_idle_frame_stream_waits_then_delivers_the_next_change(
     _app: Application,
 ) -> laravel::Result<()> {
     let (_, last) = record_many(1).await?;
@@ -295,6 +295,30 @@ async fn an_idle_frame_stream_polls_only_while_it_is_polled(
         tokio::time::timeout(Duration::from_secs(5), frames.next()).await,
         Ok(Some(StreamFrame::Change(_)))
     ));
-    drop(frames);
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_change_frame_renders_as_the_recorded_stream(_app: Application) -> laravel::Result<()> {
+    use laravel::http::IntoResponse as _;
+
+    let recorded = recorded("change-stream.sse");
+    for block in recorded
+        .split("\n\n")
+        .filter(|block| block.starts_with("event:"))
+    {
+        let data = block
+            .lines()
+            .find_map(|line| line.strip_prefix("data: "))
+            .expect("a data line");
+        let frame: StreamFrame = serde_json::from_str(data)?;
+        let event = app::http::handlers::changes::frame_event(&frame)?;
+        let response = laravel::http::sse::EventStream::new(futures::stream::iter([event]))
+            .without_end_event()
+            .into_response();
+        let body =
+            laravel::axum::body::to_bytes(response.into_http().into_body(), usize::MAX).await?;
+        assert_eq!(String::from_utf8(body.to_vec())?, format!("{block}\n\n"));
+    }
     Ok(())
 }
