@@ -367,7 +367,11 @@ impl Turn {
                 if ended {
                     let end = events.pop().expect("an ended turn has an end event");
                     let reusable = matches!(end, ProviderEvent::Completed) || !had_tasks;
+                    // UsageLimit must stay directly in front of Failed
+                    let limit =
+                        events.pop_if(|event| matches!(event, ProviderEvent::UsageLimit { .. }));
                     events.extend(self.normalizer.terminate(&end, now));
+                    events.extend(limit);
                     events.push(end);
                     self.close_turn(reusable);
                 }

@@ -331,3 +331,37 @@ async fn interrupting_a_turn_with_subagents_stops_the_whole_process_group() {
     );
     session.close().await;
 }
+
+#[tokio::test]
+async fn usage_limit_stays_adjacent_to_failed_while_subagents_run() {
+    let read = |name: &str| std::fs::read_to_string(format!("{DIR}/{name}.jsonl")).unwrap();
+    let subagents = read("subagents");
+    let started: String = subagents
+        .lines()
+        .take(4)
+        .map(|l| format!("{l}\n"))
+        .collect();
+    let dir = tempfile::tempdir().unwrap();
+    let combined = dir.path().join("limit-with-subagents.jsonl");
+    std::fs::write(&combined, format!("{started}{}", read("usage-limit"))).unwrap();
+    let report = tempfile::NamedTempFile::new().unwrap();
+    let mut session = provider(Duration::from_secs(900))
+        .open(config(files(
+            combined.to_str().unwrap(),
+            &format!("{DIR}/interrupt.jsonl"),
+            report.path(),
+            &[],
+        )))
+        .await
+        .unwrap();
+    let events: Vec<ProviderEvent> = session.send(prompt("go")).await.unwrap().collect().await;
+    let limit = events
+        .iter()
+        .position(|e| matches!(e, ProviderEvent::UsageLimit { .. }))
+        .expect("the usage limit is reported");
+    assert!(
+        matches!(events.get(limit + 1), Some(ProviderEvent::Failed(_))),
+        "{events:?}"
+    );
+    session.close().await;
+}
