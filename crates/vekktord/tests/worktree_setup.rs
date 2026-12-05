@@ -407,10 +407,8 @@ async fn a_smudge_filter_planted_in_the_project_git_config_cannot_write_outside_
     support::fixture_git(&repository, &["push", "origin", "trunk"]).await;
     support::fixture_git(&repository, &["config", "filter.planted.smudge", &smudge]).await;
 
-    let probe = app::git::git_sandboxed(&repository, &["--version"], 30, &[]).await;
-    if let Err(error) = probe {
-        eprintln!("skipped: the sandbox cannot run on this host: {error}");
-        return Ok(());
+    if let Err(error) = app::git::git_sandboxed(&repository, &["--version"], 30, &[]).await {
+        panic!("the sandbox cannot run on this host: {}", error.message);
     }
 
     let project = project(&repository.to_string_lossy(), vec![], vec![]).await?;
