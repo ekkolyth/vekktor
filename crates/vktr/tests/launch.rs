@@ -155,7 +155,9 @@ fn a_restart_after_a_crash_keeps_the_recorded_port() {
         .unwrap();
     // SAFETY: SIGKILL to the fake daemon this test just launched, so it leaves its files behind.
     unsafe { libc::kill(pid, libc::SIGKILL) };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while vktr::process::alive(pid) {
+        assert!(std::time::Instant::now() < deadline, "{pid} never exited");
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
 
@@ -163,4 +165,53 @@ fn a_restart_after_a_crash_keeps_the_recorded_port() {
     vktr(home.path(), &["stop"]);
 
     assert_eq!((restarted.port, restarted.adopted), (started.port, false));
+}
+
+/// A process of this user that isn't vekktord, for a pid file left behind by a crash whose pid
+/// was reused.
+fn unrelated_process() -> smol::process::Child {
+    Command::new("sleep").arg("60").spawn().unwrap()
+}
+
+#[test]
+fn a_pid_file_naming_another_process_is_stale_to_launch() {
+    let home = installed_home();
+    let mut other = unrelated_process();
+    std::fs::write(home.path().join("vekktord.pid"), other.id().to_string()).unwrap();
+
+    let output = vktr(home.path(), &["launch", "--json"]);
+    vktr(home.path(), &["stop"]);
+    let still_running = matches!(other.try_status(), Ok(None));
+    other.kill().ok();
+    smol::block_on(other.status()).ok();
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!last_json::<LaunchOutput>(&output).adopted);
+    assert!(still_running);
+}
+
+#[test]
+fn a_pid_file_naming_another_process_is_not_stopped() {
+    let home = installed_home();
+    let mut other = unrelated_process();
+    std::fs::write(home.path().join("vekktord.pid"), other.id().to_string()).unwrap();
+    std::fs::write(home.path().join("vekktord.port"), "1").unwrap();
+
+    let status = vktr(home.path(), &["status"]);
+    let stopped = vktr(home.path(), &["stop"]);
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let still_running = matches!(other.try_status(), Ok(None));
+    other.kill().ok();
+    smol::block_on(other.status()).ok();
+
+    assert!(stopped.status.success());
+    assert!(still_running);
+    assert_eq!(
+        String::from_utf8_lossy(&status.stdout).trim(),
+        "vekktord isn't running."
+    );
 }

@@ -53,7 +53,7 @@ pub fn launch(home: &Path, vekktord: &Path) -> anyhow::Result<LaunchOutput> {
     let _lock = LaunchLock::acquire(home)?;
     // A live daemon can be slow to answer while it is busy or restarting `serve`. Replacing it
     // would start a second runner on the same database, so it is only ever waited for.
-    if let Some(pid) = read_pid(home).filter(|pid| alive(*pid)) {
+    if let Some(pid) = read_pid(home).filter(|pid| is_vekktord(home, *pid)) {
         let deadline = Instant::now() + START_WAIT;
         while Instant::now() < deadline && alive(pid) {
             if let Some(port) = read_port(home)
@@ -95,8 +95,8 @@ pub fn launch(home: &Path, vekktord: &Path) -> anyhow::Result<LaunchOutput> {
     // once the daemon answers.
     let deadline = Instant::now() + START_WAIT;
     while Instant::now() < deadline && matches!(child.try_status(), Ok(None)) {
-        // vekktord writes its pid file before its port file, so once the pid file names the
-        // child the port file is the child's too.
+        // vekktord writes its pid file before its port file, so for a moment after the pid file
+        // names the child the port file can still hold the previous daemon's port.
         if read_pid(home) == Some(group)
             && let Some(port) = read_port(home)
             && ready(port)
@@ -145,7 +145,7 @@ pub fn pair(home: &Path, vekktord: &Path) -> anyhow::Result<PairingToken> {
 
 /// `Ok(false)` when nothing was running.
 pub fn stop(home: &Path) -> anyhow::Result<bool> {
-    let Some(pid) = read_pid(home).filter(|pid| alive(*pid)) else {
+    let Some(pid) = read_pid(home).filter(|pid| is_vekktord(home, *pid)) else {
         remove_run_files(home)?;
         return Ok(false);
     };
@@ -167,9 +167,43 @@ pub fn status(home: &Path) -> Status {
         return Status::NotInstalled;
     }
     match (read_pid(home), read_port(home)) {
-        (Some(pid), Some(port)) if alive(pid) => Status::Running { pid, port },
+        (Some(pid), Some(port)) if is_vekktord(home, pid) => Status::Running { pid, port },
         _ => Status::Stopped,
     }
+}
+
+/// The pid file outlives a crash, a SIGKILL or a reboot, and its pid can then belong to another
+/// process of this user, so a live pid counts as the daemon only when it runs the installed binary.
+fn is_vekktord(home: &Path, pid: i32) -> bool {
+    alive(pid)
+        && match (executable(pid), std::fs::canonicalize(installed(home))) {
+            (Some(running), Ok(installed)) => running == installed,
+            _ => false,
+        }
+}
+
+#[cfg(target_os = "linux")]
+fn executable(pid: i32) -> Option<PathBuf> {
+    let link = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+    // `vktr install` renames a new binary over a running daemon's; the kernel then reports the
+    // old one's path with this suffix.
+    let path = link.to_str()?;
+    Some(PathBuf::from(
+        path.strip_suffix(" (deleted)").unwrap_or(path),
+    ))
+}
+
+#[cfg(target_os = "macos")]
+fn executable(pid: i32) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut buffer = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    // SAFETY: the buffer is writable for the length passed, and the call writes at most that many
+    // bytes and returns how many it wrote.
+    let length =
+        unsafe { libc::proc_pidpath(pid, buffer.as_mut_ptr().cast(), buffer.len() as u32) };
+    let length = usize::try_from(length).ok().filter(|length| *length > 0)?;
+    buffer.truncate(length);
+    std::fs::canonicalize(std::ffi::OsStr::from_bytes(&buffer)).ok()
 }
 
 fn read_pid(home: &Path) -> Option<i32> {
