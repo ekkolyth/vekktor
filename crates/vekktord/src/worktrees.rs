@@ -33,8 +33,12 @@ pub async fn remove(worktree: Worktree) -> laravel::Result<()> {
     let claimed = db::transaction_with_attempts(WRITE_ATTEMPTS, async move |_tx| {
         let mut worktree = Worktree::find_or_fail(id).await?;
         if worktree.removed_at.is_some() {
-            // Removed, or a removal that stopped while git ran (`path` still set): finish it.
-            return Ok(worktree.path.is_some().then_some(worktree));
+            // Removed already: nothing to do. `path` still set means another removal is
+            // running git; only `finish_removals` at boot finishes one that stopped.
+            if worktree.path.is_some() {
+                return Err(ApiError::Conflict(REMOVAL_IN_PROGRESS.to_owned()).into());
+            }
+            return Ok(None);
         }
         if worktree.has_active_turn().await? {
             return Err(ApiError::Conflict(STOP_REPLIES.to_owned()).into());

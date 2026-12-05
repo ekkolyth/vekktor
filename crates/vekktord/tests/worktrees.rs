@@ -1,7 +1,7 @@
 mod support;
 
 use app::models::*;
-use app::worktrees::{SETUP_IN_PROGRESS, STOP_REPLIES};
+use app::worktrees::{REMOVAL_IN_PROGRESS, SETUP_IN_PROGRESS, STOP_REPLIES};
 use laravel::db::Json;
 use laravel::model::{create, update};
 use laravel::testing::prelude::*;
@@ -268,6 +268,38 @@ async fn a_removal_that_stopped_while_git_ran_is_finished_at_boot(
     let row = Worktree::find_or_fail(row.id).await?;
     assert!(row.removed_at.is_some());
     assert_eq!(row.path, None);
+    Ok(())
+}
+
+#[laravel::test(app = support::in_temp_home)]
+async fn a_second_delete_during_removal_is_refused_and_leaves_the_row(
+    app: Application,
+) -> laravel::Result<()> {
+    let (checkout, mut row) = checkout("EKK-T/hhhhhhhh").await?;
+    update!(row {
+        removed_at: Some(laravel::now().timestamp())
+    })
+    .await?;
+    let before = Worktree::find_or_fail(row.id).await?;
+    let token = app::auth::issue_session("tests").await?;
+
+    let response = app
+        .delete(format!("/api/worktrees/{}", row.id))
+        .token(&token)
+        .json(delete_body())
+        .await;
+    response.assert_conflict();
+    assert_eq!(
+        serde_json::from_value::<CommandError>(response.json())?,
+        CommandError {
+            code: ErrorCode::Conflict,
+            message: REMOVAL_IN_PROGRESS.to_owned()
+        }
+    );
+    let after = Worktree::find_or_fail(row.id).await?;
+    assert_eq!(after.removed_at, before.removed_at);
+    assert_eq!(after.path, before.path);
+    assert!(checkout.exists());
     Ok(())
 }
 
