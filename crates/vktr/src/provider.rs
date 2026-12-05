@@ -1,0 +1,301 @@
+//! `vktr provider install|update`: the managed Codex install (ported from T3's
+//! `CodexInstallation.ts`) and Claude Code's own updater and installer (ported from EkkoOS's
+//! provider maintenance).
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+
+use protocol::Provider;
+use protocol::cli::{
+    CodexActive, CodexInstallComplete, CodexLayout, ProviderInstalled, failure_line,
+    parse_claude_version,
+};
+use sha2::{Digest, Sha256};
+
+use crate::process::{self, Command, Stdio, private_dir};
+use crate::release::listed_sha256;
+
+pub const CLAUDE_INSTALLER: &str = "https://claude.ai/install.sh";
+pub const CODEX_RELEASES: &str = "https://github.com/openai/codex/releases/download";
+
+/// Credentials a provider's updater or installer must not see.
+const REMOVED_ENV: [&str; 3] = [
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+];
+const PACKAGE_FILES: [&str; 3] = ["bin/codex", "bin/codex-code-mode-host", "codex-path/rg"];
+const MANIFEST_LIMIT: u64 = 8192;
+
+/// The Codex package target for this machine.
+pub fn codex_target() -> anyhow::Result<&'static str> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => Ok("aarch64-apple-darwin"),
+        ("macos", "x86_64") => Ok("x86_64-apple-darwin"),
+        ("linux", "aarch64") => Ok("aarch64-unknown-linux-musl"),
+        ("linux", "x86_64") => Ok("x86_64-unknown-linux-musl"),
+        (os, arch) => anyhow::bail!("unsupported platform: {os} {arch}"),
+    }
+}
+
+/// Installs Codex `version` under `<home>/tools/codex/<version>` and makes it the active one.
+/// An already complete install only becomes active again.
+pub fn install_codex(
+    home: &Path,
+    version: &str,
+    base_url: &str,
+) -> anyhow::Result<ProviderInstalled> {
+    if !is_codex_version(version) {
+        anyhow::bail!("invalid Codex version: {version}");
+    }
+    let target = codex_target()?;
+    let layout = CodexLayout::new(home);
+    let installed = ProviderInstalled {
+        provider: Provider::Codex,
+        version: Some(version.to_owned()),
+        path: Some(layout.binary(version)),
+    };
+    let complete = std::fs::read(layout.complete_file(version))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<CodexInstallComplete>(&bytes).ok());
+    if complete.is_some_and(|complete| complete.version == version) {
+        activate(&layout, version)?;
+        return Ok(installed);
+    }
+
+    private_dir(layout.root())?;
+    let staging = Staging::new(layout.root())?;
+    let archive_name = format!("codex-package-{target}.tar.gz");
+    let release = format!("{}/rust-v{version}", base_url.trim_end_matches('/'));
+    let archive = staging.dir.join("download.tar.gz");
+    process::checked(
+        Command::new("curl")
+            .args(["-fsSL", "-o"])
+            .arg(&archive)
+            .arg(format!("{release}/{archive_name}")),
+        "curl",
+    )?;
+    let sums = process::checked(
+        Command::new("curl")
+            .arg("-fsSL")
+            .arg(format!("{release}/codex-package_SHA256SUMS")),
+        "curl",
+    )?;
+    let sums = String::from_utf8_lossy(&sums.stdout);
+    let sha256 = hex::encode(Sha256::digest(std::fs::read(&archive)?));
+    if listed_sha256(&sums, &archive_name) != Some(sha256.as_str()) {
+        anyhow::bail!("The downloaded Codex package failed its checksum.");
+    }
+
+    check_entries(&archive)?;
+    let runtime = staging.dir.join("runtime");
+    std::fs::create_dir(&runtime)?;
+    process::checked(
+        Command::new("tar")
+            .arg("-xzf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(&runtime),
+        "tar",
+    )?;
+    check_package(&runtime, version, target)?;
+    std::fs::write(
+        runtime.join(".install-complete.json"),
+        serde_json::to_string(&CodexInstallComplete {
+            version: version.to_owned(),
+            target: target.to_owned(),
+            sha256,
+        })?,
+    )?;
+    let destination = layout.version_dir(version);
+    // a folder without its completion record is a crashed install
+    if destination.exists() {
+        std::fs::remove_dir_all(&destination)?;
+    }
+    std::fs::rename(&runtime, &destination)?;
+    activate(&layout, version)?;
+    Ok(installed)
+}
+
+/// Runs `<claude> update`; the error is its last error line, else its last line.
+pub fn update_claude(claude: &Path) -> anyhow::Result<ProviderInstalled> {
+    let result = process::output(without_credentials(Command::new(claude).arg("update"))).map_err(
+        |error| match error.kind() {
+            std::io::ErrorKind::NotFound => anyhow::anyhow!("claude not found"),
+            _ => error.into(),
+        },
+    )?;
+    if !result.status.success() {
+        let output = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        anyhow::bail!(failure_line(&output).unwrap_or_else(|| "claude update failed".to_owned()));
+    }
+    Ok(ProviderInstalled {
+        provider: Provider::Claude,
+        version: claude_version(claude),
+        path: Some(claude.to_owned()),
+    })
+}
+
+/// Runs Anthropic's native install script with `HOME=<home_dir>`.
+pub fn install_claude(installer_url: &str, home_dir: &Path) -> anyhow::Result<ProviderInstalled> {
+    let result = process::output(
+        without_credentials(
+            Command::new("bash")
+                .args(["-c", r#"set -o pipefail; curl -fsSL "$0" | bash"#])
+                .arg(installer_url),
+        )
+        .env("HOME", home_dir),
+    )?;
+    if !result.status.success() {
+        anyhow::bail!(
+            failure_line(&String::from_utf8_lossy(&result.stderr))
+                .unwrap_or_else(|| "Claude Code didn't install.".to_owned())
+        );
+    }
+    let local = home_dir.join(".local/bin/claude");
+    let claude = if is_executable(&local) {
+        local
+    } else {
+        PathBuf::from("claude")
+    };
+    Ok(ProviderInstalled {
+        provider: Provider::Claude,
+        version: claude_version(&claude),
+        path: Some(claude),
+    })
+}
+
+pub fn is_executable(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+}
+
+/// Interrupting the installer can leave the CLI binary truncated, so stdin is closed and the
+/// child is never killed.
+fn without_credentials(command: &mut Command) -> &mut Command {
+    for key in REMOVED_ENV {
+        command.env_remove(key);
+    }
+    command.stdin(Stdio::null())
+}
+
+fn claude_version(claude: &Path) -> Option<String> {
+    let result = process::output(Command::new(claude).arg("--version")).ok()?;
+    result
+        .status
+        .success()
+        .then(|| parse_claude_version(&String::from_utf8_lossy(&result.stdout)))
+        .flatten()
+}
+
+/// `<digits>.<digits>.<digits>` with an optional `-<letters, digits, dots, dashes>` suffix.
+fn is_codex_version(version: &str) -> bool {
+    let (core, suffix) = match version.split_once('-') {
+        Some((core, suffix)) => (core, Some(suffix)),
+        None => (version, None),
+    };
+    let parts: Vec<&str> = core.split('.').collect();
+    parts.len() == 3
+        && parts
+            .iter()
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+        && suffix.is_none_or(|suffix| {
+            !suffix.is_empty()
+                && suffix
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'.' || byte == b'-')
+        })
+}
+
+/// Only relative regular files and folders that stay inside the extraction folder.
+fn check_entries(archive: &Path) -> anyhow::Result<()> {
+    let names = process::checked(Command::new("tar").arg("-tzf").arg(archive), "tar")?;
+    let listing = process::checked(Command::new("tar").arg("-tvzf").arg(archive), "tar")?;
+    let names = String::from_utf8_lossy(&names.stdout).into_owned();
+    let listing = String::from_utf8_lossy(&listing.stdout).into_owned();
+    let names: Vec<&str> = names.lines().collect();
+    let types: Vec<&str> = listing.lines().collect();
+    let unsafe_name = |name: &&str| {
+        name.is_empty() || name.starts_with('/') || name.split('/').any(|part| part == "..")
+    };
+    let unsafe_type = |line: &&str| !matches!(line.as_bytes().first(), Some(b'-' | b'd'));
+    if names.len() != types.len() || names.iter().any(unsafe_name) || types.iter().any(unsafe_type)
+    {
+        anyhow::bail!("The Codex archive contains unsafe entries.");
+    }
+    Ok(())
+}
+
+fn check_package(runtime: &Path, version: &str, target: &str) -> anyhow::Result<()> {
+    let manifest_path = runtime.join("codex-package.json");
+    let manifest: Option<serde_json::Value> = std::fs::metadata(&manifest_path)
+        .ok()
+        .filter(|metadata| metadata.is_file() && metadata.len() <= MANIFEST_LIMIT)
+        .and_then(|_| std::fs::read(&manifest_path).ok())
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    let field = |name: &str| {
+        manifest
+            .as_ref()
+            .and_then(|manifest| manifest.get(name))
+            .and_then(serde_json::Value::as_str)
+    };
+    if field("version") != Some(version)
+        || field("target") != Some(target)
+        || field("entrypoint") != Some("bin/codex")
+    {
+        anyhow::bail!("The downloaded Codex package does not match the expected release.");
+    }
+    let complete = PACKAGE_FILES.iter().all(|file| {
+        let path = runtime.join(file);
+        is_executable(&path) && std::fs::metadata(&path).is_ok_and(|metadata| metadata.len() > 0)
+    });
+    if !complete {
+        anyhow::bail!("The managed Codex package is incomplete. Reinstall Codex.");
+    }
+    Ok(())
+}
+
+/// `active.json` through a temp file and a rename, so the daemon never reads half of it.
+fn activate(layout: &CodexLayout, version: &str) -> anyhow::Result<()> {
+    let active = layout.active_file();
+    let temp = layout
+        .root()
+        .join(format!(".active.json.{}", std::process::id()));
+    std::fs::write(
+        &temp,
+        serde_json::to_string(&CodexActive {
+            version: version.to_owned(),
+        })?,
+    )?;
+    if let Err(error) = std::fs::rename(&temp, &active) {
+        std::fs::remove_file(&temp).ok();
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+/// `<root>/.install-<random hex>`, removed on drop.
+struct Staging {
+    dir: PathBuf,
+}
+
+impl Staging {
+    fn new(root: &Path) -> anyhow::Result<Self> {
+        let dir = root.join(format!(
+            ".install-{}",
+            hex::encode(rand::random::<[u8; 8]>())
+        ));
+        std::fs::create_dir(&dir)?;
+        Ok(Self { dir })
+    }
+}
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.dir).ok();
+    }
+}

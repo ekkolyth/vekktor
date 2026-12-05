@@ -19,6 +19,13 @@ pub struct ProviderInstalled {
     pub path: Option<PathBuf>,
 }
 
+/// The last stdout line of `vktr launch --json`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaunchOutput {
+    pub port: u16,
+    pub adopted: bool,
+}
+
 /// The managed Codex under the runner home. `vktr provider install|update codex` writes it; the
 /// daemon reads it.
 pub struct CodexLayout {

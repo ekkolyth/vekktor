@@ -1,0 +1,37 @@
+[package]
+name = "vktr"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/vktr.rs"
+
+[[bin]]
+name = "vktr"
+path = "src/main.rs"
+
+# Stands in for vekktord in this crate's integration tests (CARGO_BIN_EXE_fake-vekktord).
+[[bin]]
+name = "fake-vekktord"
+path = "tests/support/fake_vekktord.rs"
+test = false
+doc = false
+
+[dependencies]
+anyhow.workspace = true
+clap = { workspace = true, features = ["derive"] }
+hex.workspace = true
+libc.workspace = true
+protocol.workspace = true
+rand.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+smol.workspace = true
+
+[dev-dependencies]
+serde.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

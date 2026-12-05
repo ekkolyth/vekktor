@@ -54,6 +54,7 @@ samples! {
     "change-worktree.json" => Change,
     "cli-codex-active.json" => protocol::cli::CodexActive,
     "cli-codex-install-complete.json" => protocol::cli::CodexInstallComplete,
+    "cli-launch.json" => protocol::cli::LaunchOutput,
     "cli-provider-installed.json" => protocol::cli::ProviderInstalled,
     "command-error-unauthorized.json" => CommandError,
     "command-error.json" => CommandError,
