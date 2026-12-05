@@ -108,10 +108,20 @@ pub(crate) fn render(
 
 /// The host of an http(s) URL, for the "Open" button.
 fn web_host(url: Option<&str>) -> Option<String> {
-    let rest = url?
-        .strip_prefix("https://")
-        .or_else(|| url?.strip_prefix("http://"))?;
+    let url = url?;
+    let rest = ["https://", "http://"].iter().find_map(|scheme| {
+        url.get(..scheme.len())
+            .filter(|prefix| prefix.eq_ignore_ascii_case(scheme))
+            .map(|_| &url[scheme.len()..])
+    })?;
     let authority = rest.split(['/', '?', '#']).next()?;
+    // browsers read `\` as `/`, so the host they open would differ from the label
+    if authority
+        .chars()
+        .any(|c| c == '\\' || c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
     let host = authority.rsplit('@').next()?;
     let host = host.split(':').next()?;
     (!host.is_empty()).then(|| host.to_string())
@@ -168,6 +178,19 @@ mod tests {
         assert_eq!(
             web_host(Some("http://user@localhost:8080/x")),
             Some("localhost".into())
+        );
+        assert_eq!(
+            web_host(Some("HTTPS://dashboard.stripe.com/apikeys")),
+            Some("dashboard.stripe.com".into())
+        );
+        // a browser opens evil.example here, so no label may name the other host
+        assert_eq!(
+            web_host(Some("https://evil.example\\@dashboard.stripe.com/apikeys")),
+            None
+        );
+        assert_eq!(
+            web_host(Some("https://evil.example @dashboard.stripe.com")),
+            None
         );
         assert_eq!(web_host(Some("file:///etc/passwd")), None);
         assert_eq!(web_host(Some("https:///nohost")), None);

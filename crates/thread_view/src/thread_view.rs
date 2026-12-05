@@ -266,34 +266,28 @@ impl ThreadView {
         self.rows = ids;
     }
 
+    /// A refetched page can hold text that grew during a gap with no delta for it, so
+    /// existing states take the page's text too.
     fn ensure_text_states(&mut self, cx: &mut Context<Self>) {
         let store = self.store(cx);
         let Some(transcript) = store.read(cx).transcript(self.thread_id) else {
             return;
         };
-        let missing: Vec<(MessageId, Option<String>, Option<String>)> = transcript
+        let texts: Vec<(MessageId, Option<String>, Option<String>)> = transcript
             .messages
             .iter()
             .map(|message| {
-                let body = (message.role == Role::Assistant
-                    && !self.bodies.contains_key(&message.id))
-                .then(|| message.content.clone());
-                let thinking = message
-                    .thinking
-                    .clone()
-                    .filter(|_| !self.thinking.contains_key(&message.id));
-                (message.id, body, thinking)
+                let body = (message.role == Role::Assistant).then(|| message.content.clone());
+                (message.id, body, message.thinking.clone())
             })
             .filter(|(_, body, thinking)| body.is_some() || thinking.is_some())
             .collect();
-        for (id, body, thinking) in missing {
+        for (id, body, thinking) in texts {
             if let Some(body) = body {
-                let state = cx.new(|cx| TextViewState::markdown(&body, cx));
-                self.bodies.insert(id, state);
+                set_or_insert(&mut self.bodies, id, &body, cx);
             }
             if let Some(thinking) = thinking {
-                let state = cx.new(|cx| TextViewState::markdown(&thinking, cx));
-                self.thinking.insert(id, state);
+                set_or_insert(&mut self.thinking, id, &thinking, cx);
             }
         }
     }
@@ -541,6 +535,21 @@ impl Render for ThreadView {
     }
 }
 
+fn set_or_insert(
+    states: &mut HashMap<MessageId, Entity<TextViewState>>,
+    id: MessageId,
+    text: &str,
+    cx: &mut Context<ThreadView>,
+) {
+    match states.get(&id) {
+        Some(state) => state.update(cx, |state, cx| state.set_text(text, cx)),
+        None => {
+            let state = cx.new(|cx| TextViewState::markdown(text, cx));
+            states.insert(id, state);
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -584,13 +593,7 @@ pub(crate) mod tests {
         });
         let frozen: protocol::MessagePage = sample("message-page.json");
         let thread = frozen.messages[0].thread_id;
-        let mut snapshot = sample_value("snapshot.json");
-        let mut row = snapshot["threads"][0].clone();
-        row["id"] = json!(thread.0.to_string());
-        row["read_at"] = json!("2026-12-01T00:00:00Z");
-        row["last_message_at"] = json!("2026-12-02T00:00:00Z");
-        snapshot["threads"] = json!([row]);
-        let daemon = FakeDaemon::paired_with(snapshot);
+        let daemon = FakeDaemon::paired_with(thread_snapshot(thread));
         daemon.respond(
             &format!("GET /api/threads/{}/messages", thread.0),
             200,
@@ -623,6 +626,16 @@ pub(crate) mod tests {
             thread,
             stream,
         }
+    }
+
+    fn thread_snapshot(thread: ThreadId) -> serde_json::Value {
+        let mut snapshot = sample_value("snapshot.json");
+        let mut row = snapshot["threads"][0].clone();
+        row["id"] = json!(thread.0.to_string());
+        row["read_at"] = json!("2026-12-01T00:00:00Z");
+        row["last_message_at"] = json!("2026-12-02T00:00:00Z");
+        snapshot["threads"] = json!([row]);
+        snapshot
     }
 
     pub(crate) fn painted(window: &Window) -> Vec<String> {
@@ -795,6 +808,66 @@ pub(crate) mod tests {
                 !text.iter().any(|t| t == "Plan the change"),
                 "thinking starts collapsed"
             );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_refetch_paints_the_reply_that_finished_during_the_gap(cx: &mut TestAppContext) {
+        let fixture = open_thread(cx);
+        let page: protocol::MessagePage = sample("message-page.json");
+        let last = page.messages.last().unwrap();
+        let mut reply = last.clone();
+        reply.id = protocol::MessageId(ulid::Ulid::from_parts(last.id.0.timestamp_ms() + 1, 0));
+        reply.content = "Working on it".into();
+        reply.thinking = Some("Plan the change".into());
+        reply.streaming = true;
+        push(
+            &fixture,
+            90_001,
+            protocol::Entity::Message(reply.clone()),
+            cx,
+        );
+
+        reply.content = "Working on it. All tests pass.".into();
+        reply.thinking = Some("Plan the change, then run the tests".into());
+        reply.streaming = false;
+        let mut later_page = sample_value("message-page.json");
+        later_page["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::to_value(&reply).unwrap());
+        let mut later = thread_snapshot(fixture.thread);
+        later["sequence"] = json!(later["sequence"].as_i64().unwrap() + 100_000);
+        fixture.daemon.respond("GET /api/snapshot", 200, later);
+        fixture.daemon.respond(
+            &format!("GET /api/threads/{}/messages", fixture.thread.0),
+            200,
+            later_page,
+        );
+        let _reopened = fixture.daemon.open_stream();
+        fixture
+            .stream
+            .unbounded_send(
+                "event: snapshot_required\ndata: {\"type\":\"snapshot_required\"}\n\n".into(),
+            )
+            .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(SharedString::from(format!("thinking-{}", reply.id.0)), cx);
+            window.render_frame(cx);
+            let text = painted(window);
+            for expected in [
+                "Working on it. All tests pass.",
+                "Plan the change, then run the tests",
+            ] {
+                assert!(
+                    text.iter().any(|t| t.contains(expected)),
+                    "{expected}: {text:?}"
+                );
+            }
         })
         .unwrap();
     }

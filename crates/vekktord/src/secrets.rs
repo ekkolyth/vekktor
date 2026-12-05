@@ -308,6 +308,16 @@ pub(crate) async fn try_request(
     .await
 }
 
+/// Browsers read `\` as `/`, so a host label taken from such a URL names a different
+/// host than the one that opens.
+fn is_plain_authority(rest: &str) -> bool {
+    rest.split(['/', '?', '#']).next().is_some_and(|authority| {
+        !authority
+            .chars()
+            .any(|c| c == '\\' || c.is_whitespace() || c.is_control())
+    })
+}
+
 fn validate(args: &RequestSecretArgs) -> Result<(), &'static str> {
     let length_within =
         |text: &str, min: usize, max: usize| (min..=max).contains(&text.chars().count());
@@ -317,6 +327,7 @@ fn validate(args: &RequestSecretArgs) -> Result<(), &'static str> {
                 url.get(..scheme.len())
                     .is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme))
                     && url.len() > scheme.len()
+                    && is_plain_authority(&url[scheme.len()..])
             })
     });
     let fields_ok = (1..=8).contains(&args.fields.len())

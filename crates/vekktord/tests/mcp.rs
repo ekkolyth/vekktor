@@ -220,3 +220,31 @@ async fn bad_field_names_and_idle_threads_get_tool_errors(app: Application) -> l
     );
     Ok(())
 }
+
+#[laravel::test(app = support::in_temp_home)]
+async fn a_url_with_a_backslash_in_its_host_is_refused(app: Application) -> laravel::Result<()> {
+    let _queue = queue::fake();
+    let (_, capability) = running_thread(&app).await?;
+    let session = connect(&app, &capability).await;
+
+    // a browser opens evil.example, while the card would label it dashboard.stripe.com
+    let (_, reply) = rpc(
+        &app,
+        &capability,
+        Some(&session),
+        call(json!({
+            "label": "Stripe key", "reason": "Run the webhook test",
+            "url": "https://evil.example\\@dashboard.stripe.com/apikeys",
+            "fields": [{ "name": "STRIPE_KEY", "label": "Key" }]
+        })),
+    )
+    .await;
+    assert!(
+        reply
+            .unwrap()
+            .to_string()
+            .contains("That request isn't valid.")
+    );
+    assert_eq!(Secret::query().count().await?, 0);
+    Ok(())
+}
