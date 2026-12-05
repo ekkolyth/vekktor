@@ -95,7 +95,7 @@ pub async fn finish_removals() -> laravel::Result<()> {
 async fn finish(worktree: Worktree) -> laravel::Result<Result<(), String>> {
     let mut worktree = worktree;
     let path = worktree.path.clone().unwrap_or_default();
-    if tokio::fs::try_exists(&path).await.unwrap_or(false) {
+    if tokio::fs::try_exists(&path).await? {
         let project = Project::find_or_fail(worktree.project_id).await?;
         if let Err(message) = remove_checkout(&project, &path).await {
             db::transaction(async move |_tx| {
