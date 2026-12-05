@@ -34,7 +34,8 @@ impl SignIn {
                         None,
                         Some(CODEX_SIGN_IN_FAILED.to_owned()),
                     )
-                    .await
+                    .await?;
+                    Ok(())
                 }
             },
         }
@@ -54,6 +55,7 @@ impl SignIn {
             None,
             Some(message.to_owned()),
         )
-        .await
+        .await?;
+        Ok(())
     }
 }

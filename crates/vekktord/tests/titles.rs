@@ -35,7 +35,6 @@ async fn the_first_turn_gets_a_generated_title(app: Application) -> laravel::Res
     let id = thread(&app).await;
 
     // a faked queue records dispatch_sync too, so stop faking before running the job inline
-
     drop(queue);
 
     GenerateTitle {
@@ -90,7 +89,6 @@ async fn a_user_rename_wins(app: Application) -> laravel::Result<()> {
         .assert_no_content();
 
     // a faked queue records dispatch_sync too, so stop faking before running the job inline
-
     drop(queue);
 
     GenerateTitle {
@@ -115,7 +113,6 @@ async fn a_failed_title_run_leaves_the_title(app: Application) -> laravel::Resul
     let before = Thread::find(id.0).await?.unwrap().title;
 
     // a faked queue records dispatch_sync too, so stop faking before running the job inline
-
     drop(queue);
 
     GenerateTitle {

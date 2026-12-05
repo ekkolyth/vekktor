@@ -300,7 +300,8 @@ async fn fail(task_id: Ulid, error: &str) -> laravel::Result<()> {
         None,
         Some(error.to_owned()),
     )
-    .await
+    .await?;
+    Ok(())
 }
 
 async fn refresh_status() {

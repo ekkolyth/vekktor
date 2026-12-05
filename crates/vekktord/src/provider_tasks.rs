@@ -159,14 +159,14 @@ pub async fn set(
     status: protocol::ProviderTaskStatus,
     url: Option<String>,
     error: Option<String>,
-) -> laravel::Result<()> {
+) -> laravel::Result<bool> {
     let status = ProviderTaskStatus::from(status);
     db::transaction_with_attempts(WRITE_ATTEMPTS, async |_tx| {
         let Some(mut task) = ProviderTask::find(task_id).await? else {
-            return Ok(());
+            return Ok(false);
         };
         if !is_active(task.status) {
-            return Ok(());
+            return Ok(false);
         }
         let now = now();
         let started_at = task.started_at.or(Some(now));
@@ -196,7 +196,7 @@ pub async fn set(
         })
         .await?;
         changes::record(Entity::ProviderTask((&task).into())).await?;
-        Ok(())
+        Ok(true)
     })
     .await
 }

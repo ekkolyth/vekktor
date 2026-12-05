@@ -296,7 +296,6 @@ async fn codex_installs_the_pinned_version_through_vktr(_app: Application) -> la
     let task = app::models::ProviderTask::query().first().await?.unwrap();
 
     // a faked queue records dispatch_sync too, so stop faking before running the job inline
-
     drop(queue);
 
     app::jobs::UpdateProvider { task_id: task.id }
@@ -336,7 +335,6 @@ async fn a_failed_update_keeps_the_last_error_line(_app: Application) -> laravel
     let task = app::models::ProviderTask::query().first().await?.unwrap();
 
     // a faked queue records dispatch_sync too, so stop faking before running the job inline
-
     drop(queue);
 
     app::jobs::UpdateProvider { task_id: task.id }
@@ -368,7 +366,6 @@ async fn a_successful_exit_without_the_result_line_fails(_app: Application) -> l
     let task = app::models::ProviderTask::query().first().await?.unwrap();
 
     // a faked queue records dispatch_sync too, so stop faking before running the job inline
-
     drop(queue);
 
     app::jobs::UpdateProvider { task_id: task.id }
@@ -518,5 +515,35 @@ async fn turns_wait_for_their_providers_update(app: Application) -> laravel::Res
         .dispatch_sync()
         .await?;
     queue.assert_pushed_where::<app::jobs::RunTurn>(|job| job.turn_id.0 == turn.id);
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_task_canceled_before_it_starts_stays_canceled(_app: Application) -> laravel::Result<()> {
+    let _queue = laravel::queue::fake();
+    app::provider_tasks::start(
+        Provider::Claude,
+        protocol::ProviderTaskKind::Update,
+        support::command_id(),
+    )
+    .await
+    .expect("start");
+    let task = app::models::ProviderTask::query().first().await?.unwrap();
+    app::provider_tasks::cancel(task.id, support::command_id())
+        .await
+        .expect("cancel");
+
+    let applied =
+        app::provider_tasks::set(task.id, protocol::ProviderTaskStatus::Running, None, None)
+            .await?;
+
+    assert!(!applied, "a canceled task must not start");
+    assert_eq!(
+        app::models::ProviderTask::find(task.id)
+            .await?
+            .unwrap()
+            .status,
+        app::models::ProviderTaskStatus::Canceled
+    );
     Ok(())
 }

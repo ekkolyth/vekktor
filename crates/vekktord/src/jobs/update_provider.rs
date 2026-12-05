@@ -32,7 +32,10 @@ impl UpdateProvider {
         let Some(task) = ProviderTask::find(self.task_id).await? else {
             return Ok(());
         };
-        provider_tasks::set(task.id, ProviderTaskStatus::Running, None, None).await?;
+        // a cancel that landed after the check above leaves the task canceled: don't update
+        if !provider_tasks::set(task.id, ProviderTaskStatus::Running, None, None).await? {
+            return Ok(());
+        }
         // replacing a binary under a running reply would break it
         while is_busy(task.provider).await? {
             laravel::task::sleep(BUSY_CHECK).await;
