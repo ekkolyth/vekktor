@@ -19,6 +19,7 @@ protocol.workspace = true
 runner_client.workspace = true
 serde.workspace = true
 thread_list.workspace = true
+thread_view.workspace = true
 ulid.workspace = true
 
 [dev-dependencies]

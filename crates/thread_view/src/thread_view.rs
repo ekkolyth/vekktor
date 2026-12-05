@@ -1,0 +1,1245 @@
+mod attachment_preview;
+mod header;
+mod message_row;
+mod secret_card;
+mod subagent_card;
+mod tool_step;
+mod usage_limit_card;
+
+use std::collections::{HashMap, HashSet};
+
+use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::base::text::TextViewState;
+use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::label::Label;
+use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::{WindowExt as _, v_flex};
+use gpui_kit::{
+    App, AppContext as _, ClickEvent, Context, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, Styled as _, Subscription, Window, div,
+    prelude::FluentBuilder as _,
+};
+use protocol::{AttachmentId, MessageId, Role, SecretId, ThreadAction, ThreadId};
+use runner_client::commands::UpdateThreadCmd;
+use runner_client::{Command, ConnectionState, Runner, RunnerStore, StoreEvent, Transcript};
+use thread_list::status::{ThreadStatus, thread_status};
+
+use crate::attachment_preview::Preview;
+
+pub fn init(_: &mut App) {}
+
+pub struct ThreadView {
+    runner: Entity<Runner>,
+    thread_id: ThreadId,
+    scroller: Entity<MessageScrollerState>,
+    /// The message ids the scroller holds rows for, in row order.
+    rows: Vec<MessageId>,
+    bodies: HashMap<MessageId, Entity<TextViewState>>,
+    thinking: HashMap<MessageId, Entity<TextViewState>>,
+    /// Tool step, thinking and subagent keys the user opened.
+    expanded: HashSet<String>,
+    secret_inputs: HashMap<SecretId, SecretInputs>,
+    revealed: HashSet<SecretId>,
+    previews: HashMap<AttachmentId, Preview>,
+    marked_read: bool,
+    /// Cleared when an older page is requested, set again once the user scrolls away from
+    /// the first row, so a failed page waits for the next scroll instead of retrying.
+    older_armed: bool,
+    _subscriptions: Vec<Subscription>,
+}
+
+pub(crate) struct SecretInputs {
+    /// `(field name, input)` in the secret's field order.
+    pub fields: Vec<(String, Entity<InputState>)>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl ThreadView {
+    pub fn new(
+        runner: Entity<Runner>,
+        thread_id: ThreadId,
+        window: &mut Window,
+        cx: &mut Context<ThreadView>,
+    ) -> ThreadView {
+        let store = runner.read(cx).store();
+        let scroller = cx.new(|cx| MessageScrollerState::new(0, cx));
+        let subscriptions = vec![
+            cx.subscribe_in(&store, window, Self::on_store_event),
+            // rows that only notify the store (worktree, provider) still repaint the header
+            cx.observe(&store, |_, _, cx| cx.notify()),
+            // the list notifies its state on every wheel, trackpad and scrollbar scroll
+            cx.observe_in(&scroller, window, |this, _, window, cx| {
+                this.maybe_load_older(window, cx)
+            }),
+        ];
+        let mut view = ThreadView {
+            runner,
+            thread_id,
+            scroller,
+            rows: Vec::new(),
+            bodies: HashMap::new(),
+            thinking: HashMap::new(),
+            expanded: HashSet::new(),
+            secret_inputs: HashMap::new(),
+            revealed: HashSet::new(),
+            previews: HashMap::new(),
+            marked_read: false,
+            older_armed: true,
+            _subscriptions: subscriptions,
+        };
+        view.refresh(window, cx);
+        view
+    }
+
+    pub fn thread_id(&self) -> ThreadId {
+        self.thread_id
+    }
+
+    #[cfg(test)]
+    fn has_preview(&self, id: AttachmentId) -> bool {
+        matches!(self.previews.get(&id), Some(Preview::Ready(_)))
+    }
+
+    fn store(&self, cx: &App) -> Entity<RunnerStore> {
+        self.runner.read(cx).store()
+    }
+
+    fn on_store_event(
+        &mut self,
+        _: &Entity<RunnerStore>,
+        event: &StoreEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match *event {
+            StoreEvent::ThreadUpdated(thread) | StoreEvent::EntryAdded { thread, .. }
+                if thread == self.thread_id =>
+            {
+                self.refresh(window, cx);
+            }
+            StoreEvent::EntryUpdated { thread, ix } if thread == self.thread_id => {
+                self.refresh(window, cx);
+                self.update_texts(ix, cx);
+                self.scroller.update(cx, |scroller, cx| {
+                    scroller.remeasure_items(ix..ix + 1, cx);
+                });
+            }
+            _ => {}
+        }
+    }
+
+    fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let store = self.store(cx);
+        let connected = self.runner.read(cx).state() == ConnectionState::Connected;
+        // A snapshot refetch drops loaded transcripts, so page one is fetched again here.
+        if connected && store.read(cx).transcript(self.thread_id).is_none() {
+            self.load_older(window, cx);
+        }
+        self.sync_rows(cx);
+        self.ensure_text_states(cx);
+        self.ensure_previews(cx);
+        self.ensure_secret_inputs(window, cx);
+        self.maybe_mark_read(window, cx);
+        cx.notify();
+    }
+
+    /// Keeps the scroller's rows in step with the transcript with one splice over the
+    /// changed middle, so rows prepended by an older page keep the reader's place.
+    fn sync_rows(&mut self, cx: &mut Context<Self>) {
+        let ids: Vec<MessageId> = self
+            .store(cx)
+            .read(cx)
+            .transcript(self.thread_id)
+            .map(|transcript| {
+                transcript
+                    .messages
+                    .iter()
+                    .map(|message| message.id)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if ids == self.rows {
+            return;
+        }
+        let prefix = ids
+            .iter()
+            .zip(&self.rows)
+            .take_while(|(new, old)| new == old)
+            .count();
+        let suffix = ids[prefix..]
+            .iter()
+            .rev()
+            .zip(self.rows[prefix..].iter().rev())
+            .take_while(|(new, old)| new == old)
+            .count();
+        let old_range = prefix..self.rows.len() - suffix;
+        let count = ids.len() - prefix - suffix;
+        let total = ids.len();
+        self.scroller.update(cx, |scroller, cx| {
+            if !scroller.splice(old_range, count, cx) {
+                scroller.reset(total, cx);
+            }
+        });
+        self.rows = ids;
+    }
+
+    fn ensure_text_states(&mut self, cx: &mut Context<Self>) {
+        let store = self.store(cx);
+        let Some(transcript) = store.read(cx).transcript(self.thread_id) else {
+            return;
+        };
+        let missing: Vec<(MessageId, Option<String>, Option<String>)> = transcript
+            .messages
+            .iter()
+            .map(|message| {
+                let body = (message.role == Role::Assistant
+                    && !self.bodies.contains_key(&message.id))
+                .then(|| message.content.clone());
+                let thinking = message
+                    .thinking
+                    .clone()
+                    .filter(|_| !self.thinking.contains_key(&message.id));
+                (message.id, body, thinking)
+            })
+            .filter(|(_, body, thinking)| body.is_some() || thinking.is_some())
+            .collect();
+        for (id, body, thinking) in missing {
+            if let Some(body) = body {
+                let state = cx.new(|cx| TextViewState::markdown(&body, cx));
+                self.bodies.insert(id, state);
+            }
+            if let Some(thinking) = thinking {
+                let state = cx.new(|cx| TextViewState::markdown(&thinking, cx));
+                self.thinking.insert(id, state);
+            }
+        }
+    }
+
+    /// A streamed delta extends the text, which the text state appends instead of
+    /// parsing the whole reply again.
+    fn update_texts(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let store = self.store(cx);
+        let Some(message) = store
+            .read(cx)
+            .transcript(self.thread_id)
+            .and_then(|transcript| transcript.messages.get(ix))
+            .cloned()
+        else {
+            return;
+        };
+        if let Some(body) = self.bodies.get(&message.id) {
+            body.update(cx, |state, cx| state.set_text(&message.content, cx));
+        }
+        if let (Some(thinking), Some(text)) = (self.thinking.get(&message.id), &message.thinking) {
+            thinking.update(cx, |state, cx| state.set_text(text, cx));
+        }
+    }
+
+    fn ensure_secret_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let secrets: Vec<protocol::Secret> = self
+            .store(cx)
+            .read(cx)
+            .pending_secrets(self.thread_id)
+            .into_iter()
+            .cloned()
+            .collect();
+        self.secret_inputs
+            .retain(|id, _| secrets.iter().any(|secret| secret.id == *id));
+        self.revealed
+            .retain(|id| secrets.iter().any(|secret| secret.id == *id));
+        for secret in secrets {
+            if self.secret_inputs.contains_key(&secret.id) {
+                continue;
+            }
+            let mut fields = Vec::new();
+            let mut subscriptions = Vec::new();
+            for field in &secret.fields {
+                let placeholder = field.placeholder.clone();
+                let input = cx.new(|cx| {
+                    let state = InputState::new(window, cx).masked(true);
+                    match placeholder {
+                        Some(placeholder) => state.placeholder(placeholder),
+                        None => state,
+                    }
+                });
+                // Save is enabled only once every field has a value
+                subscriptions.push(cx.subscribe(&input, |_, _, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        cx.notify();
+                    }
+                }));
+                fields.push((field.name.clone(), input));
+            }
+            self.secret_inputs.insert(
+                secret.id,
+                SecretInputs {
+                    fields,
+                    _subscriptions: subscriptions,
+                },
+            );
+        }
+    }
+
+    fn maybe_mark_read(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.marked_read || self.runner.read(cx).state() != ConnectionState::Connected {
+            return;
+        }
+        let store = self.store(cx);
+        let store = store.read(cx);
+        let Some(thread) = store.thread(self.thread_id) else {
+            return;
+        };
+        let unread = thread_status(thread, store.latest_turn(self.thread_id))
+            == ThreadStatus::Unread
+            || thread.read_at < Some(thread.last_message_at);
+        self.marked_read = true;
+        if unread {
+            send(
+                &self.runner,
+                UpdateThreadCmd::new(self.thread_id, ThreadAction::MarkRead),
+                window,
+                cx,
+            );
+        }
+    }
+
+    fn maybe_load_older(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (top, scrolled_up) = {
+            let scroller = self.scroller.read(cx);
+            (
+                scroller.logical_scroll_top().item_ix,
+                scroller.is_scrolled_up(),
+            )
+        };
+        if top != 0 {
+            self.older_armed = true;
+            return;
+        }
+        if !self.older_armed || !scrolled_up {
+            return;
+        }
+        let store = self.store(cx);
+        let ready = store
+            .read(cx)
+            .transcript(self.thread_id)
+            .is_some_and(|transcript| transcript.has_more && !transcript.loading_older);
+        if !ready {
+            return;
+        }
+        self.older_armed = false;
+        self.load_older(window, cx);
+    }
+
+    fn load_older(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let thread = self.thread_id;
+        let request = self
+            .runner
+            .update(cx, |runner, cx| runner.load_older(thread, cx));
+        window
+            .spawn(cx, async move |cx| {
+                if let Err(error) = request.await {
+                    cx.update(|window, cx| {
+                        window.push_notification(Notification::error(error.user_message()), cx)
+                    })
+                    .ok();
+                }
+            })
+            .detach();
+    }
+
+    fn toggle(&mut self, key: &str, ix: usize, cx: &mut Context<Self>) {
+        if !self.expanded.remove(key) {
+            self.expanded.insert(key.to_string());
+        }
+        self.scroller.update(cx, |scroller, cx| {
+            scroller.remeasure_items(ix..ix + 1, cx);
+        });
+        cx.notify();
+    }
+
+    fn remeasure_message(&mut self, message: MessageId, cx: &mut Context<Self>) {
+        if let Some(ix) = self.rows.iter().position(|id| *id == message) {
+            self.scroller.update(cx, |scroller, cx| {
+                scroller.remeasure_items(ix..ix + 1, cx);
+            });
+        }
+    }
+}
+
+/// Opens or closes the disclosure `key` inside row `ix`.
+pub(crate) fn toggle_listener(
+    view: &Entity<ThreadView>,
+    key: String,
+    ix: usize,
+) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+    let view = view.clone();
+    move |_, _, cx| view.update(cx, |view, cx| view.toggle(&key, ix, cx))
+}
+
+/// Runs the command in the background; a failure shows as an error notification.
+pub(crate) fn send<C: Command + 'static>(
+    runner: &Entity<Runner>,
+    command: C,
+    window: &mut Window,
+    cx: &mut App,
+) where
+    C::Response: Send + 'static,
+{
+    let request = runner.update(cx, |runner, cx| runner.send(command, cx));
+    window
+        .spawn(cx, async move |cx| {
+            if let Err(error) = request.await {
+                // the window may have closed while the command ran
+                cx.update(|window, cx| {
+                    window.push_notification(Notification::error(error.user_message()), cx)
+                })
+                .ok();
+            }
+        })
+        .detach();
+}
+
+fn page_one_loading(transcript: Option<&Transcript>) -> bool {
+    transcript.is_none_or(|transcript| transcript.messages.is_empty() && transcript.loading_older)
+}
+
+impl Render for ThreadView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let view = cx.entity();
+        let store = self.store(cx);
+        let store = store.read(cx);
+        let Some(thread) = store.thread(self.thread_id) else {
+            let text = if *store.connection() == ConnectionState::Connected {
+                "Thread not found."
+            } else {
+                "Loading..."
+            };
+            return v_flex()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .child(Label::new(text))
+                .into_any_element();
+        };
+        let messages = if page_one_loading(store.transcript(self.thread_id)) {
+            v_flex()
+                .flex_1()
+                .min_h_0()
+                .items_center()
+                .justify_center()
+                .child(Label::new("Loading..."))
+                .into_any_element()
+        } else {
+            let row_view = view.clone();
+            // An id the UI tests can scroll; the scroller itself registers none.
+            div()
+                .id("messages")
+                .test_support()
+                .flex_1()
+                .min_h_0()
+                .child(MessageScroller::new(
+                    "message-scroller",
+                    self.scroller.clone(),
+                    move |ix, _, cx| message_row::render(&row_view, ix, cx),
+                ))
+                .into_any_element()
+        };
+        let secrets = store
+            .pending_secrets(self.thread_id)
+            .into_iter()
+            .map(|secret| secret_card::render(self, &view, secret, cx))
+            .collect::<Vec<_>>();
+        let usage_limit = store
+            .latest_turn(self.thread_id)
+            .filter(|turn| turn.usage_limited)
+            .map(|turn| usage_limit_card::render(&self.runner, thread, turn));
+
+        v_flex()
+            .size_full()
+            .child(header::render(&self.runner, thread, store))
+            .child(messages)
+            .when(!secrets.is_empty() || usage_limit.is_some(), |column| {
+                column.child(
+                    v_flex()
+                        .gap_2()
+                        .px_4()
+                        .pb_4()
+                        .children(secrets)
+                        .children(usage_limit),
+                )
+            })
+            .into_any_element()
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use gpui_kit::base::test_support::texts;
+    use gpui_kit::component::theme::{Theme, ThemeMode};
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{AnyWindowHandle, ScrollDelta, SharedString, TestAppContext, Window, point, px};
+    use runner_client::test_support::{
+        FakeConnector, FakeDaemon, connect, sample, sample_value, sse_change,
+    };
+    use serde_json::json;
+    use std::sync::Arc;
+
+    pub(crate) struct Fixture {
+        pub daemon: Arc<FakeDaemon>,
+        pub runner: Entity<Runner>,
+        pub view: Entity<ThreadView>,
+        pub window: AnyWindowHandle,
+        pub thread: ThreadId,
+        pub stream: futures::channel::mpsc::UnboundedSender<String>,
+    }
+
+    pub(crate) fn open_thread(cx: &mut TestAppContext) -> Fixture {
+        open_thread_with(cx, sample_value("message-page.json"), |_| {})
+    }
+
+    /// The thread of message-page.json, unread (read_at before last_message_at), with `page` as
+    /// page one (answers queue per key, so page one is a parameter, not a later `respond`);
+    /// `script` adds daemon answers before the runner connects. The frozen page has
+    /// `has_more: true`, but two short messages never scroll, so no `before=` request
+    /// is sent unless a test scrolls.
+    pub(crate) fn open_thread_with(
+        cx: &mut TestAppContext,
+        page: serde_json::Value,
+        script: impl FnOnce(&FakeDaemon),
+    ) -> Fixture {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            thread_list::init(cx);
+            crate::init(cx);
+        });
+        let frozen: protocol::MessagePage = sample("message-page.json");
+        let thread = frozen.messages[0].thread_id;
+        let mut snapshot = sample_value("snapshot.json");
+        let mut row = snapshot["threads"][0].clone();
+        row["id"] = json!(thread.0.to_string());
+        row["read_at"] = json!("2026-12-01T00:00:00Z");
+        row["last_message_at"] = json!("2026-12-02T00:00:00Z");
+        snapshot["threads"] = json!([row]);
+        let daemon = FakeDaemon::paired_with(snapshot);
+        daemon.respond(
+            &format!("GET /api/threads/{}/messages", thread.0),
+            200,
+            page,
+        );
+        daemon.respond(
+            &format!("PATCH /api/threads/{}", thread.0),
+            204,
+            serde_json::Value::Null,
+        );
+        script(&daemon);
+        let stream = daemon.open_stream();
+        let runner = connect(
+            &daemon,
+            FakeConnector::with(vec![Ok(4000)], vec!["p".into()]),
+            cx,
+        );
+        let (window, view) = cx.update(|cx| {
+            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                cx.new(|cx| ThreadView::new(runner.clone(), thread, window, cx))
+            })
+            .unwrap()
+        });
+        cx.run_until_parked();
+        Fixture {
+            daemon,
+            runner,
+            view,
+            window,
+            thread,
+            stream,
+        }
+    }
+
+    pub(crate) fn painted(window: &Window) -> Vec<String> {
+        texts(window).iter().map(|t| t.text().to_string()).collect()
+    }
+
+    /// The row of a frozen `change-<entity>.json` sample.
+    pub(crate) fn row<T: serde::de::DeserializeOwned>(name: &str) -> T {
+        serde_json::from_value(sample_value(name)["row"]["row"].clone()).unwrap()
+    }
+
+    /// An upsert change for any row, with the change-log key `Entity::id()` gives it.
+    pub(crate) fn upsert(sequence: i64, row: protocol::Entity) -> protocol::Change {
+        protocol::Change {
+            sequence,
+            op: protocol::ChangeOp::Upsert,
+            entity: row.kind(),
+            entity_id: row.id(),
+            row: Some(row),
+            occurred_at: protocol::Timestamp::now(),
+        }
+    }
+
+    pub(crate) fn push(
+        fixture: &Fixture,
+        sequence: i64,
+        row: protocol::Entity,
+        cx: &mut TestAppContext,
+    ) {
+        fixture
+            .stream
+            .unbounded_send(sse_change(&upsert(sequence, row)))
+            .unwrap();
+        cx.run_until_parked();
+    }
+
+    /// The PATCH bodies sent for this thread, oldest first (the first is the mark-read on open).
+    pub(crate) fn thread_patches(fixture: &Fixture) -> Vec<protocol::ThreadAction> {
+        fixture
+            .daemon
+            .requests()
+            .into_iter()
+            .filter(|r| r.0 == format!("PATCH /api/threads/{}", fixture.thread.0))
+            .map(|r| {
+                serde_json::from_slice::<protocol::UpdateThread>(&r.2)
+                    .unwrap()
+                    .action
+            })
+            .collect()
+    }
+
+    fn message_change(sequence: i64, message: &protocol::Message) -> protocol::Change {
+        protocol::Change {
+            sequence,
+            op: protocol::ChangeOp::Upsert,
+            entity: protocol::EntityKind::Message,
+            entity_id: message.id.0.to_string(),
+            row: Some(protocol::Entity::Message(message.clone())),
+            occurred_at: message.created_at,
+        }
+    }
+
+    fn tool_change(sequence: i64, event: &protocol::ToolEvent) -> protocol::Change {
+        protocol::Change {
+            sequence,
+            op: protocol::ChangeOp::Upsert,
+            entity: protocol::EntityKind::ToolEvent,
+            entity_id: event.id.0.to_string(),
+            row: Some(protocol::Entity::ToolEvent(event.clone())),
+            occurred_at: event.started_at,
+        }
+    }
+
+    #[gpui_kit::test]
+    fn opening_loads_messages_and_marks_read(cx: &mut TestAppContext) {
+        let fixture = open_thread(cx);
+        let page: protocol::MessagePage = sample("message-page.json");
+        let patch = fixture
+            .daemon
+            .requests()
+            .into_iter()
+            .find(|r| r.0 == format!("PATCH /api/threads/{}", fixture.thread.0))
+            .expect("mark read was sent");
+        let body: protocol::UpdateThread = serde_json::from_slice(&patch.2).unwrap();
+        assert_eq!(body.action, protocol::ThreadAction::MarkRead);
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.render_frame(cx);
+            let first_text = page
+                .messages
+                .iter()
+                .find(|m| !m.content.is_empty())
+                .unwrap()
+                .content
+                .lines()
+                .next()
+                .unwrap()
+                .to_string();
+            assert!(
+                painted(window).iter().any(|t| t.contains(&first_text)),
+                "{first_text}"
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_streamed_reply_shows_text_thinking_tool_steps_and_notices(cx: &mut TestAppContext) {
+        let fixture = open_thread(cx);
+        let page: protocol::MessagePage = sample("message-page.json");
+        let mut reply = page
+            .messages
+            .iter()
+            .find(|m| m.role == protocol::Role::Assistant)
+            .unwrap()
+            .clone();
+        reply.id = protocol::MessageId(ulid::Ulid::new());
+        reply.content = "Working on it".into();
+        reply.thinking = Some("Plan the change".into());
+        reply.streaming = true;
+        reply.events_truncated = true;
+        reply.error = Some("The runner restarted during this reply.".into());
+        let mut tool: protocol::ToolEvent =
+            match sample::<protocol::Change>("change-tool-event.json").row {
+                Some(protocol::Entity::ToolEvent(t)) => t,
+                _ => panic!(),
+            };
+        tool.id = protocol::ToolEventId(ulid::Ulid::new());
+        tool.message_id = reply.id;
+        tool.task_id = None;
+        tool.name = "commandExecution".into();
+        tool.preview = Some("cargo test".into());
+        tool.status = protocol::ToolStatus::Complete;
+        tool.output = Some("test result: ok".into());
+        tool.output_truncated = true;
+        tool.risk_flagged = true;
+        fixture
+            .stream
+            .unbounded_send(sse_change(&message_change(90_001, &reply)))
+            .unwrap();
+        fixture
+            .stream
+            .unbounded_send(sse_change(&tool_change(90_002, &tool)))
+            .unwrap();
+        cx.run_until_parked();
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.render_frame(cx);
+            let text = painted(window);
+            for expected in [
+                "Working on it",
+                "cargo test",
+                "Flagged",
+                "Some later steps were dropped to keep this reply within its size limit.",
+                "The runner restarted during this reply.",
+            ] {
+                assert!(
+                    text.iter().any(|t| t.contains(expected)),
+                    "{expected}: {text:?}"
+                );
+            }
+            assert!(
+                !text.iter().any(|t| t == "test result: ok"),
+                "tool output starts collapsed"
+            );
+            window.click(SharedString::from(format!("tool-{}", tool.id.0)), cx);
+            window.render_frame(cx);
+            let text = painted(window);
+            assert!(text.iter().any(|t| t.contains("test result: ok")));
+            assert!(text.iter().any(|t| t == "Output shortened to fit."));
+            assert!(
+                !text.iter().any(|t| t == "Plan the change"),
+                "thinking starts collapsed"
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn an_out_of_order_message_keeps_the_scroller_in_step(cx: &mut TestAppContext) {
+        let fixture = open_thread(cx);
+        let page: protocol::MessagePage = sample("message-page.json");
+        let last = page.messages.last().unwrap().clone();
+        let at = |offset: u64| {
+            let mut m = last.clone();
+            m.id =
+                protocol::MessageId(ulid::Ulid::from_parts(last.id.0.timestamp_ms() + offset, 0));
+            m.content = format!("message +{offset}");
+            m
+        };
+        fixture
+            .stream
+            .unbounded_send(sse_change(&message_change(90_051, &at(2))))
+            .unwrap();
+        // older id, arrives later
+        fixture
+            .stream
+            .unbounded_send(sse_change(&message_change(90_052, &at(1))))
+            .unwrap();
+        cx.run_until_parked();
+        fixture.view.read_with(cx, |view, cx| {
+            let transcript = view
+                .runner
+                .read(cx)
+                .store()
+                .read(cx)
+                .transcript(fixture.thread)
+                .unwrap()
+                .messages
+                .len();
+            assert_eq!(view.scroller.read(cx).item_count(), transcript);
+        });
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.render_frame(cx);
+            let text = painted(window);
+            let (one, two) = (
+                text.iter().position(|t| t == "message +1").unwrap(),
+                text.iter().position(|t| t == "message +2").unwrap(),
+            );
+            assert!(one < two, "rows paint in id order");
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn image_attachments_are_fetched_once_into_a_preview(cx: &mut TestAppContext) {
+        let page: protocol::MessagePage = sample("message-page.json");
+        let image = page
+            .attachments
+            .iter()
+            .find(|a| a.mime.starts_with("image/"))
+            .expect("sample page has an image attachment")
+            .clone();
+        let key = format!("GET /api/attachments/{}", image.id.0);
+        // Bytes are opaque here: the test checks the fetch and the stored preview, not image decoding.
+        let fixture = open_thread_with(cx, sample_value("message-page.json"), |daemon| {
+            daemon.respond_bytes(&key, 200, &image.mime, b"image bytes".to_vec())
+        });
+        fixture
+            .view
+            .read_with(cx, |view, _| assert!(view.has_preview(image.id)));
+
+        let mut user = page
+            .messages
+            .iter()
+            .find(|m| m.id == image.message_id.unwrap())
+            .unwrap()
+            .clone();
+        user.content.push_str(" (edited)");
+        fixture
+            .stream
+            .unbounded_send(sse_change(&message_change(90_100, &user)))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            fixture
+                .daemon
+                .requests()
+                .iter()
+                .filter(|r| r.0 == key)
+                .count(),
+            1,
+            "bytes are fetched once per attachment"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn subagent_cards_nest_their_tool_steps(cx: &mut TestAppContext) {
+        let fixture = open_thread(cx);
+        let page: protocol::MessagePage = sample("message-page.json");
+        let reply = page
+            .messages
+            .iter()
+            .find(|m| m.role == protocol::Role::Assistant)
+            .unwrap()
+            .clone();
+        let mut task: protocol::Task = row("change-task.json");
+        task.id = protocol::TaskId::new();
+        task.message_id = reply.id;
+        task.parent_task_id = None;
+        task.description = "Survey the crate".into();
+        task.status = protocol::TaskStatus::Completed;
+        let mut step: protocol::ToolEvent = row("change-tool-event.json");
+        step.id = protocol::ToolEventId::new();
+        step.message_id = reply.id;
+        step.task_id = Some(task.id);
+        step.name = "Read".into();
+        step.preview = None;
+        step.status = protocol::ToolStatus::Running;
+        push(&fixture, 90_201, protocol::Entity::Task(task.clone()), cx);
+        push(&fixture, 90_202, protocol::Entity::ToolEvent(step), cx);
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.render_frame(cx);
+            let text = painted(window);
+            assert!(text.iter().any(|t| t == "Survey the crate"), "{text:?}");
+            assert!(text.iter().any(|t| t == "Completed"));
+            assert!(
+                !text.iter().any(|t| t == "Tracking ended · Read"),
+                "nested steps start collapsed"
+            );
+            window.click(SharedString::from(format!("subagent-{}", task.id.0)), cx);
+            window.render_frame(cx);
+            assert!(
+                painted(window).iter().any(|t| t == "Tracking ended · Read"),
+                "a running step under a finished subagent"
+            );
+        })
+        .unwrap();
+    }
+
+    fn fixture_worktree() -> protocol::Worktree {
+        sample::<protocol::Snapshot>("snapshot.json").worktrees[0].clone()
+    }
+
+    #[gpui_kit::test]
+    fn header_shows_the_branch_and_a_failed_setup_with_retry(cx: &mut TestAppContext) {
+        let mut worktree = fixture_worktree();
+        let key = format!("POST /api/worktrees/{}/setup", worktree.id.0);
+        let fixture = open_thread_with(cx, sample_value("message-page.json"), |daemon| {
+            daemon.respond(&key, 204, serde_json::Value::Null)
+        });
+        worktree.setup_status = protocol::SetupStatus::Failed;
+        worktree.setup_error = Some("npm ci exited 1".into());
+        push(
+            &fixture,
+            90_301,
+            protocol::Entity::Worktree(worktree.clone()),
+            cx,
+        );
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.render_frame(cx);
+            let text = painted(window);
+            assert!(text.contains(&worktree.branch), "{text:?}");
+            assert!(text.iter().any(|t| t.contains("npm ci exited 1")));
+            window.click("retry-setup", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let (_, _, body) = fixture
+            .daemon
+            .requests()
+            .into_iter()
+            .find(|r| r.0 == key)
+            .expect("retry sent");
+        assert!(serde_json::from_slice::<protocol::CommandOnly>(&body).is_ok());
+    }
+
+    #[gpui_kit::test]
+    fn header_shows_runner_offline_and_creating_worktree(cx: &mut TestAppContext) {
+        let fixture = open_thread(cx);
+        let mut worktree = fixture_worktree();
+        worktree.setup_status = protocol::SetupStatus::Running;
+        push(&fixture, 90_311, protocol::Entity::Worktree(worktree), cx);
+        fixture.runner.update(cx, |r, cx| {
+            r.set_state_for_test(ConnectionState::Reconnecting { attempt: 1 }, cx)
+        });
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.render_frame(cx);
+            let text = painted(window);
+            assert!(text.iter().any(|t| t == "Runner offline"), "{text:?}");
+            assert!(text.iter().any(|t| t == "Creating worktree"));
+            assert!(window.try_find("retry-setup").is_none());
+        })
+        .unwrap();
+    }
+
+    fn fixture_secret() -> protocol::Secret {
+        sample::<protocol::Snapshot>("snapshot.json").pending_secrets[0].clone()
+    }
+
+    fn open_with_secret_routes(cx: &mut TestAppContext, secret: &protocol::Secret) -> Fixture {
+        let (answer, decline) = (
+            format!("POST /api/secrets/{}/answer", secret.id.0),
+            format!("POST /api/secrets/{}/decline", secret.id.0),
+        );
+        open_thread_with(cx, sample_value("message-page.json"), |daemon| {
+            daemon.respond(&answer, 204, serde_json::Value::Null);
+            daemon.respond(&decline, 204, serde_json::Value::Null);
+        })
+    }
+
+    #[gpui_kit::test]
+    fn a_secret_card_saves_its_fields(cx: &mut TestAppContext) {
+        let secret = fixture_secret();
+        let field = secret.fields[0].clone();
+        let host = secret
+            .url
+            .as_deref()
+            .unwrap()
+            .split('/')
+            .nth(2)
+            .unwrap()
+            .to_string();
+        let fixture = open_with_secret_routes(cx, &secret);
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.render_frame(cx);
+            let text = painted(window);
+            for expected in [
+                secret.label.as_str(),
+                secret.reason.as_str(),
+                field.label.as_str(),
+                &format!("Open {host}"),
+            ] {
+                assert!(text.iter().any(|t| t == expected), "{expected}: {text:?}");
+            }
+            let save = format!("secret-save-{}", secret.id.0);
+            assert_eq!(
+                window.find(save.clone()).disabled(),
+                Some(true),
+                "Save is disabled while a field is empty"
+            );
+            window.click(format!("secret-field-{}-{}", secret.id.0, field.name), cx);
+            window.input("sk_test_123", cx);
+            window.click(save, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let (_, _, body) = fixture
+            .daemon
+            .requests()
+            .into_iter()
+            .find(|r| r.0.ends_with("/answer"))
+            .expect("answer sent");
+        let body: protocol::AnswerSecret = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            body.values,
+            std::collections::BTreeMap::from([(field.name, "sk_test_123".to_string())])
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_secret_card_declines(cx: &mut TestAppContext) {
+        let secret = fixture_secret();
+        let fixture = open_with_secret_routes(cx, &secret);
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(format!("secret-decline-{}", secret.id.0), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let (_, _, body) = fixture
+            .daemon
+            .requests()
+            .into_iter()
+            .find(|r| r.0.ends_with("/decline"))
+            .expect("decline sent");
+        assert!(serde_json::from_slice::<protocol::CommandOnly>(&body).is_ok());
+    }
+
+    fn limited_turn(resets_at: Option<&str>) -> protocol::Turn {
+        let mut turn = sample::<protocol::Snapshot>("snapshot.json").turns[0].clone();
+        turn.status = protocol::TurnStatus::Failed;
+        turn.usage_limited = true;
+        turn.usage_resets_at = resets_at.map(|at| at.parse().unwrap());
+        turn
+    }
+
+    fn fixture_thread() -> protocol::Thread {
+        sample::<protocol::Snapshot>("snapshot.json").threads[0].clone()
+    }
+
+    #[gpui_kit::test]
+    fn the_usage_limit_card_offers_continue_then_cancel(cx: &mut TestAppContext) {
+        let fixture = open_thread(cx);
+        push(
+            &fixture,
+            90_401,
+            protocol::Entity::Turn(limited_turn(Some("2099-01-01T10:00:00Z"))),
+            cx,
+        );
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(painted(window).iter().any(|t| t == "Continue on reset"));
+            window.click("continue-on-reset", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            thread_patches(&fixture).last(),
+            Some(&protocol::ThreadAction::ContinueOnReset)
+        );
+
+        let mut thread = fixture_thread();
+        thread.continue_at = Some("2099-01-01T10:00:00Z".parse().unwrap());
+        push(
+            &fixture,
+            90_402,
+            protocol::Entity::Thread(thread.clone()),
+            cx,
+        );
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                painted(window)
+                    .iter()
+                    .any(|t| t.starts_with("Continues automatically at "))
+            );
+            window.click("cancel-continue", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            thread_patches(&fixture).last(),
+            Some(&protocol::ThreadAction::CancelContinue)
+        );
+
+        thread.continue_at = None;
+        push(&fixture, 90_403, protocol::Entity::Thread(thread), cx);
+        push(
+            &fixture,
+            90_404,
+            protocol::Entity::Turn(limited_turn(None)),
+            cx,
+        );
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                painted(window)
+                    .iter()
+                    .any(|t| t == "Waiting for the usage limit to reset.")
+            );
+        })
+        .unwrap();
+    }
+
+    /// A Codex usage limit ends the turn the same way, so the same card shows.
+    #[gpui_kit::test]
+    fn the_usage_limit_card_shows_for_codex_too(cx: &mut TestAppContext) {
+        let fixture = open_thread(cx);
+        let mut thread = fixture_thread();
+        thread.provider = protocol::Provider::Codex;
+        thread.model = protocol::catalog::models(protocol::Provider::Codex)[0]
+            .id
+            .to_string();
+        push(&fixture, 90_411, protocol::Entity::Thread(thread), cx);
+        push(
+            &fixture,
+            90_412,
+            protocol::Entity::Turn(limited_turn(Some("2099-01-01T10:00:00Z"))),
+            cx,
+        );
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(painted(window).iter().any(|t| t == "Continue on reset"));
+        })
+        .unwrap();
+    }
+
+    /// Page one: the frozen page with `has_more: true` and messages long enough to scroll.
+    fn tall_page() -> serde_json::Value {
+        let mut page = sample_value("message-page.json");
+        for message in page["messages"].as_array_mut().unwrap() {
+            message["content"] = json!("line\n\n".repeat(100));
+        }
+        page["has_more"] = json!(true);
+        page
+    }
+
+    /// Two messages older than page one's first, fresh ids, no checklist, `has_more: false`.
+    fn older_page(first: protocol::MessageId) -> serde_json::Value {
+        let mut page = sample_value("message-page.json");
+        let earlier = first.0.timestamp_ms() - 60_000;
+        for (n, message) in page["messages"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .enumerate()
+        {
+            message["id"] = json!(ulid::Ulid::from_parts(earlier + n as u64, 0).to_string());
+            message["content"] = json!(format!("older message {n}"));
+        }
+        for field in [
+            "tool_events",
+            "tasks",
+            "attachments",
+            "checklist_tasks",
+            "checklist_agent_runs",
+        ] {
+            page[field] = json!([]);
+        }
+        page["checklist"] = serde_json::Value::Null;
+        page["has_more"] = json!(false);
+        page
+    }
+
+    fn before_requests(fixture: &Fixture) -> usize {
+        fixture
+            .daemon
+            .requests()
+            .iter()
+            .filter(|r| r.0.contains("/messages?before="))
+            .count()
+    }
+
+    /// Two wheel events, as a flick sends several: rows the list hasn't laid out yet have no
+    /// height, so the first event stops at the first measured row, and the frame after it
+    /// measures the rows above.
+    fn scroll_to_top(fixture: &Fixture, cx: &mut TestAppContext) {
+        for _ in 0..2 {
+            cx.update_window(fixture.window, |_, window, cx| {
+                window.render_frame(cx);
+                window.scroll(
+                    "messages",
+                    ScrollDelta::Pixels(point(px(0.), px(100_000.))),
+                    cx,
+                );
+            })
+            .unwrap();
+            cx.run_until_parked();
+        }
+    }
+
+    #[gpui_kit::test]
+    fn opening_does_not_fetch_older_pages(cx: &mut TestAppContext) {
+        // `has_more: true`, two short messages: nothing to scroll
+        let fixture = open_thread(cx);
+        cx.update_window(fixture.window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(before_requests(&fixture), 0);
+    }
+
+    #[gpui_kit::test]
+    fn scrolling_to_the_top_loads_the_older_page_once(cx: &mut TestAppContext) {
+        let page: protocol::MessagePage = sample("message-page.json");
+        let first = page.messages[0].id;
+        let key = format!(
+            "GET /api/threads/{}/messages?before={}",
+            page.messages[0].thread_id.0, first.0
+        );
+        let fixture = open_thread_with(cx, tall_page(), |daemon| {
+            daemon.respond(&key, 200, older_page(first))
+        });
+        assert_eq!(
+            before_requests(&fixture),
+            0,
+            "nothing older is fetched before a scroll"
+        );
+        scroll_to_top(&fixture, cx);
+        assert_eq!(before_requests(&fixture), 1);
+        // the new rows go above the reader's place, so they show on the next scroll up
+        scroll_to_top(&fixture, cx);
+        assert_eq!(
+            before_requests(&fixture),
+            1,
+            "the last page has nothing older"
+        );
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                painted(window)
+                    .iter()
+                    .any(|t| t.contains("older message 0"))
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_failed_older_page_is_not_retried_until_the_next_scroll(cx: &mut TestAppContext) {
+        let page: protocol::MessagePage = sample("message-page.json");
+        let key = format!(
+            "GET /api/threads/{}/messages?before={}",
+            page.messages[0].thread_id.0, page.messages[0].id.0
+        );
+        let fixture = open_thread_with(cx, tall_page(), |daemon| {
+            daemon.respond(&key, 500, serde_json::Value::Null)
+        });
+        scroll_to_top(&fixture, cx);
+        cx.run_until_parked();
+        assert_eq!(before_requests(&fixture), 1, "a failure does not loop");
+    }
+
+    #[gpui_kit::test]
+    fn renders_in_light_and_dark(cx: &mut TestAppContext) {
+        let fixture = open_thread(cx);
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            cx.update_window(fixture.window, |_, window, cx| {
+                Theme::change(mode, None, cx);
+                window.render_frame(cx);
+                assert!(
+                    painted(window)
+                        .iter()
+                        .any(|t| t.contains("Fix the login redirect."))
+                );
+            })
+            .unwrap();
+        }
+    }
+}

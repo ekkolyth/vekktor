@@ -8747,6 +8747,7 @@ dependencies = [
  "serde",
  "tempfile",
  "thread_list",
+ "thread_view",
  "ulid",
 ]
 
@@ -9527,6 +9528,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad99c4c6d32803332c548b1af0540b357b3f5fc0be8f6c6bfe8b2e6ae784070"
 dependencies = [
  "cfg-if",
+]
+
+[[package]]
+name = "thread_view"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "gpui-kit",
+ "jiff 1.1.0",
+ "log",
+ "protocol",
+ "runner_client",
+ "serde",
+ "serde_json",
+ "thread_list",
+ "ulid",
 ]
 
 [[package]]
@@ -10311,6 +10328,7 @@ dependencies = [
  "shell",
  "tempfile",
  "thread_list",
+ "thread_view",
 ]
 
 [[package]]

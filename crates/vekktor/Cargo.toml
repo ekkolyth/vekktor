@@ -19,6 +19,7 @@ serde.workspace = true
 serde_json.workspace = true
 shell.workspace = true
 thread_list.workspace = true
+thread_view.workspace = true
 
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }

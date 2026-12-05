@@ -97,7 +97,14 @@ impl Connector for FakeConnector {
     }
 }
 
-type Answer = (u16, serde_json::Value, Option<(String, String)>);
+#[derive(Clone)]
+enum Body {
+    /// `Value::Null` is an empty body.
+    Json(serde_json::Value),
+    Bytes(Vec<u8>),
+}
+
+type Answer = (u16, Body, Option<(String, String)>);
 
 #[derive(Default)]
 struct Script {
@@ -131,7 +138,22 @@ impl FakeDaemon {
             .entry(key.to_string())
             .or_default()
             .queue
-            .push_back((status, body, None));
+            .push_back((status, Body::Json(body), None));
+    }
+
+    /// Like `respond`, with a raw body served as `content_type`.
+    pub fn respond_bytes(&self, key: &str, status: u16, content_type: &str, bytes: Vec<u8>) {
+        self.responses
+            .lock()
+            .unwrap()
+            .entry(key.to_string())
+            .or_default()
+            .queue
+            .push_back((
+                status,
+                Body::Bytes(bytes),
+                Some(("content-type".to_string(), content_type.to_string())),
+            ));
     }
 
     /// Answers the next request for `key` ahead of any `respond` answer, and is never
@@ -143,7 +165,7 @@ impl FakeDaemon {
             .entry(key.to_string())
             .or_default()
             .once
-            .push_back((status, body, None));
+            .push_back((status, Body::Json(body), None));
     }
 
     /// Answers every request whose key starts with `key_prefix` with `status`, `body`,
@@ -157,7 +179,11 @@ impl FakeDaemon {
     ) {
         self.prefixed.lock().unwrap().push((
             key_prefix.to_string(),
-            (status, body, Some((header.0.to_string(), header.1))),
+            (
+                status,
+                Body::Json(body),
+                Some((header.0.to_string(), header.1)),
+            ),
         ));
     }
 
@@ -255,10 +281,10 @@ fn answer_response((status, body, header): Answer) -> Response<AsyncBody> {
     if let Some((name, value)) = header {
         builder = builder.header(name, value);
     }
-    let body = if body.is_null() {
-        AsyncBody::empty()
-    } else {
-        AsyncBody::from(serde_json::to_vec(&body).unwrap())
+    let body = match body {
+        Body::Json(serde_json::Value::Null) => AsyncBody::empty(),
+        Body::Json(body) => AsyncBody::from(serde_json::to_vec(&body).unwrap()),
+        Body::Bytes(bytes) => AsyncBody::from(bytes),
     };
     builder.body(body).unwrap()
 }

@@ -11,6 +11,7 @@ members = [
     "crates/shell",
     "crates/test_stubs",
     "crates/thread_list",
+    "crates/thread_view",
     "crates/vekktor",
     "crates/vekktord",
     "crates/vktr",
@@ -56,6 +57,7 @@ syn = { version = "2", features = ["full"] }
 tempfile = "3.27"
 test_stubs = { path = "crates/test_stubs" }
 thread_list = { path = "crates/thread_list" }
+thread_view = { path = "crates/thread_view" }
 thiserror = "2"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "process", "rt", "sync", "time"] }
 tracing = "0.1"

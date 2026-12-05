@@ -14,6 +14,7 @@ use gpui_kit::{
 use runner_client::StoreEvent;
 use runner_client::runner_list::RunnerList;
 use thread_list::{OpenThread, ThreadList};
+use thread_view::ThreadView;
 use ulid::Ulid;
 
 use crate::{
@@ -94,9 +95,16 @@ impl Workspace {
             .update(cx, |list, cx| list.set_active(action.id, cx));
     }
 
-    fn open_thread(&mut self, action: &OpenThread, _: &mut Window, cx: &mut Context<Self>) {
+    fn open_thread(&mut self, action: &OpenThread, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(runner) = self.runners.read(cx).active() else {
+            return;
+        };
+        let thread_id = action.thread_id;
+        let view = cx.new(|cx| ThreadView::new(runner, thread_id, window, cx));
+        self.center = Center::Thread(view.into());
         self.thread_list
-            .update(cx, |list, cx| list.set_selected(Some(action.thread_id), cx));
+            .update(cx, |list, cx| list.set_selected(Some(thread_id), cx));
+        cx.notify();
     }
 
     fn open_runners(&mut self, _: &OpenRunners, window: &mut Window, cx: &mut Context<Self>) {
@@ -385,6 +393,24 @@ pub(crate) mod tests {
         .unwrap();
         cx.run_until_parked();
         assert!(shows_thread(cx, &workspace));
+    }
+
+    #[gpui_kit::test]
+    fn opening_a_thread_shows_it_in_the_center(cx: &mut TestAppContext) {
+        let (window, workspace, _dir) = open_workspace(cx, &["lab"]);
+        let thread_id = protocol::ThreadId(ulid::Ulid::new());
+        cx.update_window(window, |_, window, cx| {
+            window.dispatch_action(Box::new(thread_list::OpenThread { thread_id }), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(shows_thread(cx, &workspace));
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            // the runner never connects, so the thread isn't in its store yet
+            assert!(painted(window).iter().any(|t| t == "Loading..."));
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]

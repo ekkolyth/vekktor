@@ -17,8 +17,8 @@ use gpui_kit::{App, AppContext as _, AsyncApp, Context, Entity, Task, WeakEntity
 use http_client::http::{HeaderMap, Method, StatusCode};
 use http_client::{AsyncBody, HttpClient, Request};
 use protocol::{
-    CommandError, ErrorCode, PROTOCOL_HEADER, PROTOCOL_VERSION, Pair, Snapshot, StreamFrame,
-    ThreadId,
+    AttachmentId, CommandError, ErrorCode, PROTOCOL_HEADER, PROTOCOL_VERSION, Pair, Snapshot,
+    StreamFrame, ThreadId,
 };
 use serde::de::DeserializeOwned;
 use ulid::Ulid;
@@ -198,6 +198,27 @@ impl Runner {
         cx.background_spawn(async move { execute::<C::Response>(http.as_ref(), request?).await })
     }
 
+    /// The stored bytes of an attachment, as uploaded.
+    pub fn fetch_attachment(
+        &self,
+        id: AttachmentId,
+        cx: &mut App,
+    ) -> Task<Result<Vec<u8>, ClientError>> {
+        let (ConnectionState::Connected, Some(endpoint), Some(token)) =
+            (&self.state, &self.endpoint, &self.token)
+        else {
+            return Task::ready(Err(ClientError::Offline));
+        };
+        let request = raw_request(
+            Method::GET,
+            &format!("{}/attachments/{}", endpoint.base_url(), id.0),
+            Some(token),
+            AsyncBody::empty(),
+        );
+        let http = self.http.clone();
+        cx.background_spawn(async move { execute_bytes(http.as_ref(), request?).await })
+    }
+
     /// Loads a thread's first page, or the page before its oldest loaded message. Does
     /// nothing while a load is running or when there is nothing older; never retries on
     /// its own.
@@ -282,9 +303,18 @@ fn build_request<C: Command>(
             .map_err(|error| ClientError::Transport(error.into()))?
             .into()
     };
+    raw_request(C::METHOD, &format!("{base}{}", command.path()), token, body)
+}
+
+fn raw_request(
+    method: Method,
+    uri: &str,
+    token: Option<&str>,
+    body: AsyncBody,
+) -> Result<Request<AsyncBody>, ClientError> {
     let mut builder = Request::builder()
-        .method(C::METHOD)
-        .uri(format!("{base}{}", command.path()))
+        .method(method)
+        .uri(uri)
         .header("content-type", "application/json")
         .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string());
     if let Some(token) = token {
@@ -299,6 +329,20 @@ async fn execute<R: DeserializeOwned>(
     http: &dyn HttpClient,
     request: Request<AsyncBody>,
 ) -> Result<R, ClientError> {
+    let bytes = execute_bytes(http, request).await?;
+    // `204 No Content` decodes as JSON `null`, which every write response ignores.
+    let bytes = if bytes.is_empty() {
+        b"null".to_vec()
+    } else {
+        bytes
+    };
+    serde_json::from_slice(&bytes).map_err(|error| ClientError::Transport(error.into()))
+}
+
+async fn execute_bytes(
+    http: &dyn HttpClient,
+    request: Request<AsyncBody>,
+) -> Result<Vec<u8>, ClientError> {
     let response = http.send(request).await.map_err(ClientError::Transport)?;
     let status = response.status();
     let headers = response.headers().clone();
@@ -309,14 +353,7 @@ async fn execute<R: DeserializeOwned>(
         .await
         .map_err(|error| ClientError::Transport(error.into()))?;
     if status.is_success() {
-        // `204 No Content` decodes as JSON `null`, which every write response ignores.
-        let bytes = if bytes.is_empty() {
-            b"null".to_vec()
-        } else {
-            bytes
-        };
-        return serde_json::from_slice(&bytes)
-            .map_err(|error| ClientError::Transport(error.into()));
+        return Ok(bytes);
     }
     Err(error_from(status, &headers, &bytes))
 }
@@ -651,6 +688,47 @@ mod tests {
         )
         .unwrap();
         assert_eq!(pair.token, "pairing");
+    }
+
+    #[gpui_kit::test]
+    async fn fetch_attachment_returns_the_stored_bytes(cx: &mut TestAppContext) {
+        let daemon = FakeDaemon::paired_with(sample_value("snapshot.json"));
+        let _stream = daemon.open_stream();
+        let present = protocol::AttachmentId(Ulid::new());
+        let missing = protocol::AttachmentId(Ulid::new());
+        daemon.respond_bytes(
+            &format!("GET /api/attachments/{}", present.0),
+            200,
+            "image/png",
+            b"png bytes".to_vec(),
+        );
+        daemon.respond(
+            &format!("GET /api/attachments/{}", missing.0),
+            404,
+            sample_value("command-error.json"),
+        );
+        let runner = connect(
+            &daemon,
+            FakeConnector::with(vec![Ok(4000)], vec!["pairing".into()]),
+            cx,
+        );
+        let bytes = runner
+            .update(cx, |runner, cx| runner.fetch_attachment(present, cx))
+            .await
+            .unwrap();
+        assert_eq!(bytes, b"png bytes");
+        let session = sample::<protocol::PairResponse>("pair-response.json").session_token;
+        let (_, auth, _) = daemon
+            .requests()
+            .into_iter()
+            .find(|request| request.0.ends_with(&present.0.to_string()))
+            .unwrap();
+        assert_eq!(auth, Some(format!("Bearer {session}")));
+        let error = runner
+            .update(cx, |runner, cx| runner.fetch_attachment(missing, cx))
+            .await;
+        let expected: protocol::CommandError = sample("command-error.json");
+        assert!(matches!(error, Err(ClientError::Api(error)) if error == expected));
     }
 
     #[gpui_kit::test]

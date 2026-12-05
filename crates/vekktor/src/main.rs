@@ -43,6 +43,7 @@ fn init_app(client_file: PathBuf, cx: &mut App) {
     );
     shell::init(cx);
     thread_list::init(cx);
+    thread_view::init(cx);
     keymap::load(keymap::DEFAULT, cx).expect("the bundled keymap loads");
     cx.set_menus(vec![Menu {
         name: "Vekktor".into(),
