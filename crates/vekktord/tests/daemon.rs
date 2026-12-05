@@ -61,7 +61,7 @@ async fn run_migrates_then_supervises_and_restarts_dead_children(
     let processes = process::fake();
     let _queue = queue::fake();
 
-    // Faked children are never `running()` (PR/running.rs:104-109), so the supervisor finds both
+    // Faked children are never `running()`, so the supervisor finds both
     // dead on its first 100 ms check and keeps restarting them on the backoff (0.5 s, then 1 s, ...).
     // How many restarts fit in 2 s depends on scheduling, so only the order and the minimum are fixed.
     let code = app::daemon::run(

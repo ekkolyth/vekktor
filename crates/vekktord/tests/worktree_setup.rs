@@ -230,7 +230,7 @@ async fn a_worktree_being_removed_is_not_restored(_app: Application) -> laravel:
     let _workflows = workflow::fake();
     let project = project("/tmp/ekk", vec![], vec![]).await?;
     let mut worktree = db::transaction(async |_tx| worktrees::create(&project).await).await?;
-    // Task 6's removal state while git runs: marked removed, checkout path still recorded.
+    // The removal state while git runs: marked removed, checkout path still recorded.
     update!(worktree {
         setup_status: SetupStatus::Ready,
         path: Some("/tmp/ekk/EKK-T-being-removed".to_owned()),
@@ -477,7 +477,7 @@ async fn a_woken_run_on_a_recreated_checkout_runs_every_command_again(
         .with_step("command 1 attempt 1", CommandOutcome::Succeeded)
         .await;
     run.assert_waiting_for(worktrees::retry_token(worktree.id));
-    // The removal that Task 6 allows while setup is failed: the checkout is deleted.
+    // The removal allowed while setup is failed: the checkout is deleted.
     let path = worktrees::path_for(project.id, &worktree.folder);
     support::fixture_git(
         &repository,

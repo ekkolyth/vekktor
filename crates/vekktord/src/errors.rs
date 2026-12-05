@@ -63,23 +63,19 @@ impl ApiError {
     }
 }
 
-// EK:apps/web/convex/db/projects.ts:75-85 (requireProjectOwner)
+// The first five match the EkkoOS copy for the same refusal.
 impl NotFound for Project {
     const NOT_FOUND: &'static str = "Project not found";
 }
-// EK:apps/web/convex/db/code.ts:408-423
 impl NotFound for Worktree {
     const NOT_FOUND: &'static str = "Worktree not found.";
 }
-// EK:apps/web/convex/db/_helpers/codeThreads.ts:53-61
 impl NotFound for Thread {
     const NOT_FOUND: &'static str = "Thread not found.";
 }
-// EK:apps/web/convex/db/code.ts:1144-1154
 impl NotFound for QueuedMessage {
     const NOT_FOUND: &'static str = "That message was already sent or removed.";
 }
-// EK:apps/web/convex/db/codeSecrets.ts:200-211
 impl NotFound for Secret {
     const NOT_FOUND: &'static str = "Secret request not found.";
 }
@@ -90,12 +86,11 @@ impl NotFound for ProviderTask {
     const NOT_FOUND: &'static str = "That sign-in or update is no longer available.";
 }
 
-// COPY-PENDING: "Not found."
 pub const NOT_FOUND_FALLBACK: &str = "Not found.";
 
-/// Laravel's `ModelNotFound` names the model by `Model::META.name` (`DB/model/mod.rs:116`,
-/// `:155-157`, `:344-356`), so the message is looked up by that name. The list holds types, not
-/// strings: a renamed model still matches, and a type without `NotFound` doesn't compile.
+/// Laravel's `ModelNotFound` names the model by `Model::META.name`, so the message is looked up
+/// by that name. The list holds types, not strings: a renamed model still matches, and a type
+/// without `NotFound` doesn't compile.
 macro_rules! routed_models {
     ($($model:ty),+ $(,)?) => {
         pub fn not_found_message(model: &str) -> &'static str {

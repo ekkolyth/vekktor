@@ -3,7 +3,7 @@ use protocol::CommandId;
 
 /// Attempts for a write transaction that reads before it writes (`db::transaction_with_attempts`).
 /// `serve` and `queue:work` both write; SQLite fails a deferred transaction whose read snapshot
-/// went stale before its first write with `BUSY`, which Laravel retries (`DB/db/backend.rs:333-338`).
+/// went stale before its first write with `BUSY`, which Laravel retries.
 pub const WRITE_ATTEMPTS: u32 = 5;
 
 /// Runs `apply` once per `command_id`, in one transaction with the receipt. A replayed id

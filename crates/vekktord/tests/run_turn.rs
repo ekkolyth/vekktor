@@ -110,7 +110,7 @@ fn with_fake(app: &Application, fake: &Arc<FakeProvider>) {
     app.swap(ProviderFactory::new(fake.clone(), fake.clone()));
 }
 
-/// One scripted reply on Task 11's fake.
+/// One scripted reply on the fake provider.
 fn scripted(events: Vec<ProviderEvent>) -> Arc<FakeProvider> {
     let fake = FakeProvider::new(Provider::Claude);
     fake.script(events);

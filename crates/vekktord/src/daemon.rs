@@ -39,7 +39,7 @@ pub fn pick_port(home: &Path) -> std::io::Result<u16> {
     Ok(TcpListener::bind((HOST, 0))?.local_addr()?.port())
 }
 
-/// T3's restart policy: 0.5 s doubling to 10 s, reset once the child is ready.
+/// Restart delay: 0.5 s doubling to 10 s, reset once the child is ready.
 pub struct Backoff {
     attempt: u32,
 }
