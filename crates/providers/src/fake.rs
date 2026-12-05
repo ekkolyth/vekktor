@@ -16,6 +16,7 @@ enum Script {
         before: Vec<ProviderEvent>,
         after: Vec<ProviderEvent>,
     },
+    FromPrompt(Box<dyn FnOnce(&Prompt) -> Vec<ProviderEvent> + Send>),
 }
 
 #[derive(Default)]
@@ -58,6 +59,14 @@ impl FakeProvider {
         self.state()
             .scripts
             .push_back(Script::UntilInterrupt { before, after });
+    }
+
+    /// The events of the next `send`, built from its prompt, for events that carry ids the
+    /// daemon chooses per turn (a checklist update's writer).
+    pub fn script_from(&self, events: impl FnOnce(&Prompt) -> Vec<ProviderEvent> + Send + 'static) {
+        self.state()
+            .scripts
+            .push_back(Script::FromPrompt(Box::new(events)));
     }
 
     /// The next `open` fails with `message`.
@@ -134,7 +143,7 @@ impl Session for FakeSession {
         prompt: Prompt,
     ) -> BoxFuture<'_, anyhow::Result<BoxStream<'static, ProviderEvent>>> {
         let mut state = self.state();
-        state.sends.push(prompt);
+        state.sends.push(prompt.clone());
         let retire = std::mem::take(&mut state.retire);
         let script = state.scripts.pop_front();
         drop(state);
@@ -144,6 +153,7 @@ impl Session for FakeSession {
         let events = match script {
             None => stream::iter([ProviderEvent::Completed]).boxed(),
             Some(Script::Events(events)) => stream::iter(events).boxed(),
+            Some(Script::FromPrompt(events)) => stream::iter(events(&prompt)).boxed(),
             Some(Script::UntilInterrupt { before, after }) => {
                 let notify = Arc::new(Notify::new());
                 self.interrupt = Some(Arc::clone(&notify));

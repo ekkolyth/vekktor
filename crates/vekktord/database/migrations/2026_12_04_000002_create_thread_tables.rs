@@ -57,6 +57,7 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
             table.timestamp("completed_at").nullable();
             table.index(["thread_id", "created_at"]);
             table.index(["status"]);
+            table.index(["secret_capability_hash"]);
         })
         .await?;
     tx.schema()

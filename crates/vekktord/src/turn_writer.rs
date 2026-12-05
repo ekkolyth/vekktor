@@ -3,6 +3,7 @@ use laravel::model::{create, update};
 use laravel::str::Ulid;
 use laravel::time::{SignedDuration, Timestamp};
 use protocol::Entity;
+use protocol::checklist::{ChecklistChange, ChecklistTaskRecord};
 use providers::limits::{EventsBudget, cap_output};
 use providers::{ChecklistUpdate, ProviderEvent, TaskUpdate, ToolStart};
 
@@ -88,11 +89,14 @@ pub struct TurnWriter {
     checklist: Vec<ChecklistUpdate>,
     usage_limited: bool,
     usage_resets_at: Option<Timestamp>,
+    /// Every secret value seen during the turn. It only grows: archiving deletes the vault
+    /// while the turn may still be writing.
+    redactions: Vec<String>,
 }
 
 impl TurnWriter {
-    pub fn new(turn: &Turn, thread: &Thread, message: Message) -> Self {
-        Self {
+    pub fn new(turn: &Turn, thread: &Thread, message: Message) -> std::io::Result<Self> {
+        Ok(Self {
             turn_id: turn.id,
             thread_id: thread.id,
             stored_session_id: thread.provider_session_id.clone(),
@@ -109,7 +113,13 @@ impl TurnWriter {
             checklist: Vec::new(),
             usage_limited: false,
             usage_resets_at: None,
-        }
+            redactions: secrets::vault().redactions(thread.id)?,
+        })
+    }
+
+    /// `text` with every secret value seen so far cut out.
+    pub fn redact(&self, text: &str) -> String {
+        redact_values(text, &self.redactions)
     }
 
     /// Whether `flush` has anything to write.
@@ -154,8 +164,9 @@ impl TurnWriter {
                 dirty: true,
             }),
             ProviderEvent::ToolOutput { tool_id, output } => {
+                let progress = cap_output(&self.redact(&output)).0;
                 if let Some(tool) = self.tool(&tool_id) {
-                    tool.progress = Some(cap_output(&output).0);
+                    tool.progress = Some(progress);
                     tool.dirty = true;
                 }
             }
@@ -167,6 +178,7 @@ impl TurnWriter {
                 else {
                     return None;
                 };
+                let output = output.map(|output| self.redact(&output));
                 let (output, truncated) = match output {
                     Some(output) => {
                         let (capped, capped_cut) = cap_output(&output);
@@ -240,11 +252,12 @@ impl TurnWriter {
             return Ok(());
         }
         // reloaded every time: a value answered mid-turn must be cut from the rest of the reply
-        let redactions = secrets::vault().redactions(self.thread_id)?;
-        let writer = Redacted {
-            writer: self,
-            redactions: &redactions,
-        };
+        for value in secrets::vault().redactions(self.thread_id)? {
+            if !self.redactions.contains(&value) {
+                self.redactions.push(value);
+            }
+        }
+        let writer = Redacted { writer: self };
         db::transaction_with_attempts(WRITE_ATTEMPTS, async |_tx| writer.write().await).await?;
         self.message_dirty = false;
         self.session_id = None;
@@ -265,12 +278,11 @@ impl TurnWriter {
 /// A writer whose stored text has the thread's secret values cut out.
 struct Redacted<'a> {
     writer: &'a TurnWriter,
-    redactions: &'a [String],
 }
 
 impl Redacted<'_> {
     fn text(&self, text: &str) -> String {
-        redact_values(text, self.redactions)
+        self.writer.redact(text)
     }
 
     fn optional(&self, text: Option<&str>) -> Option<String> {
@@ -319,12 +331,32 @@ impl Redacted<'_> {
                 .await?;
                 changes::record(Entity::Turn((&turn).into())).await?;
             }
-            for update in self.writer.checklist.clone() {
-                // apply numbers the update and logs a refusal itself
-                checklist::apply(&turn, update).await?;
+            for update in &self.writer.checklist {
+                // apply numbers the update and logs a refusal itself; boxed because its future
+                // is too large for a test thread's stack nested this deep
+                Box::pin(checklist::apply(&turn, self.checklist(update))).await?;
             }
         }
         Ok(())
+    }
+
+    fn checklist(&self, update: &ChecklistUpdate) -> ChecklistUpdate {
+        let mut update = update.clone();
+        let tasks = match &mut update.change {
+            ChecklistChange::Tasks { tasks, .. } => tasks,
+            ChecklistChange::AssignWorker { initial_tasks, .. } => initial_tasks,
+            _ => return update,
+        };
+        for task in tasks.iter_mut() {
+            let ChecklistTaskRecord {
+                title,
+                status_explanation,
+                ..
+            } = task;
+            *title = self.text(title);
+            *status_explanation = self.optional(status_explanation.as_deref());
+        }
+        update
     }
 
     async fn write_task(&self, index: usize, slot: &TaskSlot) -> laravel::Result<()> {

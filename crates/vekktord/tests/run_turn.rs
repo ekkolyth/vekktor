@@ -6,10 +6,12 @@ use app::jobs::RunTurn;
 use app::models::{Message, Thread, ToolEvent, Turn, TurnStatus};
 use app::providers_runtime::ProviderFactory;
 use app::turn_writer::Coalescer;
+use codex_app_server::generated::servernotification::ServerNotification;
 use laravel::queue;
 use laravel::testing::prelude::*;
 use laravel::time::{SignedDuration, Timestamp};
 use protocol::{Provider, ThreadId, TurnId, WorktreeChoice};
+use providers::checklist::{codex::CodexChecklist, projection::Projection};
 use providers::fake::FakeProvider;
 use providers::{ProviderEvent, ToolStart};
 
@@ -730,27 +732,38 @@ async fn attachments_reach_the_prompt(app: Application) -> laravel::Result<()> {
 #[laravel::test(app = support::in_temp_home)]
 async fn secret_values_never_reach_stored_output(app: Application) -> laravel::Result<()> {
     let _queue = queue::fake();
-    let (thread, turn) = pending_chat("use the token").await?;
+    let (mut thread, turn) = pending_chat("use the token").await?;
+    // the checklist store takes updates only from the thread's own provider
+    laravel::model::update!(thread {
+        provider: app::models::Provider::Codex
+    })
+    .await?;
     let vault = app::secrets::Vault::new(laravel::config().app.base_path.clone());
     vault.write(
         thread.id,
         laravel::str::Ulid::new(),
         &std::collections::BTreeMap::from([("TOKEN".to_owned(), "ghp_live_value".to_owned())]),
     )?;
-    let fake = scripted(vec![
-        ProviderEvent::Text("it is ghp_live_value".into()),
-        ProviderEvent::ToolStarted(ToolStart {
-            tool_id: "t".into(),
-            name: "Bash".into(),
-            preview: Some("echo ghp_live_value".into()),
-            task_native_id: None,
-        }),
-        ProviderEvent::ToolCompleted {
-            tool_id: "t".into(),
-            output: Some("ghp_live_value".into()),
-        },
-        ProviderEvent::Completed,
-    ]);
+    let fake = FakeProvider::new(Provider::Claude);
+    let plan = plan("use ghp_live_value");
+    fake.script_from(move |prompt| {
+        let mut events = checklist_events(prompt, &plan);
+        events.extend([
+            ProviderEvent::Text("it is ghp_live_value".into()),
+            ProviderEvent::ToolStarted(ToolStart {
+                tool_id: "t".into(),
+                name: "Bash".into(),
+                preview: Some("echo ghp_live_value".into()),
+                task_native_id: None,
+            }),
+            ProviderEvent::ToolCompleted {
+                tool_id: "t".into(),
+                output: Some("ghp_live_value".into()),
+            },
+            ProviderEvent::Completed,
+        ]);
+        events
+    });
     with_fake(&app, &fake);
 
     app.job(RunTurn {
@@ -778,10 +791,19 @@ async fn secret_values_never_reach_stored_output(app: Application) -> laravel::R
         (tool.preview.as_deref(), tool.output.as_deref()),
         (Some("echo [redacted]"), Some("[redacted]"))
     );
+    let (_, tasks, _) = app::checklist::view(ThreadId(thread.id)).await?.unwrap();
+    assert_eq!(
+        tasks
+            .iter()
+            .map(|task| task.title.as_str())
+            .collect::<Vec<_>>(),
+        ["use [redacted]"]
+    );
     for (_, row) in support::changes("message")
         .await
         .into_iter()
         .chain(support::changes("tool_event").await)
+        .chain(support::changes("checklist_task").await)
     {
         assert!(
             !serde_json::to_string(&row)
@@ -789,6 +811,205 @@ async fn secret_values_never_reach_stored_output(app: Application) -> laravel::R
                 .contains("ghp_live_value")
         );
     }
+    Ok(())
+}
+
+#[laravel::test(app = support::in_temp_home)]
+async fn capped_tool_output_keeps_no_fragment_of_a_value(app: Application) -> laravel::Result<()> {
+    let _queue = queue::fake();
+    let (thread, turn) = pending_chat("use the token").await?;
+    let vault = app::secrets::Vault::new(laravel::config().app.base_path.clone());
+    vault.write(
+        thread.id,
+        laravel::str::Ulid::new(),
+        &std::collections::BTreeMap::from([("TOKEN".to_owned(), "ghp_live_value".to_owned())]),
+    )?;
+    // over the output cap, so the middle cut lands inside some copy of the value
+    let output = "ghp_live_value ".repeat(3000);
+    let fake = scripted(vec![
+        ProviderEvent::ToolStarted(ToolStart {
+            tool_id: "t".into(),
+            name: "Bash".into(),
+            preview: None,
+            task_native_id: None,
+        }),
+        ProviderEvent::ToolCompleted {
+            tool_id: "t".into(),
+            output: Some(output),
+        },
+        ProviderEvent::Completed,
+    ]);
+    with_fake(&app, &fake);
+
+    app.job(RunTurn {
+        turn_id: TurnId(turn.id),
+    })
+    .await
+    .assert_succeeded();
+
+    let tool = ToolEvent::query()
+        .filter(ToolEvent::message_id.eq(reply_of(turn.id).await?.id))
+        .first()
+        .await?
+        .unwrap();
+    let stored = tool.output.unwrap();
+    assert!(tool.output_truncated);
+    assert!(
+        stored
+            .split("\n… [truncated] …\n")
+            .flat_map(|side| side.split(' '))
+            .all(|word| "[redacted]".contains(word)),
+        "nothing but redactions, possibly cut, on either side of the cut"
+    );
+    Ok(())
+}
+
+/// A Codex plan with one task titled `title`.
+fn plan(title: &str) -> ServerNotification {
+    serde_json::from_value(serde_json::json!({
+        "method": "turn/plan/updated",
+        "params": {
+            "threadId": "native-1",
+            "turnId": "native-2",
+            "explanation": null,
+            "plan": [{"step": format!("{title} [[vktr:task=a]]"), "status": "pending"}],
+        }
+    }))
+    .unwrap()
+}
+
+/// The root attach and `plan`'s tasks, projected for the prompt's checklist writer.
+fn checklist_events(prompt: &providers::Prompt, plan: &ServerNotification) -> Vec<ProviderEvent> {
+    let turn = prompt.checklist.as_ref().expect("a checklist turn");
+    let mut checklist = CodexChecklist::new(Projection::new(turn, Provider::Codex));
+    checklist.begin_root(&turn.turn_id);
+    checklist.attach_root(&turn.turn_id, "native-1", "native-2");
+    checklist.accept(plan);
+    checklist
+        .take_updates()
+        .into_iter()
+        .map(ProviderEvent::Checklist)
+        .collect()
+}
+
+/// Holds the scripted stream open after `before` until the turn is interrupted, running
+/// `between` against the thread first, then plays `after`.
+async fn run_with_vault_change(
+    app: &Application,
+    turn_id: laravel::str::Ulid,
+    before: Vec<ProviderEvent>,
+    after: Vec<ProviderEvent>,
+    between: impl FnOnce() -> laravel::Result<()> + Send + 'static,
+) -> laravel::Result<()> {
+    let fake = FakeProvider::new(Provider::Claude);
+    fake.script_until_interrupt(before, after);
+    with_fake(app, &fake);
+    let change = laravel::task::spawn(async move {
+        // past the first write window, so `before` is flushed on its own
+        laravel::task::sleep(laravel::time::ToSpan::milliseconds(600)).await;
+        between()?;
+        let mut turn = Turn::find(turn_id).await?.unwrap();
+        laravel::model::update!(turn {
+            interrupt_requested: true
+        })
+        .await?;
+        Ok::<_, laravel::Error>(())
+    });
+    app.job(RunTurn {
+        turn_id: TurnId(turn_id),
+    })
+    .await
+    .assert_succeeded();
+    change.await??;
+    Ok(())
+}
+
+async fn reply_of(turn_id: laravel::str::Ulid) -> laravel::Result<Message> {
+    let turn = Turn::find(turn_id).await?.unwrap();
+    Ok(Message::find(turn.assistant_message_id.unwrap())
+        .await?
+        .unwrap())
+}
+
+#[laravel::test(app = support::in_temp_home)]
+async fn a_value_revoked_mid_turn_stays_redacted(app: Application) -> laravel::Result<()> {
+    let _queue = queue::fake();
+    let (thread, turn) = pending_chat("use the token").await?;
+    let vault = app::secrets::Vault::new(laravel::config().app.base_path.clone());
+    vault.write(
+        thread.id,
+        laravel::str::Ulid::new(),
+        &std::collections::BTreeMap::from([("TOKEN".to_owned(), "ghp_live_value".to_owned())]),
+    )?;
+    let thread_id = thread.id;
+
+    run_with_vault_change(
+        &app,
+        turn.id,
+        vec![ProviderEvent::Text("working".into())],
+        vec![
+            ProviderEvent::Text("it is ghp_live_value".into()),
+            ProviderEvent::Completed,
+        ],
+        move || Ok(vault.revoke(thread_id)?),
+    )
+    .await?;
+
+    assert_eq!(reply_of(turn.id).await?.content, "it is [redacted]");
+    for (_, row) in support::changes("message").await {
+        assert!(
+            !serde_json::to_string(&row)
+                .unwrap()
+                .contains("ghp_live_value")
+        );
+    }
+    Ok(())
+}
+
+#[laravel::test(app = support::in_temp_home)]
+async fn a_value_answered_mid_turn_is_redacted_from_later_writes(
+    app: Application,
+) -> laravel::Result<()> {
+    let _queue = queue::fake();
+    let (thread, turn) = pending_chat("use the token").await?;
+    let vault = app::secrets::Vault::new(laravel::config().app.base_path.clone());
+    let thread_id = thread.id;
+
+    run_with_vault_change(
+        &app,
+        turn.id,
+        vec![ProviderEvent::Text("working".into())],
+        vec![
+            ProviderEvent::Text("it is ghp_live_value".into()),
+            ProviderEvent::Completed,
+        ],
+        move || {
+            vault.write(
+                thread_id,
+                laravel::str::Ulid::new(),
+                &std::collections::BTreeMap::from([(
+                    "TOKEN".to_owned(),
+                    "ghp_live_value".to_owned(),
+                )]),
+            )?;
+            Ok(())
+        },
+    )
+    .await?;
+
+    let contents: Vec<String> = support::changes("message")
+        .await
+        .into_iter()
+        .filter_map(|(_, row)| match row {
+            Some(protocol::Entity::Message(message)) => Some(message.content),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        contents.iter().any(|content| content == "working"),
+        "the first flush lands before the vault is written: {contents:?}"
+    );
+    assert_eq!(reply_of(turn.id).await?.content, "it is [redacted]");
     Ok(())
 }
 

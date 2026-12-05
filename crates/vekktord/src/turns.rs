@@ -63,6 +63,13 @@ pub async fn run(turn_id: TurnId, factory: &ProviderFactory) -> laravel::Result<
             return threads::finish_turn(turn, failed(PROVIDER_FAILED)).await;
         }
     };
+    let mut writer = match TurnWriter::new(&turn, &thread, assistant_message) {
+        Ok(writer) => writer,
+        Err(error) => {
+            tracing::error!(turn_id = %turn.id, error = %error, "failed to read secret values");
+            return threads::finish_turn(turn, failed(PROVIDER_FAILED)).await;
+        }
+    };
     let writer_id = laravel::str::ulid().to_string();
     let (thread_key, turn_key) = (ThreadId(thread.id), TurnId(turn.id));
     let opened = db::transaction_with_attempts(WRITE_ATTEMPTS, async |_tx| {
@@ -77,7 +84,6 @@ pub async fn run(turn_id: TurnId, factory: &ProviderFactory) -> laravel::Result<
         }
     };
 
-    let mut writer = TurnWriter::new(&turn, &thread, assistant_message);
     let prompt = Prompt {
         text: user_message.content.clone() + &attachment_text,
         images,
@@ -117,7 +123,7 @@ pub async fn run(turn_id: TurnId, factory: &ProviderFactory) -> laravel::Result<
             usage_resets_at,
             usage_limited,
         } => TurnEnd::Failed {
-            error: redacted_error(thread.id, &error),
+            error: writer.redact(&error),
             usage_resets_at,
             usage_limited,
         },
@@ -465,17 +471,6 @@ pub async fn dispatch_pending(worktree_id: Ulid) -> laravel::Result<()> {
         }
     }
     Ok(())
-}
-
-/// A provider's error text may quote a secret value; unreadable values fall back to generic copy.
-fn redacted_error(thread_id: Ulid, error: &str) -> String {
-    match secrets::vault().redactions(thread_id) {
-        Ok(values) => crate::diagnostics::redact_values(error, &values),
-        Err(read) => {
-            tracing::error!(thread_id = %thread_id, error = %read, "failed to read secret values");
-            PROVIDER_FAILED.to_owned()
-        }
-    }
 }
 
 fn failed(message: &str) -> TurnEnd {
