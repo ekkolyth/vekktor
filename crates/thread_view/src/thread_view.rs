@@ -135,6 +135,8 @@ impl ThreadView {
                     scroller.remeasure_items(ix..ix + 1, cx);
                 });
             }
+            // a resumed stream sends no thread change, so a view opened offline loads page one here
+            StoreEvent::ConnectionChanged => self.refresh(window, cx),
             _ => {}
         }
     }
@@ -1055,6 +1057,65 @@ pub(crate) mod tests {
             assert!(text.iter().any(|t| t == "Runner offline"), "{text:?}");
             assert!(text.iter().any(|t| t == "Creating worktree"));
             assert!(window.try_find("retry-setup").is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn opening_while_reconnecting_loads_page_one_once_connected(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            thread_list::init(cx);
+            crate::init(cx);
+        });
+        let page: protocol::MessagePage = sample("message-page.json");
+        let thread = page.messages[0].thread_id;
+        let key = format!("GET /api/threads/{}/messages", thread.0);
+        let daemon = FakeDaemon::paired_with(thread_snapshot(thread));
+        daemon.respond(&key, 200, sample_value("message-page.json"));
+        daemon.respond(
+            &format!("PATCH /api/threads/{}", thread.0),
+            204,
+            serde_json::Value::Null,
+        );
+        let _stream = daemon.open_stream();
+        let runner = connect(
+            &daemon,
+            FakeConnector::with(vec![Ok(4000)], vec!["p".into()]),
+            cx,
+        );
+        runner.update(cx, |r, cx| {
+            r.set_state_for_test(ConnectionState::Reconnecting { attempt: 1 }, cx)
+        });
+        let (window, _view) = cx.update(|cx| {
+            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                cx.new(|cx| ThreadView::new(runner.clone(), thread, window, cx))
+            })
+            .unwrap()
+        });
+        cx.run_until_parked();
+        let page_requests = || daemon.requests().into_iter().filter(|r| r.0 == key).count();
+        assert_eq!(page_requests(), 0);
+
+        runner.update(cx, |r, cx| {
+            r.set_state_for_test(ConnectionState::Connected, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(page_requests(), 1);
+        let first_text = page
+            .messages
+            .iter()
+            .find(|m| !m.content.is_empty())
+            .unwrap()
+            .content
+            .lines()
+            .next()
+            .unwrap()
+            .to_string();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let text = painted(window);
+            assert!(text.iter().any(|t| t.contains(&first_text)), "{text:?}");
         })
         .unwrap();
     }
