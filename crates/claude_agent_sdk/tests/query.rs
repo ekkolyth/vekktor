@@ -30,7 +30,11 @@ fn options(turn: &str, interrupt: &str, report: &std::path::Path, extra: &[&str]
         max_buffer_size: 2 * 1024 * 1024,
         stderr: None,
         wrap: Some(Box::new(move |program: PathBuf, args: Vec<OsString>| {
-            (program, prefix.iter().cloned().chain(args).collect())
+            WrappedCli {
+                program,
+                args: prefix.iter().cloned().chain(args).collect(),
+                env_remove: Vec::new(),
+            }
         })),
     }
 }
@@ -257,8 +261,10 @@ async fn a_frame_over_the_limit_kills_the_cli() {
         big.clone().into_os_string(),
         format!("{DIR}/contracts/interrupt.jsonl").into(),
     ];
-    opts.wrap = Some(Box::new(move |p, a| {
-        (p, prefix.iter().cloned().chain(a).collect())
+    opts.wrap = Some(Box::new(move |program, args| WrappedCli {
+        program,
+        args: prefix.iter().cloned().chain(args).collect(),
+        env_remove: Vec::new(),
     }));
     let query = Query::start(opts).await.unwrap();
     query.send(UserMessage::text("go")).await.unwrap();
@@ -312,4 +318,37 @@ async fn close_ends_stdin_then_terminates() {
     query.close().await;
     // the stub exits on stdin EOF, so close returns well inside the 5 s grace
     assert!(started.elapsed() < std::time::Duration::from_secs(5));
+}
+
+#[tokio::test]
+async fn variables_the_wrap_removes_do_not_reach_the_cli() {
+    let report = tempfile::NamedTempFile::new().unwrap();
+    let mut opts = options(
+        "contracts/turn.jsonl",
+        "contracts/interrupt.jsonl",
+        report.path(),
+        &["--hang"],
+    );
+    opts.env = vec![("AGENT_KEY".into(), "leaked".into())];
+    let prefix: Vec<OsString> = [
+        format!("{DIR}/contracts/turn.jsonl"),
+        format!("{DIR}/contracts/interrupt.jsonl"),
+        "--echo-args".into(),
+        report.path().display().to_string(),
+        "--hang".into(),
+    ]
+    .into_iter()
+    .map(OsString::from)
+    .collect();
+    opts.wrap = Some(Box::new(move |program, args| WrappedCli {
+        program,
+        args: prefix.iter().cloned().chain(args).collect(),
+        env_remove: vec!["AGENT_KEY".into()],
+    }));
+    let query = Query::start(opts).await.unwrap();
+    query.close().await;
+    assert_eq!(
+        reports(report.path())[0]["env"]["agentKey"],
+        serde_json::Value::Null
+    );
 }

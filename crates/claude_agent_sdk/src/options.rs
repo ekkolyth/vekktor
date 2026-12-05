@@ -12,7 +12,7 @@ pub struct Options {
     pub can_use_tool: Option<CanUseTool>,
     pub env: Vec<(OsString, OsString)>,
     /// Rewrites the program and arguments just before the spawn, for example to run the CLI in a sandbox.
-    pub wrap: Option<Box<dyn Fn(PathBuf, Vec<OsString>) -> (PathBuf, Vec<OsString>) + Send + Sync>>,
+    pub wrap: Option<Box<dyn Fn(PathBuf, Vec<OsString>) -> WrappedCli + Send + Sync>>,
     pub permission_mode: Option<PermissionMode>,
     /// Asks the CLI to forward the text a subagent writes, not only its tool calls.
     pub forward_subagent_text: bool,
@@ -20,6 +20,14 @@ pub struct Options {
     pub max_buffer_size: usize,
     /// Called with each line the CLI writes to stderr. When unset, stderr is not piped.
     pub stderr: Option<Arc<dyn Fn(&str) + Send + Sync>>,
+}
+
+/// The command `wrap` returns: what to spawn, and the variables to remove from its environment.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct WrappedCli {
+    pub program: PathBuf,
+    pub args: Vec<OsString>,
+    pub env_remove: Vec<OsString>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

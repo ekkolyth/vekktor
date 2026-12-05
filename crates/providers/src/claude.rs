@@ -172,7 +172,11 @@ impl ClaudeSession {
                 if let Some(dir) = wrapped.temp_dir {
                     wrap_dirs.lock().expect("temp dirs lock").push(dir);
                 }
-                (wrapped.program, wrapped.args)
+                claude_agent_sdk::WrappedCli {
+                    program: wrapped.program,
+                    args: wrapped.args,
+                    env_remove: wrapped.env_remove,
+                }
             })),
             permission_mode: Some(PermissionMode::BypassPermissions),
             forward_subagent_text: true,

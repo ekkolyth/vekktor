@@ -1,5 +1,5 @@
 //! The `claude` child process: its command line, its environment and its bounded stdout reader.
-use crate::{Error, Options};
+use crate::{Error, Options, WrappedCli};
 use std::{ffi::OsString, process::Stdio};
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt as _},
@@ -43,9 +43,17 @@ pub(crate) struct Spawned {
 
 pub(crate) fn spawn(options: &Options) -> Result<Spawned, Error> {
     let args = build_args(options);
-    let (program, args) = match &options.wrap {
+    let WrappedCli {
+        program,
+        args,
+        env_remove,
+    } = match &options.wrap {
         Some(wrap) => wrap(options.cli_path.clone(), args),
-        None => (options.cli_path.clone(), args),
+        None => WrappedCli {
+            program: options.cli_path.clone(),
+            args,
+            env_remove: Vec::new(),
+        },
     };
     let mut command = Command::new(program);
     command
@@ -60,6 +68,9 @@ pub(crate) fn spawn(options: &Options) -> Result<Spawned, Error> {
         .stdout(Stdio::piped())
         .kill_on_drop(true)
         .process_group(0);
+    for name in env_remove {
+        command.env_remove(name);
+    }
     if options.stderr.is_some() {
         command.stderr(Stdio::piped());
     }
@@ -114,6 +125,24 @@ pub(crate) async fn read_line(
                 line.pop();
             }
             return Ok(Line::Complete);
+        }
+    }
+}
+
+/// Discards the rest of a line that [`read_line`] found too long, up to and including its `\n`.
+pub(crate) async fn skip_rest_of_line(
+    reader: &mut (impl AsyncBufRead + Unpin),
+) -> std::io::Result<()> {
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            return Ok(());
+        }
+        let newline = available.iter().position(|byte| *byte == b'\n');
+        let consumed = newline.map_or(available.len(), |position| position + 1);
+        reader.consume(consumed);
+        if newline.is_some() {
+            return Ok(());
         }
     }
 }

@@ -16,8 +16,8 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader},
-    process::{ChildStderr, ChildStdin, ChildStdout},
+    io::{AsyncRead, AsyncWriteExt as _, BufReader},
+    process::{ChildStdin, ChildStdout},
     sync::{Notify, oneshot, watch},
     task::{AbortHandle, JoinHandle},
     time::timeout,
@@ -25,6 +25,7 @@ use tokio::{
 
 const CLOSE_STEP: Duration = Duration::from_secs(5);
 const STDERR_DRAIN: Duration = Duration::from_secs(1);
+const MAX_STDERR_LINE_BYTES: usize = 16 * 1024;
 
 type Pending = Mutex<Option<HashMap<String, oneshot::Sender<Reply>>>>;
 type Messages = mpsc::UnboundedSender<Result<Message>>;
@@ -355,10 +356,23 @@ impl Drop for Query {
     }
 }
 
-async fn read_stderr(stderr: ChildStderr, callback: Arc<dyn Fn(&str) + Send + Sync>) {
-    let mut lines = BufReader::new(stderr).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
-        callback(&line);
+/// Hands each stderr line to `callback` until the stream ends. Bytes that aren't UTF-8 are
+/// replaced, and a line past the cap is cut there, so the pipe is always drained.
+async fn read_stderr(stderr: impl AsyncRead + Unpin, callback: Arc<dyn Fn(&str) + Send + Sync>) {
+    let mut reader = BufReader::new(stderr);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        match transport::read_line(&mut reader, &mut line, MAX_STDERR_LINE_BYTES).await {
+            Ok(Line::Complete) => {}
+            Ok(Line::TooLong) => {
+                if transport::skip_rest_of_line(&mut reader).await.is_err() {
+                    break;
+                }
+            }
+            Ok(Line::EndOfStream) | Err(_) => break,
+        }
+        callback(&String::from_utf8_lossy(&line));
     }
 }
 
@@ -395,6 +409,31 @@ mod tests {
     use std::{ffi::OsString, path::PathBuf};
 
     #[tokio::test]
+    async fn stderr_lines_survive_bad_bytes_and_long_lines() {
+        let mut input = b"ok\n\xff\xfebad\n".to_vec();
+        input.extend(vec![b'x'; MAX_STDERR_LINE_BYTES * 2]);
+        input.extend(b"\nafter\n");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        read_stderr(
+            input.as_slice(),
+            Arc::new(move |line: &str| sink.lock().unwrap().push(line.to_owned())),
+        )
+        .await;
+        let seen = seen.lock().unwrap();
+        assert_eq!(
+            seen.len(),
+            4,
+            "{:?}",
+            seen.iter().map(String::len).collect::<Vec<_>>()
+        );
+        assert_eq!(seen[0], "ok");
+        assert_eq!(seen[1], "\u{fffd}\u{fffd}bad");
+        assert!(seen[2].len() <= MAX_STDERR_LINE_BYTES && seen[2].starts_with('x'));
+        assert_eq!(seen[3], "after");
+    }
+
+    #[tokio::test]
     async fn drop_after_close_does_not_signal_the_group_again() {
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/contracts");
         let prefix: Vec<OsString> = vec![
@@ -417,7 +456,11 @@ mod tests {
             max_buffer_size: 2 * 1024 * 1024,
             stderr: None,
             wrap: Some(Box::new(move |program: PathBuf, args: Vec<OsString>| {
-                (program, prefix.iter().cloned().chain(args).collect())
+                crate::WrappedCli {
+                    program,
+                    args: prefix.iter().cloned().chain(args).collect(),
+                    env_remove: Vec::new(),
+                }
             })),
         };
         let query = Query::start(options).await.unwrap();

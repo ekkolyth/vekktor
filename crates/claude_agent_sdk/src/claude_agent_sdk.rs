@@ -13,7 +13,7 @@ pub use hooks::{
     CanUseTool, HookCallback, HookEvent, HookMatcher, PermissionResult, ToolPermissionContext,
 };
 pub use message::{Message, UserMessage};
-pub use options::{Options, PermissionMode};
+pub use options::{Options, PermissionMode, WrappedCli};
 pub use query::Query;
 
 #[derive(Debug, thiserror::Error)]
