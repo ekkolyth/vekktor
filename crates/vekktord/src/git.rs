@@ -50,6 +50,7 @@ pub fn user_cache_dirs() -> Vec<PathBuf> {
         user_home.join(".bun/install/cache"),
     ]
     .into_iter()
+    .map(|path| resolved(&path))
     .filter(|path| path.exists())
     .collect()
 }
