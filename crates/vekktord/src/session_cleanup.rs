@@ -116,18 +116,15 @@ fn remove_sidecar(folder: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Asks a short-lived, unsandboxed `codex app-server` to delete the thread. A thread Codex no
+/// Asks a short-lived, sandboxed `codex app-server` to delete the thread. A thread Codex no
 /// longer knows counts as deleted.
 pub async fn delete_codex_session(session_id: &str) -> anyhow::Result<()> {
     if !is_provider_session_id(session_id) {
         bail!("Invalid Codex session ID.");
     }
-    let command = sandbox::WrappedCommand {
-        program: crate::providers_runtime::codex_binary(&crate::git::runner_home()),
-        args: vec!["app-server".into()],
-        ..Default::default()
-    };
-    let client = CodexClient::spawn(&command, &user_home(), &[])?;
+    let client = crate::usage::spawn_codex(&crate::providers_runtime::codex_binary(
+        &crate::git::runner_home(),
+    ))?;
     let confirmed = laravel::task::timeout(
         CODEX_DELETE_TIMEOUT_SECONDS.seconds(),
         confirm_codex_delete(&client, session_id),

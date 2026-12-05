@@ -1,13 +1,12 @@
 use laravel::db;
 use laravel::model::update;
-use laravel::process::Process;
 use laravel::str::Ulid;
-use laravel::time::ToSpan;
 use protocol::Entity;
 
 use crate::changes;
 use crate::commands::WRITE_ATTEMPTS;
 use crate::models::Thread;
+use crate::provider_sandbox;
 use crate::threads::normalize_title;
 
 const TITLE_MODEL: &str = "claude-sonnet-5-5";
@@ -17,27 +16,28 @@ const TITLE_INSTRUCTIONS: &str = "Reply with only a short title, at most six wor
 
 /// `claude --print`'s title for the message, for either provider's thread. A failure is no title.
 pub async fn suggest(message: &str) -> Option<String> {
-    let result = Process::new([
-        "claude",
-        "--print",
-        "--model",
-        TITLE_MODEL,
-        "--output-format",
-        "text",
-        "--no-session-persistence",
-        "--strict-mcp-config",
-        "--system-prompt",
-        TITLE_INSTRUCTIONS,
-        "--tools",
-        "",
-        // ends the variadic --tools list, and keeps a message starting with - from reading as a flag
-        "--",
-        message,
-    ])
-    // away from any repository, so no project instructions load
-    .path(std::env::temp_dir())
-    .timeout(TITLE_TIMEOUT_SECONDS.seconds())
-    .run()
+    let result = provider_sandbox::run(
+        [
+            "claude",
+            "--print",
+            "--model",
+            TITLE_MODEL,
+            "--output-format",
+            "text",
+            "--no-session-persistence",
+            "--strict-mcp-config",
+            "--system-prompt",
+            TITLE_INSTRUCTIONS,
+            "--tools",
+            "",
+            // ends the variadic --tools list, and keeps a message starting with - from reading as a flag
+            "--",
+            message,
+        ],
+        // away from any repository, so no project instructions load
+        &std::env::temp_dir(),
+        TITLE_TIMEOUT_SECONDS,
+    )
     .await;
     let result = match result {
         Ok(result) => result,

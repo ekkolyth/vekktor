@@ -31,7 +31,7 @@ async fn thread(app: &Application) -> ThreadId {
 #[laravel::test]
 async fn the_first_turn_gets_a_generated_title(app: Application) -> laravel::Result<()> {
     let queue = laravel::queue::fake();
-    let processes = process::fake().with("claude --print *", "\"Fix flaky CI timeouts.\"\n");
+    let processes = process::fake().with("* claude --print *", "\"Fix flaky CI timeouts.\"\n");
     let id = thread(&app).await;
 
     // a faked queue records dispatch_sync too, so stop faking before running the job inline
@@ -45,25 +45,27 @@ async fn the_first_turn_gets_a_generated_title(app: Application) -> laravel::Res
     .dispatch_sync()
     .await?;
 
-    // assert_ran compares the quoted command string exactly; compare the argument list instead
+    // assert_ran compares the quoted command string exactly; compare the argument list instead.
+    // The call runs sandboxed, so the CLI and its arguments end the sandbox's own.
+    let claude = [
+        "claude",
+        "--print",
+        "--model",
+        "claude-sonnet-5-5",
+        "--output-format",
+        "text",
+        "--no-session-persistence",
+        "--strict-mcp-config",
+        "--system-prompt",
+        "Reply with only a short title, at most six words, for the coding request you are given. No quotes and no trailing punctuation.",
+        "--tools",
+        "",
+        "--",
+        "the flaky ci job keeps timing out on main",
+    ];
     processes.assert_ran_where(|process| {
-        process.program() == "claude"
-            && process.arguments()
-                == [
-                    "--print",
-                    "--model",
-                    "claude-sonnet-5-5",
-                    "--output-format",
-                    "text",
-                    "--no-session-persistence",
-                    "--strict-mcp-config",
-                    "--system-prompt",
-                    "Reply with only a short title, at most six words, for the coding request you are given. No quotes and no trailing punctuation.",
-                    "--tools",
-                    "",
-                    "--",
-                    "the flaky ci job keeps timing out on main",
-                ]
+        let arguments = process.arguments();
+        arguments.len() >= claude.len() && arguments[arguments.len() - claude.len()..] == claude
     });
     assert_eq!(
         Thread::find(id.0).await?.unwrap().title,
@@ -75,7 +77,7 @@ async fn the_first_turn_gets_a_generated_title(app: Application) -> laravel::Res
 #[laravel::test]
 async fn a_user_rename_wins(app: Application) -> laravel::Result<()> {
     let queue = laravel::queue::fake();
-    let _processes = process::fake().with("claude --print *", "Generated\n");
+    let _processes = process::fake().with("* claude --print *", "Generated\n");
     let token = support::token().await;
     let id = thread(&app).await;
     app.patch(&format!("/api/threads/{}", id.0))
@@ -106,7 +108,7 @@ async fn a_user_rename_wins(app: Application) -> laravel::Result<()> {
 async fn a_failed_title_run_leaves_the_title(app: Application) -> laravel::Result<()> {
     let queue = laravel::queue::fake();
     let _processes = process::fake().with(
-        "claude --print *",
+        "* claude --print *",
         process::result().output("Generated\n").exit_code(1),
     );
     let id = thread(&app).await;

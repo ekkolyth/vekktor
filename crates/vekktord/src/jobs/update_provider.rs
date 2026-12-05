@@ -13,7 +13,7 @@ use crate::config::services::Vktr;
 use crate::diagnostics;
 use crate::models::{Provider, ProviderStatus, ProviderTask, Thread, Turn, TurnStatus};
 use crate::providers_runtime::{self, ProviderFactory};
-use crate::{codex_install, git, provider_status, provider_tasks};
+use crate::{codex_install, git, provider_sandbox, provider_status, provider_tasks};
 
 const INSTALL_TIMEOUT_MINUTES: i64 = 10;
 const BUSY_CHECK: Duration = Duration::from_secs(5);
@@ -175,11 +175,10 @@ async fn arguments(provider: Provider) -> Option<Vec<String>> {
             }
         },
         Provider::Claude => {
-            let installed = Process::new(["claude", "--version"])
-                .timeout(4.seconds())
-                .run()
-                .await
-                .is_ok_and(|result| result.successful());
+            let installed =
+                provider_sandbox::run(["claude", "--version"], &std::env::temp_dir(), 4)
+                    .await
+                    .is_ok_and(|result| result.successful());
             Some(if installed {
                 words(&["provider", "update", "claude"])
             } else {

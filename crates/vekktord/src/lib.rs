@@ -19,6 +19,7 @@ pub mod listeners;
 pub mod mcp;
 pub mod models;
 pub mod projects;
+pub mod provider_sandbox;
 pub mod provider_status;
 pub mod provider_tasks;
 pub mod providers_runtime;

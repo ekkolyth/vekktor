@@ -4,7 +4,6 @@ use laravel::cache;
 use laravel::db::{self, Json};
 use laravel::http::client;
 use laravel::model::{create, update};
-use laravel::process::Process;
 use laravel::time::ToSpan;
 use protocol::cli::{parse_claude_version, parse_codex_version};
 use protocol::{Entity, Provider, Skill};
@@ -16,6 +15,7 @@ use crate::codex_install;
 use crate::commands::WRITE_ATTEMPTS;
 use crate::git;
 use crate::models::ProviderStatus;
+use crate::provider_sandbox;
 use crate::worktrees::stored_precision;
 
 const CLAUDE_RELEASES: &str = "https://downloads.claude.ai/claude-code-releases";
@@ -86,10 +86,11 @@ async fn probe_codex(user_home: &Path, runner_home: &Path) -> Probe {
     let binary = binary.into_os_string();
     let (version, login, latest) = futures::join!(
         run(user_home, [binary.clone(), "--version".into()]),
-        Process::new([binary.clone(), "login".into(), "status".into()])
-            .path(user_home)
-            .timeout(COMMAND_TIMEOUT_SECONDS.seconds())
-            .run(),
+        provider_sandbox::run(
+            [binary.clone(), "login".into(), "status".into()],
+            user_home,
+            COMMAND_TIMEOUT_SECONDS,
+        ),
         codex_install::latest(),
     );
     let login = login.ok().filter(|result| result.successful());
@@ -123,15 +124,12 @@ struct ClaudeAuth {
     email: Option<String>,
 }
 
-/// Stdout of a successful run; a missing program, a timeout, or a failure is `None`.
+/// Stdout of a successful sandboxed run; a missing program, a timeout, or a failure is `None`.
 async fn run<S: Into<std::ffi::OsString>>(
     cwd: &Path,
     command: impl IntoIterator<Item = S>,
 ) -> Option<String> {
-    let result = Process::new(command)
-        .path(cwd)
-        .timeout(COMMAND_TIMEOUT_SECONDS.seconds())
-        .run()
+    let result = provider_sandbox::run(command, cwd, COMMAND_TIMEOUT_SECONDS)
         .await
         .ok()?;
     result.successful().then(|| result.output().into_owned())

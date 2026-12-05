@@ -14,10 +14,11 @@ use protocol::cli::{CodexActive, CodexInstallComplete, CodexLayout};
 
 #[laravel::test]
 async fn refresh_records_sign_in_version_and_latest(_app: Application) -> laravel::Result<()> {
+    // the probes run sandboxed, so the program is the sandbox and the CLI comes later
     let _processes = process::fake()
-        .with("claude --version", "2.1.30 (Claude Code)\n")
+        .with("* claude --version", "2.1.30 (Claude Code)\n")
         .with(
-            "claude auth status --json",
+            "* claude auth status --json",
             r#"{"loggedIn":true,"email":"ekko@example.com"}"#,
         )
         .with("* --version", "codex-cli 0.166.0\n")

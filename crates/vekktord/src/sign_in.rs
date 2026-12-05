@@ -1,4 +1,5 @@
-use std::path::Path;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -17,6 +18,7 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 use crate::diagnostics::{self, DIAGNOSTIC_LIMIT};
+use crate::provider_sandbox;
 use crate::provider_status;
 use crate::provider_tasks;
 use crate::usage;
@@ -34,13 +36,38 @@ const OUTPUT_KEEP_BYTES: usize = 64 * 1024;
 const MAX_CODE_LENGTH: usize = 2_048;
 const AUTH_LINK: &str = "https://claude.ai/oauth/authorize?";
 
-/// Drives `claude auth login --claudeai` in a pseudo-terminal: posts its authorize link, then
-/// types the code the user pastes.
+/// Drives a sandboxed `claude auth login --claudeai` in a pseudo-terminal: posts its authorize
+/// link, then types the code the user pastes.
 pub async fn claude(task_id: Ulid, bin: &Path) -> laravel::Result<()> {
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    let arguments: Vec<OsString> = script_arguments(bin).into_iter().map(Into::into).collect();
+    let wrapped = match provider_sandbox::wrap(Path::new("script"), &arguments, &home) {
+        Ok(wrapped) => wrapped,
+        Err(error) => {
+            tracing::warn!(error = %error, "failed to sandbox claude sign-in");
+            return fail(task_id, CLAUDE_SIGN_IN_FAILED).await;
+        }
+    };
+    let outcome = claude_flow(task_id, &wrapped, &home).await;
+    if let Some(dir) = wrapped.temp_dir {
+        tokio::fs::remove_dir_all(dir).await.ok();
+    }
+    outcome
+}
+
+async fn claude_flow(
+    task_id: Ulid,
+    wrapped: &sandbox::WrappedCommand,
+    home: &Path,
+) -> laravel::Result<()> {
     let started = Instant::now();
-    let mut command = tokio::process::Command::new("script");
+    let mut command = tokio::process::Command::new(&wrapped.program);
+    for name in &wrapped.env_remove {
+        command.env_remove(name);
+    }
     command
-        .args(script_arguments(bin))
+        .args(&wrapped.args)
+        .current_dir(home)
         .env("TERM", "xterm-256color")
         .env("COLUMNS", "400")
         .env("LINES", "60")

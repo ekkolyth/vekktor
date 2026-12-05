@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use claude_agent_sdk::{Options, Query};
 use codex_app_server::CodexClient;
@@ -16,6 +17,7 @@ use crate::codex_install;
 use crate::commands::WRITE_ATTEMPTS;
 use crate::git;
 use crate::models::ProviderStatus;
+use crate::provider_sandbox;
 use crate::worktrees::stored_precision;
 
 const SESSION_MINS: i64 = 5 * 60;
@@ -363,9 +365,19 @@ fn user_home() -> PathBuf {
 
 /// A bare session: no hooks, no MCP servers, no permission callback. It only reads usage.
 async fn read_claude() -> UsageRead {
+    let cwd = user_home();
+    let cli_path = PathBuf::from("claude");
+    // checked here, since the SDK's wrap callback can't report an error
+    if let Err(error) = provider_sandbox::wrap(&cli_path, &[], &cwd) {
+        tracing::warn!(error = %error, "failed to sandbox claude");
+        return UsageRead::ProbeFailed;
+    }
+    let temp_dirs = Arc::new(Mutex::new(Vec::new()));
+    let wrap_dirs = temp_dirs.clone();
+    let wrap_cwd = cwd.clone();
     let options = Options {
-        cli_path: PathBuf::from("claude"),
-        cwd: user_home(),
+        cli_path,
+        cwd,
         model: None,
         resume: None,
         append_system_prompt: None,
@@ -373,7 +385,14 @@ async fn read_claude() -> UsageRead {
         hooks: Vec::new(),
         can_use_tool: None,
         env: Vec::new(),
-        wrap: None,
+        wrap: Some(Box::new(move |program, args| {
+            let wrapped =
+                provider_sandbox::wrap(&program, &args, &wrap_cwd).expect("checked before start");
+            if let Some(dir) = wrapped.temp_dir {
+                wrap_dirs.lock().expect("temp dirs lock").push(dir);
+            }
+            (wrapped.program, wrapped.args)
+        })),
         permission_mode: None,
         forward_subagent_text: false,
         max_buffer_size: MAX_FRAME_BYTES,
@@ -386,6 +405,10 @@ async fn read_claude() -> UsageRead {
         response
     })
     .await;
+    let dirs = std::mem::take(&mut *temp_dirs.lock().expect("temp dirs lock"));
+    for dir in dirs {
+        tokio::fs::remove_dir_all(dir).await.ok();
+    }
     match read {
         Ok(Ok(response)) => claude_windows(&response),
         Ok(Err(error)) => {
@@ -434,14 +457,11 @@ async fn read_codex() -> UsageRead {
     }
 }
 
-/// An unsandboxed `codex app-server` in the user's home.
+/// A sandboxed `codex app-server` in the user's home.
 pub fn spawn_codex(binary: &Path) -> anyhow::Result<CodexClient> {
-    let command = sandbox::WrappedCommand {
-        program: binary.to_path_buf(),
-        args: vec!["app-server".into()],
-        ..Default::default()
-    };
-    CodexClient::spawn(&command, &user_home(), &[])
+    let home = user_home();
+    let command = provider_sandbox::wrap(binary, &["app-server".into()], &home)?;
+    CodexClient::spawn(&command, &home, &[])
 }
 
 pub async fn initialize_codex(client: &CodexClient) -> anyhow::Result<()> {

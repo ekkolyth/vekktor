@@ -350,11 +350,7 @@ pub fn policy(
     let user_home = git::resolved(&PathBuf::from(std::env::var_os("HOME").unwrap_or_default()));
     let mut writable = vec![cwd.to_path_buf()];
     writable.extend(git_common_dir.map(Path::to_path_buf));
-    writable.extend(
-        [".claude", ".claude.json", ".codex"]
-            .iter()
-            .map(|name| git::resolved(&user_home.join(name))),
-    );
+    writable.extend(crate::provider_sandbox::config_paths(&user_home));
     let thread = thread_id.to_string();
     sandbox::Policy {
         writable,

@@ -103,7 +103,8 @@ async fn claude_sign_in_reads_the_link_and_submits_the_code(
     let _queue = queue::fake();
     let _processes = laravel::process::fake();
     let _http = laravel::http::client::fake();
-    let bin = tempfile::tempdir()?;
+    // not under /tmp: the sign-in runs sandboxed, with a private /tmp
+    let bin = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
     let stub = bin.path().join("claude");
     std::fs::write(
         &stub,
@@ -156,7 +157,8 @@ async fn claude_sign_in_reads_the_link_and_submits_the_code(
 #[laravel::test]
 async fn a_rejected_claude_code_keeps_the_cli_error(_app: Application) -> laravel::Result<()> {
     let _queue = queue::fake();
-    let bin = tempfile::tempdir()?;
+    // not under /tmp: the sign-in runs sandboxed, with a private /tmp
+    let bin = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
     let stub = bin.path().join("claude");
     std::fs::write(
         &stub,
