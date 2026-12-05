@@ -43,7 +43,8 @@ fn policy(fixture: &Fixture) -> Policy {
         writable: vec![fixture.worktree.clone()],
         readable: vec![fixture.secrets_own.clone()],
         hidden: vec![fixture.home.clone()],
-        memory_max_bytes: Some(256 * 1024 * 1024),
+        // the cap needs a systemd user session; only memory_cap_holds depends on one
+        memory_max_bytes: None,
         allow_network: true,
     }
 }
