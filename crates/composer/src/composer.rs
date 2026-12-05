@@ -41,8 +41,9 @@ pub enum ComposerEvent {
     Stop,
 }
 
-/// The submitted text and attachment chips. A failed send rolls back on the daemon,
-/// so the staged attachment ids stay valid to send again.
+/// The submitted text and attachment chips. A send the daemon answers with an error rolls
+/// back there, so the staged attachment ids stay valid to send again. A transport failure
+/// after the daemon committed leaves them claimed, and the resend is refused as missing.
 #[derive(Clone, Debug)]
 pub struct Draft {
     content: String,
@@ -79,6 +80,9 @@ pub struct Composer {
     model_select: Entity<ModelSelect>,
     model: String,
     attachments: Vec<PendingAttachment>,
+    /// Files of `add_files` batches still being sized, so two quick batches can't pass the
+    /// limit together.
+    reserved: usize,
     next_key: u64,
     /// Numbers the names of pasted images.
     pasted: usize,
@@ -161,6 +165,7 @@ impl Composer {
             model_select,
             model,
             attachments: Vec::new(),
+            reserved: 0,
             next_key: 0,
             pasted: 0,
             running: false,

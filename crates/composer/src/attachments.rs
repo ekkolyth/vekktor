@@ -34,10 +34,12 @@ impl Composer {
     /// Refuses the whole batch over the 10-file limit and each file over 20 MiB, then
     /// uploads the rest.
     pub fn add_files(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.attachments.len() + paths.len() > MAX_ATTACHMENTS {
+        if self.attachments.len() + self.reserved + paths.len() > MAX_ATTACHMENTS {
             window.push_notification(Notification::error(TOO_MANY_ATTACHMENTS), cx);
             return;
         }
+        let batch = paths.len();
+        self.reserved += batch;
         let sizes = cx.background_spawn(async move {
             paths
                 .into_iter()
@@ -50,6 +52,7 @@ impl Composer {
         cx.spawn_in(window, async move |this, cx| {
             let files = sizes.await;
             this.update_in(cx, |this, window, cx| {
+                this.reserved -= batch;
                 for (path, size) in files {
                     match size {
                         Ok(size) if size > MAX_ATTACHMENT_BYTES => {
@@ -115,7 +118,7 @@ impl Composer {
                     consumed = true;
                 }
                 ClipboardEntry::Image(image) => {
-                    if self.attachments.len() >= MAX_ATTACHMENTS {
+                    if self.attachments.len() + self.reserved >= MAX_ATTACHMENTS {
                         window.push_notification(Notification::error(TOO_MANY_ATTACHMENTS), cx);
                     } else if image.bytes.len() as u64 > MAX_ATTACHMENT_BYTES {
                         window.push_notification(Notification::error(ATTACHMENT_TOO_LARGE), cx);
@@ -264,6 +267,77 @@ mod tests {
                 .iter()
                 .any(|r| r.0.starts_with("POST /api/attachments")),
             "nothing is uploaded"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn two_quick_batches_cannot_pass_the_limit_together(cx: &mut TestAppContext) {
+        let fixture = open_composer(cx, Some(protocol::Provider::Claude));
+        let dir = tempfile::tempdir().unwrap();
+        let batch = |prefix: &str| -> Vec<_> {
+            (0..6)
+                .map(|i| {
+                    let p = dir.path().join(format!("{prefix}{i}.txt"));
+                    std::fs::write(&p, b"x").unwrap();
+                    p
+                })
+                .collect()
+        };
+        let (first, second) = (batch("a"), batch("b"));
+        let attachment = runner_client::test_support::sample_value("change-attachment.json")["row"]
+            ["row"]
+            .clone();
+        let thread = fixture.composer.read_with(cx, |c, _| c.thread_id());
+        for i in 0..6 {
+            fixture.daemon.respond(
+                &format!("POST /api/attachments?thread_id={}&name=a{i}.txt", thread.0),
+                201,
+                attachment.clone(),
+            );
+        }
+        cx.update_window(fixture.window, |_, window, cx| {
+            fixture.composer.update(cx, |c, cx| {
+                c.add_files(first.clone(), window, cx);
+                c.add_files(second.clone(), window, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        fixture
+            .composer
+            .read_with(cx, |c, _| assert_eq!(c.attachment_count(), 6));
+        cx.update_window(fixture.window, |_, window, cx| {
+            assert_eq!(window.notifications(cx).len(), 1);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn pasted_images_upload_with_numbered_names(cx: &mut TestAppContext) {
+        let fixture = open_composer(cx, Some(protocol::Provider::Claude));
+        let image = gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Png, b"png".to_vec());
+        let item = gpui_kit::ClipboardItem::new_image(&image);
+        cx.update_window(fixture.window, |_, window, cx| {
+            fixture.composer.update(cx, |c, cx| {
+                assert!(c.paste(&item, window, cx));
+                assert!(c.paste(&item, window, cx));
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let thread = fixture.composer.read_with(cx, |c, _| c.thread_id());
+        let uploads: Vec<(String, Option<String>)> = fixture
+            .daemon
+            .content_types()
+            .into_iter()
+            .filter(|r| r.0.starts_with("POST /api/attachments"))
+            .collect();
+        assert_eq!(
+            uploads,
+            ["pasted-1.png", "pasted-2.png"].map(|name| (
+                format!("POST /api/attachments?thread_id={}&name={name}", thread.0),
+                Some("image/png".to_string())
+            ))
         );
     }
 

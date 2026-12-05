@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use gpui_kit::base::TestTextExt as _;
@@ -7,7 +7,7 @@ use gpui_kit::component::collapsible::Collapsible;
 use gpui_kit::component::label::Label;
 use gpui_kit::component::list::ListItem;
 use gpui_kit::component::tag::Tag;
-use gpui_kit::component::tree::{Tree, TreeItem, TreeState};
+use gpui_kit::component::tree::{Tree, TreeEvent, TreeItem, TreeState};
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render,
@@ -143,6 +143,8 @@ pub struct ChecklistPanel {
     thread_id: ThreadId,
     open: bool,
     tree: Entity<TreeState>,
+    /// Tasks the user collapsed; a rebuild on every streamed change would reopen them.
+    collapsed: HashSet<SharedString>,
     /// Task id → status, for the tree's rows.
     statuses: Rc<HashMap<SharedString, ChecklistTaskStatus>>,
     _subscriptions: Vec<Subscription>,
@@ -155,22 +157,29 @@ impl ChecklistPanel {
         cx: &mut Context<ChecklistPanel>,
     ) -> ChecklistPanel {
         let store = runner.read(cx).store();
-        let subscriptions =
-            vec![
-                cx.subscribe(&store, |this, _, event: &StoreEvent, cx| match event {
-                    StoreEvent::ThreadUpdated(thread) if *thread == this.thread_id => {
-                        this.rebuild(cx)
-                    }
-                    // the summary reads the connection
-                    StoreEvent::ConnectionChanged => cx.notify(),
-                    _ => {}
-                }),
-            ];
+        let tree = cx.new(|cx| TreeState::new(cx));
+        let subscriptions = vec![
+            cx.subscribe(&store, |this, _, event: &StoreEvent, cx| match event {
+                StoreEvent::ThreadUpdated(thread) if *thread == this.thread_id => this.rebuild(cx),
+                // the summary reads the connection
+                StoreEvent::ConnectionChanged => cx.notify(),
+                _ => {}
+            }),
+            cx.subscribe(&tree, |this, _, event: &TreeEvent, _| match event {
+                TreeEvent::Collapsed(id) => {
+                    this.collapsed.insert(id.clone());
+                }
+                TreeEvent::Expanded(id) => {
+                    this.collapsed.remove(id);
+                }
+            }),
+        ];
         let mut panel = ChecklistPanel {
             runner,
             thread_id,
             open: false,
-            tree: cx.new(|cx| TreeState::new(cx)),
+            tree,
+            collapsed: HashSet::new(),
             statuses: Rc::default(),
             _subscriptions: subscriptions,
         };
@@ -186,20 +195,24 @@ impl ChecklistPanel {
             .checklist_for(self.thread_id)
             .map(|(_, tasks, _)| tasks.into_iter().cloned().collect())
             .unwrap_or_default();
-        fn item(task: &ChecklistTask, tasks: &[ChecklistTask]) -> TreeItem {
+        fn item(
+            task: &ChecklistTask,
+            tasks: &[ChecklistTask],
+            collapsed: &HashSet<SharedString>,
+        ) -> TreeItem {
             TreeItem::new(task.id.clone(), task.title.clone())
-                .expanded(true)
+                .expanded(!collapsed.contains(task.id.as_str()))
                 .children(
                     tasks
                         .iter()
                         .filter(|child| child.parent_task_id.as_ref() == Some(&task.id))
-                        .map(|child| item(child, tasks)),
+                        .map(|child| item(child, tasks, collapsed)),
                 )
         }
         let roots: Vec<TreeItem> = tasks
             .iter()
             .filter(|task| task.parent_task_id.is_none())
-            .map(|task| item(task, &tasks))
+            .map(|task| item(task, &tasks, &self.collapsed))
             .collect();
         self.statuses = Rc::new(
             tasks
@@ -402,9 +415,9 @@ mod summary_tests {
 mod tests {
     use super::*;
     use crate::tests::{Harness, open_view, painted};
-    use gpui_kit::TestAppContext;
     use gpui_kit::component::theme::{Theme, ThemeMode};
-    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
+    use gpui_kit::{MouseButton, TestAppContext};
     use runner_client::test_support::sample_value;
     use serde_json::{Value, json};
 
@@ -536,6 +549,37 @@ mod tests {
             }
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_collapsed_task_stays_collapsed_through_store_updates(cx: &mut TestAppContext) {
+        let harness = sample_checklist(cx);
+        let rows = |cx: &mut TestAppContext| {
+            harness
+                .view
+                .read_with(cx, |panel, cx| visible_rows(panel.tree.read(cx)))
+        };
+        cx.update_window(harness.window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("checklist-toggle", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        assert_eq!(rows(cx), 3);
+        cx.update_window(harness.window, |_, window, cx| {
+            let row = window.find_by_label("Ask about the API").bounds().center();
+            window.pointer_down(row, MouseButton::Left, cx);
+            window.pointer_up(row, MouseButton::Left, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(rows(cx), 2, "the click hides the task's child");
+
+        let thread = harness.view.read_with(cx, |panel, _| panel.thread_id);
+        let store = harness.runner.read_with(cx, |runner, _| runner.store());
+        store.update(cx, |_, cx| cx.emit(StoreEvent::ThreadUpdated(thread)));
+        cx.run_until_parked();
+        assert_eq!(rows(cx), 2);
     }
 
     #[gpui_kit::test]
