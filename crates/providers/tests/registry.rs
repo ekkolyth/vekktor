@@ -129,6 +129,57 @@ async fn a_leased_or_retired_session_is_not_reused() {
 }
 
 #[tokio::test]
+async fn close_ends_a_stored_session_and_supersedes_a_leased_one() {
+    let fake = FakeProvider::new(protocol::Provider::Claude);
+    let registry = SessionRegistry::default();
+    let (stored, leased) = (protocol::ThreadId::new(), protocol::ThreadId::new());
+    drop(
+        registry
+            .session(stored, config("a"), fake.clone())
+            .await
+            .unwrap(),
+    );
+    registry.close(stored).await;
+    assert_eq!(fake.closed(), 1, "a stored session closes at once");
+
+    let held = registry
+        .session(leased, config("a"), fake.clone())
+        .await
+        .unwrap();
+    registry.close(leased).await;
+    assert_eq!(fake.closed(), 1, "the leased session runs on");
+    drop(held);
+    assert_eq!(fake.closed(), 2, "and closes when its lease ends");
+    drop(
+        registry
+            .session(leased, config("a"), fake.clone())
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        fake.opened().len(),
+        3,
+        "a closed thread opens a new session"
+    );
+}
+
+#[tokio::test]
+async fn close_all_ends_every_stored_session() {
+    let fake = FakeProvider::new(protocol::Provider::Claude);
+    let registry = SessionRegistry::default();
+    for _ in 0..2 {
+        drop(
+            registry
+                .session(protocol::ThreadId::new(), config("a"), fake.clone())
+                .await
+                .unwrap(),
+        );
+    }
+    registry.close_all().await;
+    assert_eq!(fake.closed(), 2);
+}
+
+#[tokio::test]
 async fn fake_provider_scripts_interrupts_and_open_failures() {
     let fake = FakeProvider::new(protocol::Provider::Codex);
     assert_eq!(fake.kind(), protocol::Provider::Codex);
