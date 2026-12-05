@@ -212,7 +212,12 @@ async fn apply_writes_and_delete_page_pages_through_the_rows(_app: Application) 
         }
         deleted += page;
     }
-    assert!(deleted >= 4, "header, two tasks, root run and its bindings");
+    assert_eq!(
+        deleted, 6,
+        "header, two tasks, the root run, its agent and its attempt"
+    );
+    let left = app::checklist::load(ThreadId(thread.id)).await.unwrap();
+    assert!(left.tasks.is_empty() && left.cursor.is_none());
     assert!(
         app::checklist::view(ThreadId(thread.id))
             .await
