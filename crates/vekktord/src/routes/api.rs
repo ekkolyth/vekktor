@@ -2,7 +2,7 @@ use laravel::auth::Authenticate;
 use laravel::routing::Router;
 
 use crate::auth::SessionGuard;
-use crate::http::handlers::{changes, pair, projects, snapshot, worktrees};
+use crate::http::handlers::{changes, pair, projects, queued, snapshot, threads, worktrees};
 use crate::http::middleware::check_protocol;
 
 pub fn routes(route: &mut Router) {
@@ -16,6 +16,13 @@ pub fn routes(route: &mut Router) {
         route.get("/projects/{project}/worktrees", worktrees::index);
         route.delete("/worktrees/{worktree}", worktrees::destroy);
         route.post("/worktrees/{worktree}/setup", worktrees::retry_setup);
+        route.post("/threads", threads::store);
+        route.get("/threads/{thread}/messages", threads::messages_page);
+        route.post("/threads/{thread}/messages", threads::messages);
+        route.post("/threads/{thread}/interrupt", threads::interrupt);
+        route.patch("/queued/{queued}", queued::update);
+        route.delete("/queued/{queued}", queued::destroy);
+        route.post("/queued/{queued}/send-now", queued::send_now);
     });
 
     route.fallback(async || laravel::abort(404));

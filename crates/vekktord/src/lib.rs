@@ -1,4 +1,5 @@
 mod app;
+pub mod attachments;
 pub mod auth;
 pub mod changes;
 pub mod checklist;
@@ -11,11 +12,15 @@ pub mod events;
 pub mod git;
 pub mod home;
 pub mod http;
+pub mod jobs;
 pub mod listeners;
 pub mod models;
 pub mod projects;
+pub mod queued;
 pub mod routes;
 pub mod testing;
+pub mod threads;
+pub mod turns;
 pub mod workflows;
 pub mod worktrees;
 

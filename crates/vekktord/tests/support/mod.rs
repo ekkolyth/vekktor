@@ -8,7 +8,8 @@ use laravel::Application;
 use laravel::db::{self, Json};
 use laravel::model::{create, update};
 use laravel::process::Process;
-use protocol::Entity;
+use laravel::testing::TestRequest;
+use protocol::{CommandId, Entity};
 use serde_json::Value;
 
 pub fn sample(file: &str) -> Value {
@@ -392,4 +393,27 @@ pub async fn changes(entity: &str) -> Vec<(String, Option<Entity>)> {
             (row.op, decoded)
         })
         .collect()
+}
+
+/// A bearer the `SessionGuard` accepts.
+pub async fn token() -> String {
+    app::testing::session_token().await.expect("session token")
+}
+
+pub fn command_id() -> CommandId {
+    CommandId(laravel::str::ulid())
+}
+
+/// The headers every client request carries: the session bearer and `x-vekktor-protocol`.
+pub trait Client {
+    fn client(self, token: &str) -> Self;
+}
+
+impl Client for TestRequest {
+    fn client(self, token: &str) -> Self {
+        self.token(token).header(
+            protocol::PROTOCOL_HEADER,
+            protocol::PROTOCOL_VERSION.to_string(),
+        )
+    }
 }

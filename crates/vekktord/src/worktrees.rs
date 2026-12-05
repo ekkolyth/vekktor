@@ -28,7 +28,7 @@ pub const DIRTY: &str = "Worktree contains modified or untracked files";
 pub const REFUSED: &str = "Git refused worktree removal";
 
 /// The database keeps microseconds; the change row must carry what a later read returns.
-fn stored_precision(timestamp: Timestamp) -> Timestamp {
+pub fn stored_precision(timestamp: Timestamp) -> Timestamp {
     Timestamp::from_microsecond(timestamp.as_microsecond()).unwrap_or(timestamp)
 }
 
