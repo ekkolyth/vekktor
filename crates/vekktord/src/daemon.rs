@@ -284,14 +284,15 @@ fn child(kind: Kind, name: &'static str, arguments: &[&str]) -> Child {
     }
 }
 
-/// The pid in the pid file, when that process is alive.
+/// The pid in the pid file, when that process is alive. Our own pid is stale: a restarted
+/// container can reuse the pid its previous run recorded.
 fn live_pid(home: &Path) -> Option<i32> {
     let pid = std::fs::read_to_string(pid_file(home))
         .ok()?
         .trim()
         .parse::<i32>()
         .ok()
-        .filter(|pid| *pid > 0)?;
+        .filter(|pid| *pid > 0 && u32::try_from(*pid).ok() != Some(std::process::id()))?;
     // SAFETY: signal 0 sends nothing; it only checks that the process exists.
     let alive = unsafe { libc::kill(pid, 0) } == 0
         || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);

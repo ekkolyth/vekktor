@@ -182,13 +182,35 @@ async fn a_live_pid_file_refuses_a_second_runner(_app: Application) -> laravel::
     let home = tempfile::tempdir()?;
     std::fs::write(
         app::daemon::pid_file(home.path()),
-        std::process::id().to_string(),
+        std::os::unix::process::parent_id().to_string(),
     )?;
     let _processes = process::fake();
     let _queue = queue::fake();
     assert_eq!(
         app::daemon::run(home.path(), Path::new(EXE), std::future::pending()).await?,
         1
+    );
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_pid_file_naming_this_process_is_stale(_app: Application) -> laravel::Result<()> {
+    // a restarted container can hand the runner the pid its previous run recorded
+    let home = tempfile::tempdir()?;
+    std::fs::write(
+        app::daemon::pid_file(home.path()),
+        std::process::id().to_string(),
+    )?;
+    let _processes = process::fake();
+    let _queue = queue::fake();
+    assert_eq!(
+        app::daemon::run(
+            home.path(),
+            Path::new(EXE),
+            laravel::task::sleep(1.seconds())
+        )
+        .await?,
+        0
     );
     Ok(())
 }
