@@ -12,6 +12,7 @@ name = "codex_replay_stub"
 path = "src/bin/codex_replay_stub.rs"
 
 [dependencies]
+libc.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]

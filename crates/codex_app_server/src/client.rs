@@ -49,8 +49,26 @@ struct Shared {
     pending: Pending,
     oversized_frame: AtomicBool,
     pid: AtomicU32,
+    /// The child's process group id. Set at spawn and never cleared, so the group can be killed
+    /// after the leader has exited and left descendants behind.
+    process_group: u32,
     kill: Notify,
     stderr_lines: Mutex<VecDeque<String>>,
+}
+
+impl Shared {
+    fn kill_process_group(&self) {
+        if self.process_group == 0 {
+            return;
+        }
+        // SAFETY: killpg only sends a signal. The group id is the child's pid because the child
+        // was spawned with process_group(0). Linux keeps that number reserved while any member of
+        // the group is alive, so it cannot name an unrelated group; once every member is gone the
+        // call fails with ESRCH, which is ignored.
+        unsafe {
+            libc::killpg(self.process_group as libc::pid_t, libc::SIGKILL);
+        }
+    }
 }
 
 pub struct CodexClient {
@@ -101,6 +119,7 @@ impl CodexClient {
             pending: Mutex::new(Some(HashMap::new())),
             oversized_frame: AtomicBool::new(false),
             pid: AtomicU32::new(child.id().unwrap_or(0)),
+            process_group: child.id().unwrap_or(0),
             kill: Notify::new(),
             stderr_lines: Mutex::new(VecDeque::new()),
         });
@@ -216,14 +235,7 @@ impl CodexClient {
 
     pub async fn shutdown(self) {
         self.lines.lock().expect("lines lock").take();
-        let pid = self.shared.pid.load(Ordering::SeqCst);
-        if pid != 0 {
-            // SAFETY: killpg only sends a signal. The group id is the child's pid because the child
-            // was spawned with process_group(0), and it is still unreaped, so the id is not reused.
-            unsafe {
-                libc::killpg(pid as libc::pid_t, libc::SIGKILL);
-            }
-        }
+        self.shared.kill_process_group();
         self.exit().await;
         self.remove_temp_dir();
     }
@@ -246,6 +258,7 @@ impl CodexClient {
 impl Drop for CodexClient {
     fn drop(&mut self) {
         self.shared.kill.notify_one();
+        self.shared.kill_process_group();
         self.remove_temp_dir();
     }
 }

@@ -132,3 +132,62 @@ async fn oversized_frame_is_reported() {
     );
     assert!(client.exit().await.oversized_frame);
 }
+
+async fn grandchild_is_running(pid: i32) -> bool {
+    // SAFETY: signal 0 only checks that the process exists.
+    if unsafe { libc::kill(pid, 0) } != 0 {
+        return false;
+    }
+    let state = tokio::process::Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .await
+        .unwrap();
+    !String::from_utf8_lossy(&state.stdout)
+        .trim()
+        .starts_with('Z')
+}
+
+/// Starts a client whose process exits at once and leaves a grandchild in its group.
+async fn client_with_orphaned_grandchild(dir: &std::path::Path) -> (CodexClient, i32) {
+    let pid_file = dir.join("grandchild.pid");
+    let client = CodexClient::spawn(
+        &stub(&["--grandchild-pid-file", pid_file.to_str().unwrap()]),
+        std::path::Path::new("."),
+        &[],
+    )
+    .unwrap();
+    client.exit().await;
+    let pid: i32 = std::fs::read_to_string(pid_file).unwrap().parse().unwrap();
+    assert!(
+        grandchild_is_running(pid).await,
+        "the grandchild outlives the leader"
+    );
+    (client, pid)
+}
+
+async fn wait_until_gone(pid: i32) {
+    for _ in 0..100 {
+        if !grandchild_is_running(pid).await {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("grandchild {pid} is still running");
+}
+
+#[tokio::test]
+async fn shutdown_kills_the_group_after_the_leader_exited() {
+    let dir = tempfile::tempdir().unwrap();
+    let (client, pid) = client_with_orphaned_grandchild(dir.path()).await;
+    client.shutdown().await;
+    wait_until_gone(pid).await;
+}
+
+#[tokio::test]
+async fn drop_kills_the_group_after_the_leader_exited() {
+    let dir = tempfile::tempdir().unwrap();
+    let (client, pid) = client_with_orphaned_grandchild(dir.path()).await;
+    drop(client);
+    wait_until_gone(pid).await;
+}

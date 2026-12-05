@@ -78,13 +78,40 @@ fn is_set(id: &Value) -> bool {
     !matches!(id, Value::Null | Value::Bool(false)) && id != ""
 }
 
+/// Forks a long-lived child that stays in this process group, records its pid, and exits without it.
+fn leave_grandchild_and_exit(pid_file: &str) -> ! {
+    // SAFETY: the stub is single-threaded here. The child only closes its standard streams, so it
+    // does not hold the parent's pipes open, then sleeps and exits without running destructors.
+    let grandchild = unsafe { libc::fork() };
+    assert!(grandchild >= 0, "fork grandchild");
+    if grandchild == 0 {
+        unsafe {
+            libc::close(0);
+            libc::close(1);
+            libc::close(2);
+            libc::sleep(300);
+            libc::_exit(0);
+        }
+    }
+    std::fs::write(pid_file, grandchild.to_string()).expect("write grandchild pid");
+    std::process::exit(0);
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let directory = PathBuf::from(
         args.next()
             .expect("usage: codex_replay_stub <directory> [flags]"),
     );
-    let args: Vec<String> = args.collect();
+    let mut args: Vec<String> = args.collect();
+    if let Some(index) = args.iter().position(|arg| arg == "--grandchild-pid-file") {
+        let pid_file = args
+            .get(index + 1)
+            .expect("--grandchild-pid-file needs a path")
+            .clone();
+        args.drain(index..=index + 1);
+        leave_grandchild_and_exit(&pid_file);
+    }
     let honor_exclude_turns = args.iter().any(|arg| arg == "--honor-exclude-turns");
     let exit_after_replay = args.iter().any(|arg| arg == "--exit-after-replay");
     let preserve_ids = args.iter().any(|arg| arg == "--preserve-ids");
