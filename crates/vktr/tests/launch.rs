@@ -46,8 +46,13 @@ fn launch_starts_then_adopts_then_stop_stops() {
     let second: LaunchOutput = last_json(&vktr(home.path(), &["launch", "--json"]));
     assert_eq!((second.port, second.adopted), (started.port, true));
 
-    let paired: PairingToken = last_json(&vktr(home.path(), &["pair", "--json"]));
-    assert_eq!(paired.token, "fake-pairing-token");
+    let paired = vktr(home.path(), &["pair", "--json"]);
+    let sample = include_str!("../../protocol/testdata/contracts/pairing-token.json");
+    assert_eq!(
+        last_json::<serde_json::Value>(&paired),
+        serde_json::from_str::<serde_json::Value>(sample).unwrap()
+    );
+    last_json::<PairingToken>(&paired);
 
     assert!(vktr(home.path(), &["stop"]).status.success());
     assert!(!home.path().join("vekktord.pid").exists());
@@ -214,4 +219,67 @@ fn a_pid_file_naming_another_process_is_not_stopped() {
         String::from_utf8_lossy(&status.stdout).trim(),
         "vekktord isn't running."
     );
+}
+
+fn recorded_pid(home: &Path) -> i32 {
+    std::fs::read_to_string(home.join("vekktord.pid"))
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+#[test]
+fn update_apply_restarts_a_running_daemon_on_the_staged_binary() {
+    let home = installed_home();
+    assert!(vktr(home.path(), &["launch", "--json"]).status.success());
+    let old_pid = recorded_pid(home.path());
+    std::fs::create_dir_all(home.path().join("staging")).unwrap();
+    std::fs::copy(
+        env!("CARGO_BIN_EXE_fake-vekktord"),
+        home.path().join("staging/vekktord"),
+    )
+    .unwrap();
+
+    let applied = vktr(home.path(), &["update", "--apply"]);
+    let new_pid = recorded_pid(home.path());
+    let new_running = vktr::process::alive(new_pid);
+    let installed = std::fs::symlink_metadata(home.path().join("bin/vekktord")).unwrap();
+    let relaunch = vktr(home.path(), &["launch", "--json"]);
+    vktr(home.path(), &["stop"]);
+
+    assert!(
+        applied.status.success(),
+        "{}",
+        String::from_utf8_lossy(&applied.stderr)
+    );
+    assert_ne!(new_pid, old_pid);
+    assert!(new_running);
+    assert!(installed.is_file(), "bin/vekktord is still the old symlink");
+    assert!(!home.path().join("staging/vekktord").exists());
+    assert!(last_json::<LaunchOutput>(&relaunch).adopted);
+}
+
+#[test]
+fn a_daemon_whose_binary_was_replaced_is_still_adopted() {
+    let home = tempfile::tempdir().unwrap();
+    let bin = home.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::copy(env!("CARGO_BIN_EXE_fake-vekktord"), bin.join("vekktord")).unwrap();
+    let started: LaunchOutput = last_json(&vktr(home.path(), &["launch", "--json"]));
+    let pid = recorded_pid(home.path());
+    // what `vktr install` does: a new file renamed over the running daemon's binary
+    std::fs::copy(
+        env!("CARGO_BIN_EXE_fake-vekktord"),
+        bin.join(".vekktord.new"),
+    )
+    .unwrap();
+    std::fs::rename(bin.join(".vekktord.new"), bin.join("vekktord")).unwrap();
+
+    let second = vktr(home.path(), &["launch", "--json"]);
+    let recorded = recorded_pid(home.path());
+    vktr(home.path(), &["stop"]);
+
+    let adopted: LaunchOutput = last_json(&second);
+    assert_eq!((adopted.port, adopted.adopted), (started.port, true));
+    assert_eq!(recorded, pid);
 }

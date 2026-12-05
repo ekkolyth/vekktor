@@ -1,5 +1,4 @@
-//! `launch`, `pair`, `status` and `stop`: adopt-or-start for `vekktord run`, the way T3's remote
-//! launch script does it, without the shell.
+//! `launch`, `pair`, `status` and `stop`: adopt a running `vekktord run`, or start one.
 
 use std::fmt;
 use std::fs::OpenOptions;

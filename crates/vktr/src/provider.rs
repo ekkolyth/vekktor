@@ -342,6 +342,42 @@ mod tests {
         assert!(finished.join("in-use").exists());
     }
 
+    fn archive(dir: &Path, name: &str, members: &[&str]) -> PathBuf {
+        let archive = dir.join(name);
+        let mut tar = Command::new("tar");
+        tar.arg("-P")
+            .arg("-czf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(dir.join("src"))
+            .args(members);
+        assert!(process::status(&mut tar).unwrap().success());
+        archive
+    }
+
+    #[test]
+    fn parent_symlink_and_hard_link_entries_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(src.join("bin")).unwrap();
+        std::fs::write(src.join("bin/codex"), "x").unwrap();
+        std::fs::write(dir.path().join("outside"), "x").unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", src.join("link")).unwrap();
+        std::fs::hard_link(src.join("bin/codex"), src.join("bin/linked")).unwrap();
+
+        assert!(check_entries(&archive(dir.path(), "plain.tgz", &["bin/codex"])).is_ok());
+        for (name, members) in [
+            ("parent.tgz", &["../outside"][..]),
+            ("symlink.tgz", &["link"]),
+            ("hard-link.tgz", &["bin/codex", "bin/linked"]),
+        ] {
+            assert!(
+                check_entries(&archive(dir.path(), name, members)).is_err(),
+                "{name} was accepted"
+            );
+        }
+    }
+
     #[test]
     fn a_crashed_install_is_replaced() {
         let home = tempfile::tempdir().unwrap();

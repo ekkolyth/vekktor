@@ -14,7 +14,10 @@ fn main() -> ExitCode {
     match arguments.as_slice() {
         ["--home", home, "run"] => run(PathBuf::from(home)),
         ["--home", _, "pair:create", "--json"] => {
-            println!(r#"{{"token":"fake-pairing-token","expires_at":"2026-12-04T10:05:00Z"}}"#);
+            println!(
+                "{}",
+                include_str!("../../../protocol/testdata/contracts/pairing-token.json").trim()
+            );
             ExitCode::SUCCESS
         }
         _ => ExitCode::from(2),
