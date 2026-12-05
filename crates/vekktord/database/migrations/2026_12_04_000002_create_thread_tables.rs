@@ -111,7 +111,8 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
     tx.schema()
         .create("attachments", |table| {
             table.ulid("id").primary();
-            table.foreign_ulid("thread_id").constrained().cascade_on_delete();
+            // no foreign key: uploads are staged before their thread exists
+            table.ulid("thread_id");
             table.foreign_ulid("message_id").nullable().constrained().cascade_on_delete();
             table.foreign_ulid("queued_message_id").nullable().constrained().cascade_on_delete();
             table.string("name");

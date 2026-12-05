@@ -3,7 +3,7 @@ use laravel::http::{IntoResponse, Json};
 use laravel::model::{Model, ModelNotFound};
 use protocol::{CommandError, ErrorCode};
 
-use crate::models::{Project, QueuedMessage, Secret, Thread, Worktree};
+use crate::models::{Attachment, Project, QueuedMessage, Secret, Thread, Worktree};
 
 #[derive(Debug, thiserror::Error, Status)]
 pub enum ApiError {
@@ -83,6 +83,9 @@ impl NotFound for QueuedMessage {
 impl NotFound for Secret {
     const NOT_FOUND: &'static str = "Secret request not found.";
 }
+impl NotFound for Attachment {
+    const NOT_FOUND: &'static str = "That file isn't available.";
+}
 
 // COPY-PENDING: "Not found."
 pub const NOT_FOUND_FALLBACK: &str = "Not found.";
@@ -105,7 +108,7 @@ macro_rules! routed_models {
 
 // Every model a route binds. Binding a new model means implementing `NotFound` for it and
 // adding it here.
-routed_models!(Project, Worktree, Thread, QueuedMessage, Secret);
+routed_models!(Project, Worktree, Thread, QueuedMessage, Secret, Attachment);
 
 pub fn register(errors: &mut Errors) {
     errors.render(|error: &ApiError, _request, status| {

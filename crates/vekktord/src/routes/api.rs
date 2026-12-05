@@ -1,8 +1,11 @@
 use laravel::auth::Authenticate;
+use laravel::http::middleware::LimitBody;
 use laravel::routing::Router;
 
 use crate::auth::SessionGuard;
-use crate::http::handlers::{changes, pair, projects, queued, snapshot, threads, worktrees};
+use crate::http::handlers::{
+    attachments, changes, pair, projects, queued, snapshot, threads, worktrees,
+};
 use crate::http::middleware::check_protocol;
 
 pub fn routes(route: &mut Router) {
@@ -25,6 +28,11 @@ pub fn routes(route: &mut Router) {
         route.patch("/queued/{queued}", queued::update);
         route.delete("/queued/{queued}", queued::destroy);
         route.post("/queued/{queued}/send-now", queued::send_now);
+        // a body read into memory is capped at 2 MB by default; files may be up to 20 MiB
+        route
+            .post("/attachments", attachments::store)
+            .middleware(LimitBody::megabytes(21));
+        route.get("/attachments/{attachment}", attachments::show);
     });
 
     route.fallback(async || laravel::abort(404));

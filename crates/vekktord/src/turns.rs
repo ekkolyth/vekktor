@@ -11,6 +11,7 @@ use protocol::{Entity, ThreadId, TurnId};
 use providers::checklist::instructions::checklist_instructions;
 use providers::{ChecklistTurn, McpConfig, ProcessIdentity, Prompt, SessionConfig};
 
+use crate::attachments;
 use crate::changes;
 use crate::checklist;
 use crate::commands::WRITE_ATTEMPTS;
@@ -55,6 +56,13 @@ pub async fn run(turn_id: TurnId, factory: &ProviderFactory) -> laravel::Result<
         assistant_message,
         capability,
     } = claimed;
+    let (attachment_text, images, files) = match attachments::prompt_parts(user_message.id).await {
+        Ok(parts) => parts,
+        Err(error) => {
+            tracing::error!(turn_id = %turn.id, error = %error, "failed to load attachments");
+            return threads::finish_turn(turn, failed(PROVIDER_FAILED)).await;
+        }
+    };
     let writer_id = laravel::str::ulid().to_string();
     let (thread_key, turn_key) = (ThreadId(thread.id), TurnId(turn.id));
     let opened = db::transaction_with_attempts(WRITE_ATTEMPTS, async |_tx| {
@@ -71,9 +79,9 @@ pub async fn run(turn_id: TurnId, factory: &ProviderFactory) -> laravel::Result<
 
     let mut writer = TurnWriter::new(&turn, &thread, assistant_message);
     let prompt = Prompt {
-        text: user_message.content.clone(),
-        images: Vec::new(),
-        files: Vec::new(),
+        text: user_message.content.clone() + &attachment_text,
+        images,
+        files,
         checklist: Some(ChecklistTurn {
             turn_id: turn.id.to_string(),
             writer_id: writer_id.clone(),

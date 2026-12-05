@@ -667,3 +667,62 @@ async fn a_subagent_tool_links_to_its_task_and_output_is_capped(
     assert!(tool.output.unwrap().len() <= providers::limits::MAX_OUTPUT_BYTES);
     Ok(())
 }
+
+#[laravel::test(app = support::in_temp_home)]
+async fn attachments_reach_the_prompt(app: Application) -> laravel::Result<()> {
+    let _queue = queue::fake();
+    let fake = scripted(vec![ProviderEvent::Completed]);
+    with_fake(&app, &fake);
+    let thread = ThreadId(laravel::str::Ulid::new());
+    let image =
+        app::attachments::store(thread.0, "shot.png", "image/png", &[0x89, b'P', b'N', b'G'])
+            .await
+            .expect("store");
+    let doc = app::attachments::store(thread.0, "spec.md", "text/markdown", b"# spec")
+        .await
+        .expect("store");
+    app::threads::create(protocol::CreateThread {
+        command_id: support::command_id(),
+        id: thread,
+        project_id: None,
+        worktree: WorktreeChoice::New,
+        provider: Provider::Claude,
+        model: "claude-sonnet-5-5".into(),
+        content: "look".into(),
+        attachment_ids: vec![
+            protocol::AttachmentId(image.id),
+            protocol::AttachmentId(doc.id),
+        ],
+    })
+    .await
+    .expect("create");
+    let turn = Turn::query()
+        .filter(Turn::thread_id.eq(thread.0))
+        .first()
+        .await?
+        .unwrap();
+
+    app.job(RunTurn {
+        turn_id: TurnId(turn.id),
+    })
+    .await
+    .assert_succeeded();
+
+    let prompt = &fake.sends()[0];
+    assert!(
+        prompt
+            .text
+            .starts_with("look\n\n[Attached file \"shot.png\" is saved at: ")
+    );
+    assert!(
+        prompt
+            .text
+            .contains("[Attached file \"spec.md\" is saved at: ")
+    );
+    assert_eq!(
+        prompt.images,
+        vec![std::path::PathBuf::from(&image.storage_path)]
+    );
+    assert_eq!(prompt.files.len(), 2);
+    Ok(())
+}
