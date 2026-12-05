@@ -14,10 +14,11 @@ pub fn remaining_percent(used: f64) -> u8 {
 
 /// Minutes round up, so a window never reads as resetting sooner than it does.
 pub fn format_duration(d: Duration) -> String {
-    let secs = d.as_secs_f64();
-    let days = (secs / DAY as f64).floor() as u64;
-    let hours = ((secs % DAY as f64) / HOUR as f64).floor() as u64;
-    let minutes = ((secs % HOUR as f64) / MINUTE as f64).ceil() as u64;
+    // round the whole span first, so a rounded-up minute carries into the hour and day
+    let total_minutes = d.as_millis().div_ceil(u128::from(MINUTE) * 1000) as u64;
+    let days = total_minutes / (DAY / MINUTE);
+    let hours = total_minutes % (DAY / MINUTE) / (HOUR / MINUTE);
+    let minutes = total_minutes % (HOUR / MINUTE);
     if days > 0 {
         format!("{days}d {hours}h")
     } else if hours > 0 {
@@ -126,6 +127,16 @@ mod tests {
             "minutes round up"
         );
         assert_eq!(format_duration(Duration::from_secs(59)), "1m");
+        // a minute rounded up carries into the hour and the day
+        assert_eq!(format_duration(Duration::from_secs(59 * 60 + 30)), "1h 0m");
+        assert_eq!(
+            format_duration(Duration::from_secs(3600 + 59 * 60 + 30)),
+            "2h 0m"
+        );
+        assert_eq!(
+            format_duration(Duration::from_secs(23 * 3600 + 59 * 60 + 30)),
+            "1d 0h"
+        );
         assert_eq!(format_resets_in(None, ts(0)), None);
         assert_eq!(
             format_resets_in(Some(ts(0)), ts(5)).as_deref(),
