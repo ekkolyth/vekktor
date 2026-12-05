@@ -378,3 +378,19 @@ impl UserMessage {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_host_only_session_state_frame_is_dropped() {
+        let frame = r#"{"type":"system","subtype":"session_state_changed","state":"idle","sdk_host_only":true}"#;
+        assert_eq!(parse_line(frame).unwrap(), None);
+        let shared = r#"{"type":"system","subtype":"session_state_changed","state":"idle"}"#;
+        assert_eq!(
+            parse_line(shared).unwrap(),
+            Some(Frame::Message(Message::System(SystemMessage::Other)))
+        );
+    }
+}

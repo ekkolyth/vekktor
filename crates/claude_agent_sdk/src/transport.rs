@@ -146,3 +146,45 @@ pub(crate) async fn skip_rest_of_line(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resume_and_mcp_config_reach_the_command_line() {
+        let options = Options {
+            cli_path: "claude".into(),
+            cwd: "/".into(),
+            model: None,
+            resume: Some("session-1".into()),
+            append_system_prompt: None,
+            mcp_config: Some(serde_json::json!({"mcpServers": {}})),
+            hooks: Vec::new(),
+            can_use_tool: None,
+            env: Vec::new(),
+            wrap: None,
+            permission_mode: None,
+            forward_subagent_text: false,
+            max_buffer_size: 1024,
+            stderr: None,
+        };
+        let args: Vec<String> = build_args(&options)
+            .into_iter()
+            .map(|arg| arg.into_string().unwrap())
+            .collect();
+        assert_eq!(
+            args,
+            [
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--resume=session-1",
+                "--mcp-config",
+                r#"{"mcpServers":{}}"#,
+                "--input-format",
+                "stream-json",
+            ]
+        );
+    }
+}

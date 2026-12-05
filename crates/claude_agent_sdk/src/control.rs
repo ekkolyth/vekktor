@@ -129,3 +129,23 @@ pub(crate) fn response_frame(request_id: &str, answer: Result<Value, String>) ->
     };
     json!({ "type": "control_response", "response": response })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn an_unknown_subtype_or_hook_id_gets_an_error_reply() {
+        let (callbacks, _) = Callbacks::new(Vec::new(), None);
+        assert_eq!(
+            callbacks.answer(&json!({"subtype": "mcp_message"})).await,
+            Err("Unsupported control request subtype: mcp_message".to_owned())
+        );
+        assert_eq!(
+            callbacks
+                .answer(&json!({"subtype": "hook_callback", "callback_id": "hook_9"}))
+                .await,
+            Err("No hook callback found for ID: hook_9".to_owned())
+        );
+    }
+}

@@ -47,6 +47,24 @@ fn reports(path: &std::path::Path) -> Vec<serde_json::Value> {
         .collect()
 }
 
+/// Waits until the stub has recorded `count` control replies, so `close` cannot cut a reply off
+/// whatever order the runtime runs the handlers in.
+async fn wait_for_replies(path: &std::path::Path, count: usize) {
+    for _ in 0..250 {
+        let replies = std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|r| r["type"] == "control_response")
+            .count();
+        if replies >= count {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("the stub never received {count} control replies");
+}
+
 #[tokio::test]
 async fn initialize_then_turn_streams_typed_messages() {
     let report = tempfile::NamedTempFile::new().unwrap();
@@ -113,14 +131,34 @@ async fn interrupt_sends_a_control_request_and_the_interrupt_frames_follow() {
         "contracts/turn.jsonl",
         "contracts/interrupt.jsonl",
         report.path(),
-        &["--hang"],
+        &[],
     ))
     .await
     .unwrap();
+    let mut messages = query.messages();
     query.send(UserMessage::text("go")).await.unwrap();
+    while !matches!(messages.next().await, Some(Ok(Message::Result(_))) | None) {}
     query.interrupt().await.unwrap();
     let seen = reports(report.path());
     assert_eq!(seen.last().unwrap()["request"]["subtype"], "interrupt");
+
+    let expected: Vec<Message> =
+        std::fs::read_to_string(format!("{DIR}/contracts/interrupt.jsonl"))
+            .unwrap()
+            .lines()
+            .filter_map(|line| message::parse_line(line).unwrap())
+            .filter_map(|frame| frame.as_message().cloned())
+            .collect();
+    let mut after = Vec::new();
+    while let Some(message) = messages.next().await {
+        let message = message.unwrap();
+        let done = matches!(message, Message::Result(_));
+        after.push(message);
+        if done {
+            break;
+        }
+    }
+    assert_eq!(after, expected);
     query.close().await;
 }
 
@@ -149,6 +187,7 @@ async fn hook_callback_round_trip() {
     let query = Query::start(opts).await.unwrap();
     query.send(UserMessage::text("go")).await.unwrap();
     let _ = query.messages().take(1).collect::<Vec<_>>().await;
+    wait_for_replies(report.path(), 1).await;
     query.close().await;
     let seen = reports(report.path());
     assert_eq!(
@@ -192,6 +231,7 @@ async fn can_use_tool_allow_and_deny() {
     let query = Query::start(opts).await.unwrap();
     query.send(UserMessage::text("go")).await.unwrap();
     let _ = query.messages().take(1).collect::<Vec<_>>().await;
+    wait_for_replies(report.path(), 2).await;
     query.close().await;
     let seen = reports(report.path());
     let args: Vec<String> = serde_json::from_value(seen[0]["args"].clone()).unwrap();
@@ -201,13 +241,13 @@ async fn can_use_tool_allow_and_deny() {
         .filter(|r| r["type"] == "control_response")
         .map(|r| r["response"]["response"].clone())
         .collect();
-    assert_eq!(
-        replies[0],
-        serde_json::json!({"behavior": "allow", "updatedInput": {"command": "ls"}})
+    assert!(
+        replies
+            .contains(&serde_json::json!({"behavior": "allow", "updatedInput": {"command": "ls"}}))
     );
-    assert_eq!(
-        replies[1],
-        serde_json::json!({"behavior": "deny", "message": "no", "interrupt": true})
+    assert!(
+        replies
+            .contains(&serde_json::json!({"behavior": "deny", "message": "no", "interrupt": true}))
     );
 }
 
