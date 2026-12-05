@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/protocol",
+    "crates/sandbox",
     "crates/vekktord",
 ]
 
@@ -10,15 +11,18 @@ edition = "2024"
 publish = false
 
 [workspace.dependencies]
+anyhow = "1"
 futures = "0.3"
 hex = "0.4"
 jiff = { version = "1", features = ["serde"] }
 laravel-rust = { version = "0.2", features = ["database-sqlite"] }
 mimalloc = "0.1"
 protocol = { path = "crates/protocol" }
+sandbox = { path = "crates/sandbox" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
+tempfile = "3.27"
 thiserror = "2"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "time"] }
 tracing = "0.1"

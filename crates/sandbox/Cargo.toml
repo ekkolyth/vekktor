@@ -1,0 +1,20 @@
+[package]
+name = "sandbox"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+license = "MIT AND Apache-2.0"
+
+[lib]
+path = "src/sandbox.rs"
+
+[dependencies]
+anyhow.workspace = true
+ulid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "process", "rt"] }
+
+[lints]
+workspace = true
