@@ -389,7 +389,7 @@ async fn an_interrupt_request_stops_the_session(app: Application) -> laravel::Re
     let (_thread, turn) = pending_chat("go").await?;
     let id = turn.id;
     let flag = laravel::task::spawn(async move {
-        laravel::task::sleep(laravel::time::ToSpan::milliseconds(300)).await;
+        until_reply_reads(id, "working").await?;
         let mut turn = Turn::find(id).await?.unwrap();
         laravel::model::update!(turn {
             interrupt_requested: true
@@ -501,7 +501,8 @@ async fn a_running_turn_stores_its_process_group_until_it_ends(
     let (_thread, turn) = pending_chat("go").await?;
     let id = turn.id;
     let seen = laravel::task::spawn(async move {
-        laravel::task::sleep(laravel::time::ToSpan::milliseconds(300)).await;
+        until(|| async move { Ok(Turn::find(id).await?.unwrap().process_identity.is_some()) })
+            .await?;
         let mut turn = Turn::find(id).await?.unwrap();
         let seen = turn.process_identity.clone().map(|identity| identity.0);
         laravel::model::update!(turn {
@@ -906,8 +907,8 @@ async fn run_with_vault_change(
     fake.script_until_interrupt(before, after);
     with_fake(app, &fake);
     let change = laravel::task::spawn(async move {
-        // past the first write window, so `before` is flushed on its own
-        laravel::task::sleep(laravel::time::ToSpan::milliseconds(600)).await;
+        // `before` is flushed on its own before the vault changes
+        until_reply_reads(turn_id, "working").await?;
         between()?;
         let mut turn = Turn::find(turn_id).await?.unwrap();
         laravel::model::update!(turn {
@@ -923,6 +924,36 @@ async fn run_with_vault_change(
     .assert_succeeded();
     change.await??;
     Ok(())
+}
+
+/// Polls until `ready` holds, so a test acts once the job has reached that point rather than
+/// after a guessed delay.
+async fn until<F>(ready: impl Fn() -> F) -> laravel::Result<()>
+where
+    F: std::future::Future<Output = laravel::Result<bool>>,
+{
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !ready().await? {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the turn never reached the awaited state"
+        );
+        laravel::task::sleep(laravel::time::ToSpan::milliseconds(20)).await;
+    }
+    Ok(())
+}
+
+async fn until_reply_reads(turn_id: laravel::str::Ulid, text: &'static str) -> laravel::Result<()> {
+    until(|| async move {
+        let turn = Turn::find(turn_id).await?.unwrap();
+        let Some(message_id) = turn.assistant_message_id else {
+            return Ok(false);
+        };
+        Ok(Message::find(message_id)
+            .await?
+            .is_some_and(|message| message.content == text))
+    })
+    .await
 }
 
 async fn reply_of(turn_id: laravel::str::Ulid) -> laravel::Result<Message> {
