@@ -1,5 +1,6 @@
-//! Smoke tests against the real CLIs. Each runs only when its variable is set:
-//! `VKTR_LIVE_CLAUDE=1` or `VKTR_LIVE_CODEX=1`, with `cargo test -p providers --test live -- --nocapture`.
+//! Smoke tests against the real CLIs, ignored by default. Each needs its variable set:
+//! `VKTR_LIVE_CLAUDE=1` or `VKTR_LIVE_CODEX=1`, with
+//! `cargo test -p providers --test live -- --ignored --nocapture <test name>`.
 use futures::StreamExt;
 use providers::{
     McpConfig, Prompt, Provider, ProviderEvent, SessionConfig, claude::ClaudeProvider,
@@ -30,8 +31,11 @@ impl sandbox::Sandbox for PassThrough {
     }
 }
 
-fn enabled(variable: &str) -> bool {
-    std::env::var(variable).is_ok_and(|value| value == "1")
+fn require_live(variable: &str) {
+    assert!(
+        std::env::var(variable).is_ok_and(|value| value == "1"),
+        "set {variable}=1 to run this live smoke test"
+    );
 }
 
 async fn temp_repo() -> (tempfile::TempDir, PathBuf) {
@@ -86,10 +90,9 @@ async fn reply_with_pong(provider: &dyn Provider, config: SessionConfig) {
 }
 
 #[tokio::test]
+#[ignore = "live smoke test: VKTR_LIVE_CLAUDE=1 cargo test -p providers --test live -- --ignored claude_replies_pong"]
 async fn claude_replies_pong() {
-    if !enabled("VKTR_LIVE_CLAUDE") {
-        return;
-    }
+    require_live("VKTR_LIVE_CLAUDE");
     let (_dir, cwd) = temp_repo().await;
     let provider = ClaudeProvider::new("claude".into());
     reply_with_pong(
@@ -100,10 +103,9 @@ async fn claude_replies_pong() {
 }
 
 #[tokio::test]
+#[ignore = "live smoke test: VKTR_LIVE_CODEX=1 cargo test -p providers --test live -- --ignored codex_replies_pong"]
 async fn codex_replies_pong_and_reaches_its_mcp_server() {
-    if !enabled("VKTR_LIVE_CODEX") {
-        return;
-    }
+    require_live("VKTR_LIVE_CODEX");
     let (_dir, cwd) = temp_repo().await;
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
