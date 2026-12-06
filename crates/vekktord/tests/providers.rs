@@ -301,18 +301,13 @@ async fn codex_installs_the_pinned_version_through_vktr(_app: Application) -> la
     app::jobs::UpdateProvider { task_id: task.id }
         .dispatch_sync()
         .await?;
+    let task = finished(task.id).await?;
 
     processes.assert_ran(&format!(
         "vktr provider install codex --version {}",
         codex_app_server::CODEX_VERSION
     ));
-    assert_eq!(
-        app::models::ProviderTask::find(task.id)
-            .await?
-            .unwrap()
-            .status,
-        app::models::ProviderTaskStatus::Completed
-    );
+    assert_eq!(task.status, app::models::ProviderTaskStatus::Completed);
     Ok(())
 }
 
@@ -341,7 +336,7 @@ async fn a_failed_update_keeps_the_last_error_line(_app: Application) -> laravel
         .dispatch_sync()
         .await?;
 
-    let task = app::models::ProviderTask::find(task.id).await?.unwrap();
+    let task = finished(task.id).await?;
     assert_eq!(
         (task.status, task.error.as_deref()),
         (
@@ -372,7 +367,7 @@ async fn a_successful_exit_without_the_result_line_fails(_app: Application) -> l
         .dispatch_sync()
         .await?;
 
-    let task = app::models::ProviderTask::find(task.id).await?.unwrap();
+    let task = finished(task.id).await?;
     assert_eq!(
         (task.status, task.error.as_deref()),
         (
@@ -514,6 +509,7 @@ async fn turns_wait_for_their_providers_update(app: Application) -> laravel::Res
     app::jobs::UpdateProvider { task_id: task.id }
         .dispatch_sync()
         .await?;
+    finished(task.id).await?;
     queue.assert_pushed_where::<app::jobs::RunTurn>(|job| job.turn_id.0 == turn.id);
     Ok(())
 }
@@ -544,6 +540,101 @@ async fn a_task_canceled_before_it_starts_stays_canceled(_app: Application) -> l
             .unwrap()
             .status,
         app::models::ProviderTaskStatus::Canceled
+    );
+    Ok(())
+}
+
+async fn running_claude_turn() -> laravel::Result<app::models::Turn> {
+    use app::models::{Message, Role, Thread, Turn, TurnStatus};
+    use laravel::model::create;
+    let now = laravel::now().timestamp();
+    let thread = create!(Thread {
+        title: "Busy",
+        provider: app::models::Provider::Claude,
+        model: "claude-sonnet-5-5",
+        created_at: now,
+        last_message_at: now,
+    })
+    .await?;
+    let message = create!(Message {
+        thread_id: thread.id,
+        role: Role::User,
+        content: "hello",
+        created_at: now,
+    })
+    .await?;
+    create!(Turn {
+        thread_id: thread.id,
+        status: TurnStatus::Running,
+        model: "claude-sonnet-5-5",
+        user_message_id: message.id,
+        created_at: now,
+        started_at: Some(now),
+    })
+    .await
+}
+
+/// The task once the update stops running.
+async fn finished(task_id: laravel::str::Ulid) -> laravel::Result<app::models::ProviderTask> {
+    loop {
+        let task = app::models::ProviderTask::find(task_id).await?.unwrap();
+        if task.status != app::models::ProviderTaskStatus::Running {
+            return Ok(task);
+        }
+        laravel::task::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+// the worker kills a job at its timeout, and a reply can run longer than any timeout
+#[laravel::test]
+async fn an_update_waiting_on_a_running_reply_frees_the_queue(
+    _app: Application,
+) -> laravel::Result<()> {
+    let queue = laravel::queue::fake();
+    let _processes = process::fake().with(
+        "vktr provider update claude",
+        process::result()
+            .error_output("Error: offline\n")
+            .exit_code(1),
+    );
+    let mut turn = running_claude_turn().await?;
+    app::provider_tasks::start(
+        Provider::Claude,
+        protocol::ProviderTaskKind::Update,
+        support::command_id(),
+    )
+    .await
+    .expect("start");
+    let task = app::models::ProviderTask::query().first().await?.unwrap();
+    drop(queue);
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        app::jobs::UpdateProvider { task_id: task.id }.dispatch_sync(),
+    )
+    .await
+    .expect("the job waited on the reply")?;
+    assert_eq!(
+        app::models::ProviderTask::find(task.id)
+            .await?
+            .unwrap()
+            .status,
+        app::models::ProviderTaskStatus::Running
+    );
+
+    laravel::model::update!(turn {
+        status: app::models::TurnStatus::Completed
+    })
+    .await?;
+    let task = tokio::time::timeout(std::time::Duration::from_secs(30), finished(task.id))
+        .await
+        .expect("the update ran once the reply ended")?;
+    assert_eq!(
+        (task.status, task.error.as_deref()),
+        (
+            app::models::ProviderTaskStatus::Failed,
+            Some("Error: offline")
+        )
     );
     Ok(())
 }

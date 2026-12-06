@@ -5,7 +5,6 @@ use laravel::container::Inject;
 use laravel::process::Process;
 use laravel::queue::{Queueable, job};
 use laravel::str::Ulid;
-use laravel::time::ToSpan;
 use protocol::ProviderTaskStatus;
 use protocol::cli::{ProviderInstalled, failure_line};
 
@@ -15,7 +14,6 @@ use crate::models::{Provider, ProviderStatus, ProviderTask, Thread, Turn, TurnSt
 use crate::providers_runtime::{self, ProviderFactory};
 use crate::{codex_install, git, provider_sandbox, provider_status, provider_tasks};
 
-const INSTALL_TIMEOUT_MINUTES: i64 = 10;
 const BUSY_CHECK: Duration = Duration::from_secs(5);
 
 #[derive(Queueable)]
@@ -23,7 +21,7 @@ pub struct UpdateProvider {
     pub task_id: Ulid,
 }
 
-#[job(tries = 1, timeout = 15.minutes())]
+#[job(tries = 1)]
 impl UpdateProvider {
     async fn handle(self, factory: Inject<ProviderFactory>) -> laravel::Result<()> {
         if provider_tasks::is_canceled(self.task_id).await? {
@@ -36,32 +34,28 @@ impl UpdateProvider {
         if !provider_tasks::set(task.id, ProviderTaskStatus::Running, None, None).await? {
             return Ok(());
         }
-        // replacing a binary under a running reply would break it
-        while is_busy(task.provider).await? {
-            laravel::task::sleep(BUSY_CHECK).await;
-        }
-        let outcome = update(task.provider).await;
-        match &outcome {
-            Ok(()) => {
-                provider_tasks::set(task.id, ProviderTaskStatus::Completed, None, None).await?;
-                if task.provider == Provider::Codex {
-                    factory.set_codex(providers_runtime::codex_provider(git::runner_home()));
-                }
-                if let Err(error) = provider_status::refresh().await {
-                    tracing::warn!(error = %error, "failed to refresh provider status");
-                }
-            }
-            Err(error) => {
-                provider_tasks::set(
+        // the wait for running replies and the install have no time limit, and the worker kills
+        // a job at its timeout, so they run outside the queue; boot recovery fails a task the
+        // daemon stopped under
+        laravel::task::spawn(async move {
+            if let Err(error) = run(task.id, task.provider, factory).await {
+                tracing::error!(error = %error, "provider update failed");
+                if let Err(error) = provider_tasks::set(
                     task.id,
                     ProviderTaskStatus::Failed,
                     None,
-                    Some(error.clone()),
+                    Some(fallback(task.provider)),
                 )
-                .await?;
+                .await
+                {
+                    tracing::error!(error = %error, "failed to store the provider update failure");
+                }
+                if let Err(error) = dispatch_held_turns(task.provider).await {
+                    tracing::error!(error = %error, "failed to release turns held by the update");
+                }
             }
-        }
-        dispatch_held_turns(task.provider).await
+        });
+        Ok(())
     }
 
     pub async fn failed(self, _error: &laravel::Error) -> laravel::Result<()> {
@@ -84,6 +78,32 @@ fn fallback(provider: Provider) -> String {
         "{} update failed",
         protocol::Provider::from(provider).as_str()
     )
+}
+
+async fn run(
+    task_id: Ulid,
+    provider: Provider,
+    factory: Inject<ProviderFactory>,
+) -> laravel::Result<()> {
+    // replacing a binary under a running reply would break it
+    while is_busy(provider).await? {
+        laravel::task::sleep(BUSY_CHECK).await;
+    }
+    match update(provider).await {
+        Ok(()) => {
+            provider_tasks::set(task_id, ProviderTaskStatus::Completed, None, None).await?;
+            if provider == Provider::Codex {
+                factory.set_codex(providers_runtime::codex_provider(git::runner_home()));
+            }
+            if let Err(error) = provider_status::refresh().await {
+                tracing::warn!(error = %error, "failed to refresh provider status");
+            }
+        }
+        Err(error) => {
+            provider_tasks::set(task_id, ProviderTaskStatus::Failed, None, Some(error)).await?;
+        }
+    }
+    dispatch_held_turns(provider).await
 }
 
 async fn is_busy(provider: Provider) -> laravel::Result<bool> {
@@ -110,11 +130,8 @@ async fn update(provider: Provider) -> Result<(), String> {
     let vktr = laravel::config().section::<Vktr>().bin.clone();
     let command =
         std::iter::once(OsString::from(vktr)).chain(arguments.into_iter().map(OsString::from));
-    let result = match Process::new(command)
-        .timeout(INSTALL_TIMEOUT_MINUTES.minutes())
-        .run()
-        .await
-    {
+    // killing an installer partway leaves the provider half replaced
+    let result = match Process::new(command).forever().run().await {
         Ok(result) => result,
         Err(error) => {
             tracing::warn!(error = %error, "failed to run vktr provider");
