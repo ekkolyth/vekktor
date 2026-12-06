@@ -22,6 +22,8 @@ pub enum Error {
     CliNotFound(PathBuf),
     #[error("could not start the Claude Code process: {0}")]
     Spawn(std::io::Error),
+    #[error("could not wrap the Claude Code command: {0:#}")]
+    Wrap(anyhow::Error),
     #[error("a message from Claude Code was longer than {limit} bytes")]
     OversizedFrame { limit: usize },
     #[error("could not parse a line from Claude Code ({source}): {line}")]

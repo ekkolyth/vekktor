@@ -367,11 +367,6 @@ fn user_home() -> PathBuf {
 async fn read_claude() -> UsageRead {
     let cwd = user_home();
     let cli_path = PathBuf::from("claude");
-    // checked here, since the SDK's wrap callback can't report an error
-    if let Err(error) = provider_sandbox::wrap(&cli_path, &[], &cwd) {
-        tracing::warn!(error = %error, "failed to sandbox claude");
-        return UsageRead::ProbeFailed;
-    }
     let temp_dirs = Arc::new(Mutex::new(Vec::new()));
     let wrap_dirs = temp_dirs.clone();
     let wrap_cwd = cwd.clone();
@@ -386,16 +381,15 @@ async fn read_claude() -> UsageRead {
         can_use_tool: None,
         env: Vec::new(),
         wrap: Some(Box::new(move |program, args| {
-            let wrapped =
-                provider_sandbox::wrap(&program, &args, &wrap_cwd).expect("checked before start");
+            let wrapped = provider_sandbox::wrap(&program, &args, &wrap_cwd)?;
             if let Some(dir) = wrapped.temp_dir {
                 wrap_dirs.lock().expect("temp dirs lock").push(dir);
             }
-            claude_agent_sdk::WrappedCli {
+            Ok(claude_agent_sdk::WrappedCli {
                 program: wrapped.program,
                 args: wrapped.args,
                 env_remove: wrapped.env_remove,
-            }
+            })
         })),
         permission_mode: None,
         forward_subagent_text: false,

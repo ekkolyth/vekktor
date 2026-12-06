@@ -456,11 +456,11 @@ mod tests {
             max_buffer_size: 2 * 1024 * 1024,
             stderr: None,
             wrap: Some(Box::new(move |program: PathBuf, args: Vec<OsString>| {
-                crate::WrappedCli {
+                Ok(crate::WrappedCli {
                     program,
                     args: prefix.iter().cloned().chain(args).collect(),
                     env_remove: Vec::new(),
-                }
+                })
             })),
         };
         let query = Query::start(options).await.unwrap();

@@ -30,11 +30,11 @@ fn options(turn: &str, interrupt: &str, report: &std::path::Path, extra: &[&str]
         max_buffer_size: 2 * 1024 * 1024,
         stderr: None,
         wrap: Some(Box::new(move |program: PathBuf, args: Vec<OsString>| {
-            WrappedCli {
+            Ok(WrappedCli {
                 program,
                 args: prefix.iter().cloned().chain(args).collect(),
                 env_remove: Vec::new(),
-            }
+            })
         })),
     }
 }
@@ -301,10 +301,12 @@ async fn a_frame_over_the_limit_kills_the_cli() {
         big.clone().into_os_string(),
         format!("{DIR}/contracts/interrupt.jsonl").into(),
     ];
-    opts.wrap = Some(Box::new(move |program, args| WrappedCli {
-        program,
-        args: prefix.iter().cloned().chain(args).collect(),
-        env_remove: Vec::new(),
+    opts.wrap = Some(Box::new(move |program, args| {
+        Ok(WrappedCli {
+            program,
+            args: prefix.iter().cloned().chain(args).collect(),
+            env_remove: Vec::new(),
+        })
     }));
     let query = Query::start(opts).await.unwrap();
     query.send(UserMessage::text("go")).await.unwrap();
@@ -380,10 +382,12 @@ async fn variables_the_wrap_removes_do_not_reach_the_cli() {
     .into_iter()
     .map(OsString::from)
     .collect();
-    opts.wrap = Some(Box::new(move |program, args| WrappedCli {
-        program,
-        args: prefix.iter().cloned().chain(args).collect(),
-        env_remove: vec!["AGENT_KEY".into()],
+    opts.wrap = Some(Box::new(move |program, args| {
+        Ok(WrappedCli {
+            program,
+            args: prefix.iter().cloned().chain(args).collect(),
+            env_remove: vec!["AGENT_KEY".into()],
+        })
     }));
     let query = Query::start(opts).await.unwrap();
     query.close().await;

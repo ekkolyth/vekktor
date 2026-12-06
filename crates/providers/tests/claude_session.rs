@@ -439,3 +439,31 @@ async fn the_checklist_context_leads_the_prompt_and_the_hooks_register() {
     assert_eq!(events, ["PreToolUse", "SessionStart", "SubagentStart"]);
     assert_eq!(hooks["PreToolUse"][0]["matcher"], "Agent");
 }
+
+#[tokio::test]
+async fn a_sandbox_that_fails_at_spawn_fails_the_turn() {
+    // the sandbox reads the filesystem, so it can fail on any spawn: a policy path turns into a
+    // symlink, or the temp dir fills
+    struct Refuses;
+    impl sandbox::Sandbox for Refuses {
+        fn wrap(
+            &self,
+            _program: &Path,
+            _args: &[OsString],
+            _cwd: &Path,
+            _: &sandbox::Policy,
+        ) -> anyhow::Result<sandbox::WrappedCommand> {
+            anyhow::bail!("policy path resolves to a symlink")
+        }
+    }
+    let mut cfg = config(vec![]);
+    cfg.sandbox = Arc::new(Refuses);
+    let events: Vec<_> = match provider(Duration::from_secs(900)).open(cfg).await {
+        Ok(mut session) => session.send(prompt("hi")).await.unwrap().collect().await,
+        Err(error) => vec![ProviderEvent::Failed(error.to_string())],
+    };
+    assert!(
+        matches!(events.last(), Some(ProviderEvent::Failed(message)) if message.contains("symlink")),
+        "{events:?}"
+    );
+}

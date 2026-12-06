@@ -48,7 +48,7 @@ pub(crate) fn spawn(options: &Options) -> Result<Spawned, Error> {
         args,
         env_remove,
     } = match &options.wrap {
-        Some(wrap) => wrap(options.cli_path.clone(), args),
+        Some(wrap) => wrap(options.cli_path.clone(), args).map_err(Error::Wrap)?,
         None => WrappedCli {
             program: options.cli_path.clone(),
             args,

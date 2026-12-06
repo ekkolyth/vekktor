@@ -12,7 +12,8 @@ pub struct Options {
     pub can_use_tool: Option<CanUseTool>,
     pub env: Vec<(OsString, OsString)>,
     /// Rewrites the program and arguments just before the spawn, for example to run the CLI in a sandbox.
-    pub wrap: Option<Box<dyn Fn(PathBuf, Vec<OsString>) -> WrappedCli + Send + Sync>>,
+    pub wrap:
+        Option<Box<dyn Fn(PathBuf, Vec<OsString>) -> anyhow::Result<WrappedCli> + Send + Sync>>,
     pub permission_mode: Option<PermissionMode>,
     /// Asks the CLI to forward the text a subagent writes, not only its tool calls.
     pub forward_subagent_text: bool,

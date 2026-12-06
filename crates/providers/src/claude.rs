@@ -127,13 +127,6 @@ impl ClaudeSession {
         skills_root: Option<PathBuf>,
         config: SessionConfig,
     ) -> anyhow::Result<Self> {
-        let probe = config
-            .sandbox
-            .wrap(&bin, &[], &config.cwd, &config.policy)?;
-        if let Some(dir) = probe.temp_dir {
-            remove_dir(&dir).await;
-        }
-
         let stderr = StderrTail::default();
         let temp_dirs = Arc::new(Mutex::new(Vec::new()));
         let wrap_dirs = Arc::clone(&temp_dirs);
@@ -166,17 +159,15 @@ impl ClaudeSession {
             .map(|(name, value)| (name.into(), value.into()))
             .into(),
             wrap: Some(Box::new(move |program, args| {
-                let wrapped = sandbox
-                    .wrap(&program, &args, &cwd, &policy)
-                    .expect("validated in open");
+                let wrapped = sandbox.wrap(&program, &args, &cwd, &policy)?;
                 if let Some(dir) = wrapped.temp_dir {
                     wrap_dirs.lock().expect("temp dirs lock").push(dir);
                 }
-                claude_agent_sdk::WrappedCli {
+                Ok(claude_agent_sdk::WrappedCli {
                     program: wrapped.program,
                     args: wrapped.args,
                     env_remove: wrapped.env_remove,
-                }
+                })
             })),
             permission_mode: Some(PermissionMode::BypassPermissions),
             forward_subagent_text: true,
