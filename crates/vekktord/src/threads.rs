@@ -11,7 +11,7 @@ use crate::attachments;
 use crate::changes;
 use crate::checklist::{self, RootOutcome};
 use crate::commands::{self, WRITE_ATTEMPTS};
-use crate::errors::ApiError;
+use crate::errors::{ApiError, NOT_FOUND_FALLBACK};
 use crate::jobs::RunTurn;
 use crate::models::{
     self, Attachment, Message, Project, QueuedMessage, Role, SetupStatus, Task, TaskStatus, Thread,
@@ -519,7 +519,7 @@ pub async fn page(
             let cursor = Message::find(before.0)
                 .await?
                 .filter(|message| message.thread_id == thread.id)
-                .ok_or_else(ApiError::not_found::<Thread>)?;
+                .ok_or_else(|| ApiError::NotFound(NOT_FOUND_FALLBACK.to_owned()))?;
             query = query.filter(
                 Message::created_at.lt(cursor.created_at)
                     | (Message::created_at.eq(cursor.created_at) & Message::id.lt(cursor.id)),

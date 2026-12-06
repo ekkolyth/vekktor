@@ -497,6 +497,34 @@ async fn message_pages_hold_fifty_and_page_backwards(app: Application) -> larave
     Ok(())
 }
 
+#[laravel::test]
+async fn an_unknown_page_cursor_is_not_reported_as_a_missing_thread(
+    app: Application,
+) -> laravel::Result<()> {
+    let _queue = queue::fake();
+    let token = support::token().await;
+    let thread_id = ThreadId(laravel::str::Ulid::new());
+    app.post("/api/threads")
+        .client(&token)
+        .json(&chat(thread_id, "first"))
+        .await
+        .assert_no_content();
+
+    app.get(&format!(
+        "/api/threads/{}/messages?before={}",
+        thread_id.0,
+        laravel::str::Ulid::new()
+    ))
+    .client(&token)
+    .await
+    .assert_not_found()
+    .assert_json(serde_json::json!({
+        "code": "not_found",
+        "message": app::errors::NOT_FOUND_FALLBACK,
+    }));
+    Ok(())
+}
+
 async fn staged(thread_id: ThreadId, expires_in_seconds: i64) -> app::models::Attachment {
     let now = laravel::now().timestamp();
     laravel::model::create!(app::models::Attachment {
