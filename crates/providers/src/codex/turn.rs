@@ -430,6 +430,16 @@ impl CodexTurn {
             self.steer_reply(reply, out);
             return;
         }
+        // the turn usually ended as Stop was pressed; its own turn/completed still ends it
+        if let (Pending::TurnInterrupt, Err(error)) = (&pending, &reply) {
+            warn!(
+                thread_id = self.thread_id.as_deref().unwrap_or_default(),
+                code = error.code,
+                message = %error.message,
+                "Turn interrupt refused"
+            );
+            return;
+        }
         let value = match reply {
             Ok(value) => value,
             Err(error) => {
@@ -899,6 +909,27 @@ mod tests {
         let out = turn.interrupt(NOW);
         assert_eq!(requests(&out)[0].1, "turn/interrupt");
         assert!(!turn.finished());
+    }
+
+    #[test]
+    fn an_interrupt_refused_because_the_turn_already_ended_does_not_fail_it() {
+        let mut turn = running_turn();
+        let out = turn.interrupt(NOW);
+        let (tag, _, _) = requests(&out)[0];
+        let refusal = RpcError {
+            method: "turn/interrupt".into(),
+            code: -32600,
+            message: "no active turn".into(),
+        };
+        let mut events = turn.response(tag, Err(refusal), NOW).events;
+        events.extend(turn.notification(&frame(ROOT_COMPLETED), NOW).events);
+        assert!(turn.finished());
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, ProviderEvent::Failed(_))),
+            "{events:?}"
+        );
     }
 
     fn child_thread(turns: Value) -> Value {
