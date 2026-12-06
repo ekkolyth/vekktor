@@ -266,6 +266,23 @@ async fn an_upload_name_cannot_leave_the_threads_folder(app: Application) -> lar
     Ok(())
 }
 
+// providers read an image's type from its extension
+#[laravel::test(app = support::in_temp_home)]
+async fn a_long_upload_name_keeps_its_extension(app: Application) -> laravel::Result<()> {
+    let token = support::token().await;
+    let thread = ThreadId(laravel::str::Ulid::new());
+    let name = format!("{}.png", "a".repeat(240));
+
+    let staged = upload(&app, &token, thread, &name).await;
+
+    let row = Attachment::find(staged.id.0).await?.unwrap();
+    let path = PathBuf::from(&row.storage_path);
+    let file_name = path.file_name().unwrap().to_str().unwrap();
+    assert!(file_name.len() <= 255);
+    assert_eq!(path.extension().and_then(|ext| ext.to_str()), Some("png"));
+    Ok(())
+}
+
 // The upload lands before the thread row exists, so `attachments.thread_id` has no foreign key.
 #[laravel::test(app = support::in_temp_home)]
 async fn sending_claims_staged_uploads(app: Application) -> laravel::Result<()> {

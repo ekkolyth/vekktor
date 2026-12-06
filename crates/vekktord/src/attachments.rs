@@ -166,7 +166,9 @@ pub async fn store(
     stored
 }
 
-/// `{id}-{name}` with every character outside `[A-Za-z0-9._-]` replaced, at most 255 bytes.
+/// `{id}-{name}` with every character outside `[A-Za-z0-9._-]` replaced, at most 255 bytes. A
+/// long name loses the end of its stem, not its extension, which providers read an image's type
+/// from.
 fn file_name(id: Ulid, name: &str) -> String {
     let prefix = format!("{id}-");
     let base = Path::new(name)
@@ -186,7 +188,15 @@ fn file_name(id: Ulid, name: &str) -> String {
         safe
     };
     let room = MAX_FILE_NAME_BYTES - prefix.len();
-    format!("{prefix}{}", &safe[..safe.len().min(room)])
+    if safe.len() <= room {
+        return format!("{prefix}{safe}");
+    }
+    let extension = safe
+        .rfind('.')
+        .filter(|dot| *dot > 0 && safe.len() - dot < room)
+        .map_or("", |dot| &safe[dot..]);
+    let stem = &safe[..room - extension.len()];
+    format!("{prefix}{stem}{extension}")
 }
 
 fn remove_file(path: &Path) {
