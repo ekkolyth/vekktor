@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, bail};
 use codex_app_server::generated::clientrequest::ThreadDeleteParams;
 use codex_app_server::generated::threaddeleteresponse::ThreadDeleteResponse;
-use codex_app_server::{CodexClient, RpcError};
+use codex_app_server::{CodexClient, RequestError};
 use laravel::time::ToSpan;
 
 const CODEX_DELETE_TIMEOUT_SECONDS: i64 = 20;
@@ -148,14 +148,12 @@ async fn confirm_codex_delete(client: &CodexClient, session_id: &str) -> anyhow:
         .await
     {
         Ok(_) => Ok(()),
-        Err(error)
-            if error.downcast_ref::<RpcError>().is_some_and(|rpc| {
-                rpc.code == CODEX_INVALID_REQUEST
-                    && rpc.message == format!("thread not found: {session_id}")
-            }) =>
+        Err(RequestError::Rpc(rpc))
+            if rpc.code == CODEX_INVALID_REQUEST
+                && rpc.message == format!("thread not found: {session_id}") =>
         {
             Ok(())
         }
-        Err(error) => Err(error),
+        Err(error) => Err(error.into()),
     }
 }

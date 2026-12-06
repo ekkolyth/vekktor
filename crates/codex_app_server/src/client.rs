@@ -26,8 +26,7 @@ const STDERR_TAIL_CHARS: usize = 2_000;
 /// JSON-RPC's code for a method the receiver doesn't implement.
 const METHOD_NOT_FOUND: i64 = -32601;
 
-/// What a JSON-RPC error reply becomes. Downcast the `anyhow::Error` from
-/// [`CodexClient::request`] to read the code.
+/// A JSON-RPC error reply.
 #[derive(Debug, thiserror::Error)]
 #[error("Codex {method} failed ({code}): {message}")]
 pub struct RpcError {
@@ -36,13 +35,34 @@ pub struct RpcError {
     pub message: String,
 }
 
+/// Why [`CodexClient::request`] failed.
+#[derive(Debug, thiserror::Error)]
+pub enum RequestError {
+    #[error(transparent)]
+    Rpc(#[from] RpcError),
+    #[error("Codex exited before answering {method}.")]
+    Exited { method: String },
+    #[error("Codex {method} returned an unexpected result.")]
+    UnexpectedResult {
+        method: String,
+        #[source]
+        source: serde_json::Error,
+    },
+    #[error("The Codex {method} request could not be encoded.")]
+    Encode {
+        method: String,
+        #[source]
+        source: serde_json::Error,
+    },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Exit {
     pub code: Option<i32>,
     pub oversized_frame: bool,
 }
 
-type Reply = Result<Value, anyhow::Error>;
+type Reply = Result<Value, RequestError>;
 
 /// `None` once the child's stdout has closed, so a request made after that fails at once.
 type Pending = Mutex<Option<HashMap<i64, (String, oneshot::Sender<Reply>)>>>;
@@ -179,25 +199,32 @@ impl CodexClient {
         &self,
         method: &str,
         params: P,
-    ) -> anyhow::Result<R> {
+    ) -> Result<R, RequestError> {
+        let exited = || RequestError::Exited {
+            method: method.to_owned(),
+        };
         let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
-        let line = serde_json::to_string(&json!({ "id": id, "method": method, "params": params }))?;
+        let line = serde_json::to_string(&json!({ "id": id, "method": method, "params": params }))
+            .map_err(|source| RequestError::Encode {
+                method: method.to_owned(),
+                source,
+            })?;
         let (sender, receiver) = oneshot::channel();
         match self.shared.pending.lock().expect("pending lock").as_mut() {
             Some(pending) => pending.insert(id, (method.to_owned(), sender)),
-            None => anyhow::bail!("Codex exited before answering {method}."),
+            None => return Err(exited()),
         };
-        if let Err(error) = self.send_line(line) {
+        if self.send_line(line).is_err() {
             if let Some(pending) = self.shared.pending.lock().expect("pending lock").as_mut() {
                 pending.remove(&id);
             }
-            return Err(error.context(format!("Codex exited before answering {method}.")));
+            return Err(exited());
         }
-        let result = receiver
-            .await
-            .map_err(|_| anyhow::anyhow!("Codex exited before answering {method}."))??;
-        serde_json::from_value(result)
-            .with_context(|| format!("Codex {method} returned an unexpected result."))
+        let result = receiver.await.map_err(|_| exited())??;
+        serde_json::from_value(result).map_err(|source| RequestError::UnexpectedResult {
+            method: method.to_owned(),
+            source,
+        })
     }
 
     pub fn notify(&self, method: &str, params: Option<Value>) -> anyhow::Result<()> {
@@ -320,9 +347,7 @@ async fn read_frames(
         .take()
         .unwrap_or_default();
     for (method, sender) in pending.into_values() {
-        let _ = sender.send(Err(anyhow::anyhow!(
-            "Codex exited before answering {method}."
-        )));
+        let _ = sender.send(Err(RequestError::Exited { method }));
     }
 }
 
@@ -366,7 +391,7 @@ fn handle_frame(
                 return;
             };
             let reply = match frame.get("error") {
-                Some(error) => Err(anyhow::Error::new(RpcError {
+                Some(error) => Err(RequestError::Rpc(RpcError {
                     method,
                     code: error.get("code").and_then(Value::as_i64).unwrap_or(0),
                     message: error

@@ -6,7 +6,7 @@ use crate::{
 };
 use anyhow::Context as _;
 use codex_app_server::{
-    CodexClient, RpcError,
+    CodexClient, RequestError,
     generated::{
         clientrequest::{LocalImageUserInputType, SkillUserInputType, UserInput},
         servernotification::ServerNotification,
@@ -270,7 +270,7 @@ impl Session for CodexSession {
     }
 }
 
-type Reply = (u64, anyhow::Result<Value>);
+type Reply = (u64, Result<Value, RequestError>);
 
 /// One turn's stream: runs `app-server` until the turn ends, Codex goes silent past `stall`, or
 /// `interrupt()` stops it.
@@ -311,10 +311,12 @@ impl Run {
             Step::Silent => self.turn.fail(AGENT_STOPPED_RESPONDING.to_owned(), now),
             Step::Notification(Some(frame)) => self.turn.notification(&frame, now),
             Step::Reply((tag, Ok(value))) => self.turn.response(tag, Ok(value), now),
-            Step::Reply((tag, Err(error))) => match error.downcast::<RpcError>() {
-                Ok(rpc) => self.turn.response(tag, Err(rpc), now),
-                Err(_) => self.turn.fail(exit_message(self.client.clone()).await, now),
-            },
+            Step::Reply((tag, Err(RequestError::Rpc(rpc)))) => {
+                self.turn.response(tag, Err(rpc), now)
+            }
+            Step::Reply((_, Err(_))) => {
+                self.turn.fail(exit_message(self.client.clone()).await, now)
+            }
             Step::Notification(None) => {
                 self.turn.fail(exit_message(self.client.clone()).await, now)
             }

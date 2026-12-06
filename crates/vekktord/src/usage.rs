@@ -435,9 +435,10 @@ async fn read_codex() -> UsageRead {
     };
     let read = laravel::task::timeout(READ_TIMEOUT_SECONDS.seconds(), async {
         initialize_codex(&client).await?;
-        client
+        let limits = client
             .request::<_, GetAccountRateLimitsResponse>("account/rateLimits/read", ())
-            .await
+            .await?;
+        anyhow::Ok(limits)
     })
     .await;
     client.shutdown().await;

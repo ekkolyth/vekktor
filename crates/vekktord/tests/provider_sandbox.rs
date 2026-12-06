@@ -74,10 +74,12 @@ async fn provider_calls_cannot_read_the_runner_home(_app: Application) -> larave
         "the title call read the runner home"
     );
     let refusal = deleted.expect_err("the stand-in never confirms a delete");
-    let refusal = refusal
-        .chain()
-        .find_map(|cause| cause.downcast_ref::<codex_app_server::RpcError>())
-        .map(|rpc| rpc.message.clone());
+    let refusal = refusal.chain().find_map(|cause| {
+        match cause.downcast_ref::<codex_app_server::RequestError>() {
+            Some(codex_app_server::RequestError::Rpc(rpc)) => Some(rpc.message.clone()),
+            _ => None,
+        }
+    });
     assert_eq!(
         refusal.as_deref(),
         Some("sealed"),

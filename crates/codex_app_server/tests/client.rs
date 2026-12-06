@@ -293,9 +293,9 @@ async fn an_error_reply_becomes_an_rpc_error() {
         .request::<_, serde_json::Value>("thread/start", serde_json::json!({}))
         .await
         .unwrap_err();
-    let rpc = error
-        .downcast_ref::<codex_app_server::RpcError>()
-        .expect("an RpcError");
+    let codex_app_server::RequestError::Rpc(rpc) = error else {
+        panic!("an RpcError: {error}");
+    };
     assert_eq!(
         (rpc.method.as_str(), rpc.code, rpc.message.as_str()),
         ("thread/start", -32000, "no model")

@@ -374,9 +374,10 @@ async fn codex_flow(task_id: Ulid, client: &CodexClient) -> laravel::Result<Code
             codex_streamlined_login: None,
             use_hosted_login_success_page: None,
         };
-        client
+        let login = client
             .request::<_, LoginAccountResponse>("account/login/start", params)
-            .await
+            .await?;
+        anyhow::Ok(login)
     })
     .await;
     let login = match login {
