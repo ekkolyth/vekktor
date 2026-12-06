@@ -121,8 +121,8 @@ async fn update(provider: Provider) -> Result<(), String> {
             return Err(fallback(provider));
         }
     };
+    let credentials = diagnostics::environment_credentials(std::env::vars());
     if !result.successful() {
-        let credentials = diagnostics::environment_credentials(std::env::vars());
         let stderr = diagnostics::redact(&result.error_output(), &credentials);
         return Err(failure_line(&stderr).unwrap_or_else(|| fallback(provider)));
     }
@@ -134,7 +134,8 @@ async fn update(provider: Provider) -> Result<(), String> {
         .and_then(|line| serde_json::from_str::<ProviderInstalled>(line).ok())
         .filter(|installed| installed.provider == provider.into());
     if installed.is_none() {
-        let output = protocol::text::last_chars(&result.output(), diagnostics::DIAGNOSTIC_LIMIT);
+        let output = diagnostics::redact(&result.output(), &credentials);
+        let output = protocol::text::last_chars(&output, diagnostics::DIAGNOSTIC_LIMIT);
         tracing::warn!(output = %output, "vktr provider exited without its result line");
         return Err(fallback(provider));
     }
