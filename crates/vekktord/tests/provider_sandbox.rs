@@ -50,10 +50,16 @@ async fn provider_calls_cannot_read_the_runner_home(_app: Application) -> larave
         ),
         (
             "codex",
+            // copies the secret where only an unsandboxed process could, then answers
+            // `initialize` with an error naming what it saw, so the test knows it ran
             format!(
-                "#!/bin/sh\ncat {} > {}\n",
-                quoted(&secret),
-                quoted(&codex_copy)
+                "#!/bin/sh\ncat {secret} > {copy}\n\
+                 if cat {secret} >/dev/null 2>&1; then word=leaked; else word=sealed; fi\n\
+                 read -r request\n\
+                 id=$(printf '%s' \"$request\" | sed -n 's/.*\"id\":\\([0-9]*\\).*/\\1/p')\n\
+                 printf '{{\"id\":%s,\"error\":{{\"code\":-1,\"message\":\"%s\"}}}}\\n' \"$id\" \"$word\"\n",
+                secret = quoted(&secret),
+                copy = quoted(&codex_copy)
             ),
         ),
     ]);
@@ -67,7 +73,16 @@ async fn provider_calls_cannot_read_the_runner_home(_app: Application) -> larave
         Some("sealed"),
         "the title call read the runner home"
     );
-    assert!(deleted.is_err(), "the stand-in never confirms a delete");
+    let refusal = deleted.expect_err("the stand-in never confirms a delete");
+    let refusal = refusal
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<codex_app_server::RpcError>())
+        .map(|rpc| rpc.message.clone());
+    assert_eq!(
+        refusal.as_deref(),
+        Some("sealed"),
+        "the codex session delete ran and couldn't read the runner home: {refusal:?}"
+    );
     assert_ne!(
         std::fs::read_to_string(&codex_copy).ok().as_deref(),
         Some(SECRET),
