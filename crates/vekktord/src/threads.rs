@@ -442,7 +442,11 @@ async fn finish(turn: Turn, end: TurnEnd, writer_id: Option<&str>) -> laravel::R
                 return Ok(());
             }
             if thread.archived_at.is_none()
-                && promote_queued(thread.id, status == TurnStatus::Interrupted).await?
+                && promote_queued(
+                    thread.id,
+                    status == TurnStatus::Interrupted || usage_limited,
+                )
+                .await?
             {
                 return Ok(());
             }
@@ -457,7 +461,7 @@ async fn finish(turn: Turn, end: TurnEnd, writer_id: Option<&str>) -> laravel::R
     .await
 }
 
-/// A stopped reply holds the queue unless a message asked to go now.
+/// A stopped or usage-limited reply holds the queue unless a message asked to go now.
 ///
 /// `stop_active_turn`, `finish`, and `promote_queued` call each other inside nested
 /// transactions; their futures are boxed so the combined future doesn't overflow the stack.

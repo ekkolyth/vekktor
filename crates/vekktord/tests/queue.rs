@@ -2,9 +2,12 @@ mod support;
 
 use app::jobs::RunTurn;
 use app::models::{Message, QueuedMessage, Turn, TurnStatus};
+use app::providers_runtime::ProviderFactory;
 use laravel::queue;
 use laravel::testing::prelude::*;
-use protocol::{CreateThread, Provider, ThreadId, WorktreeChoice};
+use protocol::{CreateThread, Provider, ThreadId, TurnId, WorktreeChoice};
+use providers::ProviderEvent;
+use providers::fake::FakeProvider;
 use support::Client;
 
 fn chat(thread_id: ThreadId, content: &str) -> CreateThread {
@@ -168,5 +171,45 @@ async fn send_now_with_no_reply_promotes_at_once(app: Application) -> laravel::R
 
     assert_eq!(QueuedMessage::query().count().await?, 0);
     assert_eq!(Turn::query().count().await?, 2);
+    Ok(())
+}
+
+#[laravel::test(app = support::in_temp_home)]
+async fn a_usage_limited_reply_holds_the_queue(app: Application) -> laravel::Result<()> {
+    let queue = queue::fake();
+    let fake = FakeProvider::new(Provider::Claude);
+    fake.script(vec![
+        ProviderEvent::UsageLimit { resets_at: None },
+        ProviderEvent::Failed("You've hit your 5-hour limit".into()),
+    ]);
+    app.swap(ProviderFactory::new(fake.clone(), fake.clone()));
+    let (token, thread_id) = (support::token().await, ThreadId(laravel::str::Ulid::new()));
+    app.post("/api/threads")
+        .client(&token)
+        .json(&chat(thread_id, "first"))
+        .await
+        .assert_no_content();
+    send(&app, &token, thread_id, "second").await;
+    send(&app, &token, thread_id, "third").await;
+    let turn = Turn::query().first().await?.unwrap();
+
+    app.job(RunTurn {
+        turn_id: TurnId(turn.id),
+    })
+    .await
+    .assert_succeeded();
+
+    assert!(
+        Turn::find(turn.id).await?.unwrap().usage_limited,
+        "the reply should end usage-limited"
+    );
+    let queued = QueuedMessage::query().count().await?;
+    let turns = Turn::query().count().await?;
+    assert_eq!(
+        (queued, turns),
+        (2, 1),
+        "queued messages and turns after a usage limit"
+    );
+    queue.assert_pushed_times::<RunTurn>(1);
     Ok(())
 }
