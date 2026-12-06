@@ -20,6 +20,10 @@ pub const REPOSITORY_NOT_READY: &str = "This project's repository isn't ready.";
 const FOREIGN_FOLDER: &str = "Worktree does not belong to the project and thread";
 const ENV_DIFFERS: &str = "Worktree env file differs from its source";
 const ENV_NOT_DIRECTORY: &str = "Worktree env path contains a non-directory entry";
+// A name is the ULID's first 8 characters, which change only every 1.024 s, so a second worktree
+// made in the same project within that window collides and waits for the next one.
+const NAME_ATTEMPTS: u32 = 3;
+const NAME_WINDOW: std::time::Duration = std::time::Duration::from_millis(1_100);
 
 pub const STOP_REPLIES: &str = "Stop the replies in this worktree before removing it.";
 pub const SETUP_IN_PROGRESS: &str = "Wait for this worktree's setup to finish before removing it.";
@@ -183,22 +187,36 @@ pub async fn create(project: &Project) -> laravel::Result<Worktree> {
     if project.default_branch.is_none() {
         return Err(ApiError::Invalid(REPOSITORY_NOT_READY.to_owned()).into());
     }
-    let id = laravel::str::ulid();
-    let (name, folder) = naming(&project.key, id);
-    let now = stored_precision(laravel::now().timestamp());
-    let worktree = create!(Worktree {
-        id,
-        project_id: project.id,
-        name: name.as_str(),
-        folder,
-        branch: name.as_str(),
-        setup_status: SetupStatus::Pending,
-        created_at: now,
-        last_used_at: now,
-    })
-    .await?;
+    let mut attempt = 1;
+    let worktree = loop {
+        let id = laravel::str::ulid();
+        let (name, folder) = naming(&project.key, id);
+        let now = stored_precision(laravel::now().timestamp());
+        // a savepoint, so a name clash doesn't abort the caller's transaction
+        let inserted = db::transaction(async |_tx| {
+            create!(Worktree {
+                id,
+                project_id: project.id,
+                name: name.as_str(),
+                folder,
+                branch: name.as_str(),
+                setup_status: SetupStatus::Pending,
+                created_at: now,
+                last_used_at: now,
+            })
+            .await
+        })
+        .await;
+        match inserted {
+            Err(error) if db::is_unique_violation(&error) && attempt < NAME_ATTEMPTS => {
+                attempt += 1;
+                laravel::task::sleep(NAME_WINDOW).await;
+            }
+            inserted => break inserted?,
+        }
+    };
     changes::record(Entity::Worktree((&worktree).into())).await?;
-    start_setup(id).await?;
+    start_setup(worktree.id).await?;
     Ok(worktree)
 }
 

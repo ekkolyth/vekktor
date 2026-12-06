@@ -71,6 +71,20 @@ async fn creating_a_worktree_inserts_a_pending_row_and_starts_setup(
 }
 
 #[laravel::test(app = support::in_temp_home)]
+async fn two_worktrees_made_within_a_second_get_different_names(
+    _app: Application,
+) -> laravel::Result<()> {
+    let _workflows = workflow::fake();
+    let project = project("/tmp/ekk", vec![], vec![]).await?;
+
+    let first = db::transaction(async |_tx| worktrees::create(&project).await).await?;
+    let second = db::transaction(async |_tx| worktrees::create(&project).await).await?;
+
+    assert_ne!(first.name, second.name);
+    Ok(())
+}
+
+#[laravel::test(app = support::in_temp_home)]
 async fn a_project_without_a_default_branch_is_refused(_app: Application) -> laravel::Result<()> {
     let mut project = project("/tmp/ekk", vec![], vec![]).await?;
     update!(project {
