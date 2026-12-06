@@ -149,9 +149,10 @@ pub fn pair(home: &Path, vekktord: &Path) -> anyhow::Result<PairingToken> {
 }
 
 /// `Ok(false)` when nothing was running.
+/// Leaves the port file, which the next start reuses.
 pub fn stop(home: &Path) -> anyhow::Result<bool> {
     let Some(pid) = read_pid(home).filter(|pid| is_vekktord(home, *pid)) else {
-        remove_run_files(home)?;
+        remove_file(&home.join(PID_FILE))?;
         return Ok(false);
     };
     // SAFETY: plain SIGTERM to the pid `vekktord run` recorded for itself.
@@ -163,7 +164,7 @@ pub fn stop(home: &Path) -> anyhow::Result<bool> {
         }
         std::thread::sleep(POLL);
     }
-    remove_run_files(home)?;
+    remove_file(&home.join(PID_FILE))?;
     Ok(true)
 }
 
@@ -221,13 +222,6 @@ fn read_port(home: &Path) -> Option<u16> {
 
 fn read_number<T: std::str::FromStr>(path: &Path) -> Option<T> {
     std::fs::read_to_string(path).ok()?.trim().parse().ok()
-}
-
-fn remove_run_files(home: &Path) -> std::io::Result<()> {
-    for file in [PID_FILE, PORT_FILE] {
-        remove_file(&home.join(file))?;
-    }
-    Ok(())
 }
 
 fn remove_file(path: &Path) -> std::io::Result<()> {

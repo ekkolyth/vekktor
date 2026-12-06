@@ -249,8 +249,8 @@ pub async fn run(home: &Path, exe: &Path, stop: impl Future<Output = ()>) -> lar
             tracing::warn!(child = child.name, error = %error, "failed to stop child");
         }
     }
+    // the port file stays so the next start reuses the port and tunnels to it survive
     std::fs::remove_file(pid_file(home)).ok();
-    std::fs::remove_file(port_file(home)).ok();
     outcome.map(|()| 0)
 }
 

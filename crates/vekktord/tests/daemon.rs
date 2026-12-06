@@ -107,7 +107,11 @@ async fn run_migrates_then_supervises_and_restarts_dead_children(
             && process.env("SERVER_PORT") == Some(OsStr::new(serve[0][4].as_str()))
     });
     assert!(!app::daemon::pid_file(home.path()).exists());
-    assert!(!app::daemon::port_file(home.path()).exists());
+    assert_eq!(
+        std::fs::read_to_string(app::daemon::port_file(home.path()))?,
+        serve[0][4],
+        "a clean stop keeps the port for the next start"
+    );
     Ok(())
 }
 

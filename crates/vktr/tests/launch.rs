@@ -172,6 +172,18 @@ fn a_restart_after_a_crash_keeps_the_recorded_port() {
     assert_eq!((restarted.port, restarted.adopted), (started.port, false));
 }
 
+#[test]
+fn a_restart_after_a_clean_stop_keeps_the_recorded_port() {
+    let home = installed_home();
+    let started: LaunchOutput = last_json(&vktr(home.path(), &["launch", "--json"]));
+    assert!(vktr(home.path(), &["stop"]).status.success());
+
+    let restarted: LaunchOutput = last_json(&vktr(home.path(), &["launch", "--json"]));
+    vktr(home.path(), &["stop"]);
+
+    assert_eq!(restarted.port, started.port);
+}
+
 /// A process of this user that isn't vekktord, for a pid file left behind by a crash whose pid
 /// was reused.
 fn unrelated_process() -> smol::process::Child {
