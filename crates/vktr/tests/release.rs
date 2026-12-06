@@ -163,3 +163,32 @@ fn apply_swaps_the_staged_daemon() {
     );
     assert!(!home.path().join("staging/vekktord").exists());
 }
+
+#[test]
+fn apply_waits_for_a_launch_in_progress() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(home.path().join("bin")).unwrap();
+    std::fs::create_dir_all(home.path().join("staging")).unwrap();
+    std::fs::write(home.path().join("bin/vekktord"), b"old").unwrap();
+    std::fs::write(home.path().join("staging/vekktord"), b"new").unwrap();
+    let launch = vktr::lock::LaunchLock::acquire(home.path()).unwrap();
+
+    let applying = {
+        let home = home.path().to_path_buf();
+        std::thread::spawn(move || vktr::release::apply(&home))
+    };
+    // apply can't signal that it is blocked, so give it time to swap if it isn't
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert_eq!(
+        std::fs::read(home.path().join("bin/vekktord")).unwrap(),
+        b"old",
+        "swapped while a launch held the lock"
+    );
+
+    drop(launch);
+    applying.join().unwrap().unwrap();
+    assert_eq!(
+        std::fs::read(home.path().join("bin/vekktord")).unwrap(),
+        b"new"
+    );
+}

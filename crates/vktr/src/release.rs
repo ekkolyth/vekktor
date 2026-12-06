@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 
 use crate::daemon;
+use crate::lock::LaunchLock;
 use crate::process::{self, Command, private_dir};
 
 const REPO: &str = "ekkolyth/vekktor";
@@ -86,12 +87,14 @@ pub fn apply(home: &Path) -> anyhow::Result<()> {
     if !staged.is_file() {
         return Ok(());
     }
+    // a launch between the stop and the rename would start the old binary and survive the swap
+    let _lock = LaunchLock::acquire(home)?;
     let was_running = daemon::stop(home)?;
     let installed = daemon::installed(home);
     private_dir(installed.parent().unwrap_or(home))?;
     std::fs::rename(&staged, &installed)?;
     if was_running {
-        daemon::launch(home, &installed)?;
+        daemon::launch_locked(home, &installed)?;
     }
     println!("Updated vekktord to v{}.", env!("CARGO_PKG_VERSION"));
     Ok(())

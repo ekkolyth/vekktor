@@ -50,6 +50,12 @@ pub fn launch(home: &Path, vekktord: &Path) -> anyhow::Result<LaunchOutput> {
         anyhow::bail!(NOT_INSTALLED);
     }
     let _lock = LaunchLock::acquire(home)?;
+    launch_locked(home, vekktord)
+}
+
+/// `launch` for a caller already holding the `LaunchLock`; taking it again here would wait on
+/// itself.
+pub fn launch_locked(home: &Path, vekktord: &Path) -> anyhow::Result<LaunchOutput> {
     // A live daemon can be slow to answer while it is busy or restarting `serve`. Replacing it
     // would start a second runner on the same database, so it is only ever waited for.
     if let Some(pid) = read_pid(home).filter(|pid| is_vekktord(home, *pid)) {
