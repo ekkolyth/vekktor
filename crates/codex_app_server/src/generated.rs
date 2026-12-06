@@ -39442,3 +39442,68 @@ pub mod error {
     }
 }
 }
+pub mod threaddeleteresponse {
+///`ThreadDeleteResponse`
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+#[serde(transparent)]
+pub struct ThreadDeleteResponse(
+    pub ::serde_json::Map<::std::string::String, ::serde_json::Value>,
+);
+impl ::std::ops::Deref for ThreadDeleteResponse {
+    type Target = ::serde_json::Map<::std::string::String, ::serde_json::Value>;
+    fn deref(&self) -> &::serde_json::Map<::std::string::String, ::serde_json::Value> {
+        &self.0
+    }
+}
+impl ::std::convert::From<ThreadDeleteResponse>
+for ::serde_json::Map<::std::string::String, ::serde_json::Value> {
+    fn from(value: ThreadDeleteResponse) -> Self {
+        value.0
+    }
+}
+impl ::std::convert::From<::serde_json::Map<::std::string::String, ::serde_json::Value>>
+for ThreadDeleteResponse {
+    fn from(
+        value: ::serde_json::Map<::std::string::String, ::serde_json::Value>,
+    ) -> Self {
+        Self(value)
+    }
+}
+}
+pub mod loginaccountresponse {
+///`LoginAccountResponse`
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+#[serde(tag = "type")]
+pub enum LoginAccountResponse {
+    ///ApiKeyv2::LoginAccountResponse
+    #[serde(rename = "apiKey")]
+    ApiKey,
+    ///Chatgptv2::LoginAccountResponse
+    #[serde(rename = "chatgpt")]
+    Chatgpt {
+        ///URL the client should open in a browser to initiate the OAuth flow.
+        #[serde(rename = "authUrl")]
+        auth_url: ::std::string::String,
+        #[serde(rename = "loginId")]
+        login_id: ::std::string::String,
+    },
+    ///ChatgptDeviceCodev2::LoginAccountResponse
+    #[serde(rename = "chatgptDeviceCode")]
+    ChatgptDeviceCode {
+        #[serde(rename = "loginId")]
+        login_id: ::std::string::String,
+        ///One-time code the user must enter after signing in.
+        #[serde(rename = "userCode")]
+        user_code: ::std::string::String,
+        ///URL the client should open in a browser to complete device code authorization.
+        #[serde(rename = "verificationUrl")]
+        verification_url: ::std::string::String,
+    },
+    ///ChatgptAuthTokensv2::LoginAccountResponse
+    #[serde(rename = "chatgptAuthTokens")]
+    ChatgptAuthTokens,
+    ///AmazonBedrockv2::LoginAccountResponse
+    #[serde(rename = "amazonBedrock")]
+    AmazonBedrock,
+}
+}

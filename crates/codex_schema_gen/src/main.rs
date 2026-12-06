@@ -14,6 +14,8 @@ pub const ROOTS: &[&str] = &[
     "TurnInterruptResponse",
     "TurnSteerResponse",
     "GetAccountRateLimitsResponse",
+    "ThreadDeleteResponse",
+    "LoginAccountResponse",
 ];
 
 pub fn generate(schema_dir: &Path) -> anyhow::Result<String> {

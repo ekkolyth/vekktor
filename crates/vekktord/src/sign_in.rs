@@ -4,6 +4,8 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use codex_app_server::CodexClient;
+use codex_app_server::generated::clientrequest::LoginAccountParams;
+use codex_app_server::generated::loginaccountresponse::LoginAccountResponse;
 use codex_app_server::generated::servernotification::AccountLoginCompletedNotification;
 use futures::StreamExt as _;
 use laravel::http::client;
@@ -12,7 +14,6 @@ use laravel::time::ToSpan;
 use protocol::ProviderTaskStatus;
 use protocol::cli::last_error_line;
 use protocol::text::strip_terminal_codes;
-use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -368,8 +369,13 @@ async fn codex_flow(task_id: Ulid, client: &CodexClient) -> laravel::Result<Code
     let mut notifications = client.notifications();
     let login = laravel::task::timeout(CODEX_START_TIMEOUT_SECONDS.seconds(), async {
         usage::initialize_codex(client).await?;
+        let params = LoginAccountParams::Chatgpt {
+            app_brand: None,
+            codex_streamlined_login: None,
+            use_hosted_login_success_page: None,
+        };
         client
-            .request::<_, Value>("account/login/start", json!({ "type": "chatgpt" }))
+            .request::<_, LoginAccountResponse>("account/login/start", params)
             .await
     })
     .await;
@@ -381,10 +387,10 @@ async fn codex_flow(task_id: Ulid, client: &CodexClient) -> laravel::Result<Code
         }
         Err(_) => return Ok(CodexOutcome::failed(CODEX_SIGN_IN_FAILED, None)),
     };
-    let (Some(auth_url), login_id) = (login["authUrl"].as_str(), login["loginId"].as_str()) else {
+    let LoginAccountResponse::Chatgpt { auth_url, login_id } = login else {
         return Ok(CodexOutcome::failed(CODEX_SIGN_IN_FAILED, None));
     };
-    let Some(redirect_uri) = query_value(auth_url, "redirect_uri") else {
+    let Some(redirect_uri) = query_value(&auth_url, "redirect_uri") else {
         return Ok(CodexOutcome::failed(CODEX_SIGN_IN_FAILED, None));
     };
     provider_tasks::set(task_id, ProviderTaskStatus::Running, None, None).await?;
@@ -433,7 +439,7 @@ async fn codex_flow(task_id: Ulid, client: &CodexClient) -> laravel::Result<Code
             ) else {
                 continue;
             };
-            if login_id.is_none_or(|id| params.login_id.as_deref().is_none_or(|got| got == id)) {
+            if params.login_id.as_deref().is_none_or(|got| got == login_id) {
                 return Some(params);
             }
         }

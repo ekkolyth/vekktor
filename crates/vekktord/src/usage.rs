@@ -3,14 +3,16 @@ use std::sync::{Arc, Mutex};
 
 use claude_agent_sdk::{Options, Query};
 use codex_app_server::CodexClient;
+use codex_app_server::generated::clientrequest::{ClientInfo, InitializeParams};
 use codex_app_server::generated::getaccountratelimitsresponse::GetAccountRateLimitsResponse;
+use codex_app_server::generated::initializeresponse::InitializeResponse;
 use laravel::db::{self, Json};
 use laravel::model::update;
 use laravel::time::{Timestamp, ToSpan};
 use protocol::{
     Entity, ProviderUsage, UsageUnavailable, UsageUnavailableReason, UsageWindow, UsageWindowKind,
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::changes;
 use crate::codex_install;
@@ -463,12 +465,15 @@ pub fn spawn_codex(binary: &Path) -> anyhow::Result<CodexClient> {
 }
 
 pub async fn initialize_codex(client: &CodexClient) -> anyhow::Result<()> {
-    let _: Value = client
-        .request(
-            "initialize",
-            json!({ "clientInfo": { "name": "vekktord", "version": env!("CARGO_PKG_VERSION") } }),
-        )
-        .await?;
+    let params = InitializeParams {
+        client_info: ClientInfo {
+            name: "vekktord".into(),
+            title: None,
+            version: env!("CARGO_PKG_VERSION").into(),
+        },
+        capabilities: None,
+    };
+    let _: InitializeResponse = client.request("initialize", params).await?;
     client.notify("initialized", None)
 }
 

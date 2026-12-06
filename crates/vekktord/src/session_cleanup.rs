@@ -3,9 +3,10 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
+use codex_app_server::generated::clientrequest::ThreadDeleteParams;
+use codex_app_server::generated::threaddeleteresponse::ThreadDeleteResponse;
 use codex_app_server::{CodexClient, RpcError};
 use laravel::time::ToSpan;
-use serde_json::{Value, json};
 
 const CODEX_DELETE_TIMEOUT_SECONDS: i64 = 20;
 /// JSON-RPC "invalid request", which Codex answers for an unknown thread.
@@ -138,21 +139,15 @@ pub async fn delete_codex_session(session_id: &str) -> anyhow::Result<()> {
 }
 
 async fn confirm_codex_delete(client: &CodexClient, session_id: &str) -> anyhow::Result<()> {
-    let initialized: Value = client
-        .request(
-            "initialize",
-            json!({ "clientInfo": { "name": "vekktord", "version": env!("CARGO_PKG_VERSION") } }),
-        )
-        .await?;
-    if !initialized["userAgent"].is_string() {
-        bail!("Codex did not initialize.");
-    }
-    client.notify("initialized", None)?;
+    crate::usage::initialize_codex(client).await?;
+    let params = ThreadDeleteParams {
+        thread_id: session_id.to_owned(),
+    };
     match client
-        .request::<_, Value>("thread/delete", json!({ "threadId": session_id }))
+        .request::<_, ThreadDeleteResponse>("thread/delete", params)
         .await
     {
-        Ok(result) if result == json!({}) => Ok(()),
+        Ok(_) => Ok(()),
         Err(error)
             if error.downcast_ref::<RpcError>().is_some_and(|rpc| {
                 rpc.code == CODEX_INVALID_REQUEST
@@ -161,7 +156,6 @@ async fn confirm_codex_delete(client: &CodexClient, session_id: &str) -> anyhow:
         {
             Ok(())
         }
-        Ok(_) => bail!("Codex did not confirm thread deletion."),
         Err(error) => Err(error),
     }
 }
