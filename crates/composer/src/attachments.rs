@@ -381,4 +381,37 @@ mod tests {
             .unwrap();
         assert_eq!(body, b"# notes");
     }
+
+    #[gpui_kit::test]
+    fn a_failed_upload_holds_send_until_it_is_removed(cx: &mut TestAppContext) {
+        let fixture = open_composer(cx, Some(protocol::Provider::Claude));
+        let thread = fixture.composer.read_with(cx, |c, _| c.thread_id());
+        fixture.daemon.respond(
+            &format!("POST /api/attachments?thread_id={}&name=notes.md", thread.0),
+            500,
+            serde_json::Value::Null,
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let notes = dir.path().join("notes.md");
+        std::fs::write(&notes, b"# notes").unwrap();
+        cx.update_window(fixture.window, |_, window, cx| {
+            fixture
+                .composer
+                .update(cx, |c, cx| c.add_files(vec![notes.clone()], window, cx))
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.click(fixture.input.clone(), cx);
+            window.input("see attached", cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+
+        assert!(fixture.events.borrow().is_empty());
+        assert_eq!(
+            fixture.composer.read_with(cx, |c, _| c.attachments.len()),
+            1
+        );
+    }
 }

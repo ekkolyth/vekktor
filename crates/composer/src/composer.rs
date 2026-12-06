@@ -219,10 +219,11 @@ impl Composer {
         if content.is_empty() {
             return;
         }
+        // a failed file stays until it's removed, so the message never goes out without it
         if self
             .attachments
             .iter()
-            .any(|attachment| attachment.status.is_in_progress())
+            .any(|attachment| attachment.status.is_in_progress() || attachment.status.is_failed())
         {
             return;
         }
