@@ -1,0 +1,24 @@
+{"method":"turn/plan/updated","params":{"explanation":null,"plan":[{"step":"Task a [[vktr:task=a]]","status":"pending"},{"step":"Task b [[vktr:task=b]]","status":"pending"}],"threadId":"native-1","turnId":"native-2"}}
+{"method":"turn/plan/updated","params":{"explanation":null,"plan":[{"step":"Task b [[vktr:task=b]]","status":"pending"},{"step":"Renamed task a [[vktr:task=a]]","status":"inProgress"}],"threadId":"native-1","turnId":"native-2"}}
+{"method":"turn/plan/updated","params":{"explanation":null,"plan":[{"step":"Task b [[vktr:task=b]]","status":"pending"},{"step":"Renamed task a [[vktr:task=a]]","status":"completed"}],"threadId":"native-1","turnId":"native-2"}}
+{"method":"turn/completed","params":{"turn":{"status":"completed","error":null,"id":"native-2","rootTurnId":"native-2","items":[]},"threadId":"native-1"}}
+{"method":"thread/status/changed","params":{"status":{"type":"idle"},"threadId":"native-1"}}
+{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"native-3","text":"Observed assistant item"},"turnId":"native-4","threadId":"native-1","completedAtMs":1795992600000}}
+{"method":"item/completed","params":{"item":{"type":"subAgentActivity","model":"gpt-6.2-sol","reasoningEffort":"low","id":"native-5","kind":"started","agentThreadId":"native-6","agentPath":"/root/checklist_worker"},"turnId":"native-4","threadId":"native-1","completedAtMs":1795992600000}}
+{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"native-7","text":"Observed assistant item"},"turnId":"native-8","threadId":"native-6","completedAtMs":1795992600000}}
+{"method":"turn/plan/updated","params":{"explanation":null,"plan":[{"step":"Child task [[vktr:task=c;parent=b]]","status":"pending"}],"threadId":"native-6","turnId":"native-8"}}
+{"method":"turn/plan/updated","params":{"explanation":null,"plan":[{"step":"Child task [[vktr:task=c;parent=b]]","status":"completed"}],"threadId":"native-6","turnId":"native-8"}}
+{"method":"turn/completed","params":{"turn":{"status":"completed","error":null,"id":"native-8","rootTurnId":"native-4","items":[]},"threadId":"native-6"}}
+{"method":"item/completed","params":{"item":{"type":"subAgentActivity","model":null,"reasoningEffort":null,"id":"native-9","kind":"completed","agentThreadId":"native-6","agentPath":"/root/checklist_worker"},"turnId":"native-4","threadId":"native-1","completedAtMs":1795992600000}}
+{"method":"item/completed","params":{"item":{"type":"collabAgentToolCall","id":"native-10","tool":"wait","status":"completed","senderThreadId":"native-1","receiverThreadIds":[],"prompt":null,"model":null,"reasoningEffort":null,"agentsStates":{}},"turnId":"native-4","threadId":"native-1","completedAtMs":1795992600000}}
+{"method":"turn/plan/updated","params":{"explanation":null,"plan":[{"step":"Task b [[vktr:task=b;status=blocked;reason=Awaiting%20input]]","status":"pending"},{"step":"Renamed task a [[vktr:task=a]]","status":"completed"}],"threadId":"native-1","turnId":"native-4"}}
+{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"native-11","text":"Observed assistant item"},"turnId":"native-4","threadId":"native-1","completedAtMs":1795992600000}}
+{"method":"turn/completed","params":{"turn":{"status":"completed","error":null,"id":"native-4","rootTurnId":"native-4","items":[]},"threadId":"native-1"}}
+{"method":"item/started","params":{"item":{"type":"contextCompaction","id":"native-12"},"turnId":"native-13","threadId":"native-1","startedAtMs":1795992600000}}
+{"method":"item/completed","params":{"item":{"type":"contextCompaction","id":"native-12"},"turnId":"native-13","threadId":"native-1","completedAtMs":1795992600000}}
+{"error":{"code":-32603,"message":"failed to submit turn input: ActiveTurnNotSteerable { turn_kind: Compact }"},"id":4}
+{"method":"turn/completed","params":{"turn":{"status":"completed","error":null,"id":"native-13","rootTurnId":"native-13","items":[]},"threadId":"native-1"}}
+{"method":"turn/plan/updated","params":{"explanation":"[[vktr:assign=b;agent=%2Froot%2Fchecklist_worker]]","plan":[{"step":"Task b [[vktr:task=b;status=blocked;reason=Awaiting%20input]]","status":"pending"},{"step":"Task a renamed [[vktr:task=a]]","status":"completed"}],"threadId":"native-1","turnId":"native-14"}}
+{"method":"turn/plan/updated","params":{"explanation":null,"plan":[{"step":"Task b [[vktr:task=b]]","status":"completed"},{"step":"Task a renamed [[vktr:task=a]]","status":"completed"}],"threadId":"native-1","turnId":"native-14"}}
+{"method":"turn/completed","params":{"turn":{"status":"completed","error":null,"id":"native-14","rootTurnId":"native-14","items":[]},"threadId":"native-1"}}
+{"method":"turn/plan/updated","params":{"threadId":"malformed","turnId":"malformed","explanation":123,"plan":[]}}

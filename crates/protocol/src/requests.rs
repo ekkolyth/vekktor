@@ -1,0 +1,150 @@
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::{AttachmentId, CommandId, ProjectId, Provider, ThreadId, Timestamp, WorktreeId};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    NotFound,
+    Invalid,
+    Conflict,
+    TurnRunning,
+    Unauthorized,
+    SetupNotReady,
+    VersionMismatch,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CommandError {
+    pub code: ErrorCode,
+    pub message: String,
+}
+
+/// The body of a command that carries nothing but its id.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CommandOnly {
+    pub command_id: CommandId,
+}
+
+/// The query string of `POST /api/attachments`; the body is the file's raw bytes and its
+/// `content-type` is the file's MIME type.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UploadAttachment {
+    pub thread_id: ThreadId,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CreateProject {
+    pub command_id: CommandId,
+    pub key: String,
+    pub name: String,
+    pub path: String,
+    pub setup_commands: Vec<String>,
+    pub env_globs: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UpdateProject {
+    pub command_id: CommandId,
+    pub name: Option<String>,
+    pub setup_commands: Option<Vec<String>>,
+    pub env_globs: Option<Vec<String>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorktreeChoice {
+    New,
+    Existing(WorktreeId),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CreateThread {
+    pub command_id: CommandId,
+    pub id: ThreadId,
+    pub project_id: Option<ProjectId>,
+    pub worktree: WorktreeChoice,
+    pub provider: Provider,
+    pub model: String,
+    pub content: String,
+    pub attachment_ids: Vec<AttachmentId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SendMessage {
+    pub command_id: CommandId,
+    pub content: String,
+    pub model: String,
+    pub attachment_ids: Vec<AttachmentId>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SnoozeDuration {
+    #[serde(rename = "1h")]
+    OneHour,
+    #[serde(rename = "3h")]
+    ThreeHours,
+    #[serde(rename = "1d")]
+    OneDay,
+    #[serde(rename = "1w")]
+    OneWeek,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadAction {
+    Archive,
+    Unarchive,
+    Snooze(SnoozeDuration),
+    Unsnooze,
+    Rename(String),
+    MarkRead,
+    ContinueOnReset,
+    CancelContinue,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UpdateThread {
+    pub command_id: CommandId,
+    pub action: ThreadAction,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UpdateQueued {
+    pub command_id: CommandId,
+    pub content: String,
+    pub model: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AnswerSecret {
+    pub command_id: CommandId,
+    pub values: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RespondProviderTask {
+    pub command_id: CommandId,
+    pub response: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Pair {
+    pub token: String,
+    pub label: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PairResponse {
+    pub session_token: String,
+}
+
+/// What `vekktord pair:create --json` prints.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PairingToken {
+    pub token: String,
+    pub expires_at: Timestamp,
+}

@@ -1,0 +1,2 @@
+{"type":"control_request","request_id":"cli_1","request":{"subtype":"hook_callback","callback_id":"hook_0","input":{"session_id":"s","transcript_path":"/t","cwd":"/w","hook_event_name":"PreToolUse","tool_name":"Agent","tool_input":{"prompt":"x"},"tool_use_id":"toolu_1"},"tool_use_id":"toolu_1"}}
+{"type":"result","subtype":"success","is_error":false,"result":"done","session_id":"s"}

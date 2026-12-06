@@ -1,0 +1,3 @@
+event: snapshot_required
+data: {"type":"snapshot_required"}
+

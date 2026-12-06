@@ -1,10 +1,17 @@
 # Rust
 /target/
+/crates/vekktord/storage/
+/crates/vekktord/logs/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.sqlite-journal
 
 # Environment
 .env
 .env.*
 !.env.example
+!.env.testing
 
 # OS / editors
 .DS_Store

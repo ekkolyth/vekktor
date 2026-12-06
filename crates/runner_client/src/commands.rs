@@ -1,0 +1,668 @@
+//! One struct per daemon route. Path parameters are `#[serde(skip)]` and the body is
+//! `#[serde(flatten)]`, so a serialized command is exactly its `protocol` body. Write
+//! routes ignore their response (`IgnoredAny`): state arrives through the change log.
+
+use std::collections::BTreeMap;
+
+use http_client::http::Method;
+use protocol::{
+    AnswerSecret, AttachmentId, CommandId, CommandOnly, CreateProject, CreateThread, MessageId,
+    MessagePage, Pair, PairResponse, ProjectId, Provider, ProviderTaskId, QueuedMessageId,
+    RespondProviderTask, SecretId, Snapshot, ThreadAction, ThreadId, UpdateProject, UpdateQueued,
+    UpdateThread, WorktreeChoice, WorktreeId,
+};
+use serde::{
+    Serialize,
+    de::{DeserializeOwned, IgnoredAny},
+};
+
+/// Paths are relative to `Endpoint::base_url()`.
+pub trait Command: Serialize {
+    type Response: DeserializeOwned;
+    const METHOD: Method;
+    fn path(&self) -> String;
+}
+
+fn command_only() -> CommandOnly {
+    CommandOnly {
+        command_id: CommandId::new(),
+    }
+}
+
+#[derive(Serialize)]
+pub struct GetSnapshot;
+
+impl Command for GetSnapshot {
+    type Response = Snapshot;
+    const METHOD: Method = Method::GET;
+    fn path(&self) -> String {
+        "/snapshot".into()
+    }
+}
+
+#[derive(Serialize)]
+pub struct GetMessages {
+    #[serde(skip)]
+    pub thread_id: ThreadId,
+    #[serde(skip)]
+    pub before: Option<MessageId>,
+}
+
+impl Command for GetMessages {
+    type Response = MessagePage;
+    const METHOD: Method = Method::GET;
+    fn path(&self) -> String {
+        match self.before {
+            Some(before) => format!("/threads/{}/messages?before={}", self.thread_id.0, before.0),
+            None => format!("/threads/{}/messages", self.thread_id.0),
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub struct PairWith {
+    #[serde(flatten)]
+    pub body: Pair,
+}
+
+impl Command for PairWith {
+    type Response = PairResponse;
+    const METHOD: Method = Method::POST;
+    fn path(&self) -> String {
+        "/pair".into()
+    }
+}
+
+/// A write route whose body is only its `CommandOnly` id.
+macro_rules! command_only_route {
+    ($name:ident, $id:ident: $id_type:ty, $method:ident, $path:expr) => {
+        #[derive(Serialize)]
+        pub struct $name {
+            #[serde(skip)]
+            pub $id: $id_type,
+            #[serde(flatten)]
+            pub body: CommandOnly,
+        }
+
+        impl $name {
+            pub fn new($id: $id_type) -> Self {
+                Self {
+                    $id,
+                    body: command_only(),
+                }
+            }
+        }
+
+        impl Command for $name {
+            type Response = IgnoredAny;
+            const METHOD: Method = Method::$method;
+            fn path(&self) -> String {
+                let render: fn(&$id_type) -> String = $path;
+                render(&self.$id)
+            }
+        }
+    };
+}
+
+command_only_route!(Interrupt, thread_id: ThreadId, POST, |id| format!(
+    "/threads/{}/interrupt",
+    id.0
+));
+command_only_route!(DeleteThread, thread_id: ThreadId, DELETE, |id| format!(
+    "/threads/{}",
+    id.0
+));
+command_only_route!(RemoveQueued, queued_id: QueuedMessageId, DELETE, |id| {
+    format!("/queued/{}", id.0)
+});
+command_only_route!(SendQueuedNow, queued_id: QueuedMessageId, POST, |id| {
+    format!("/queued/{}/send-now", id.0)
+});
+command_only_route!(DeleteProject, project_id: ProjectId, DELETE, |id| format!(
+    "/projects/{}",
+    id.0
+));
+command_only_route!(RemoveWorktree, worktree_id: WorktreeId, DELETE, |id| {
+    format!("/worktrees/{}", id.0)
+});
+command_only_route!(RetrySetup, worktree_id: WorktreeId, POST, |id| format!(
+    "/worktrees/{}/setup",
+    id.0
+));
+command_only_route!(DeclineSecret, secret_id: SecretId, POST, |id| format!(
+    "/secrets/{}/decline",
+    id.0
+));
+command_only_route!(StartSignIn, provider: Provider, POST, |provider| format!(
+    "/providers/{}/sign-in",
+    provider.as_str()
+));
+command_only_route!(StartUpdate, provider: Provider, POST, |provider| format!(
+    "/providers/{}/update",
+    provider.as_str()
+));
+command_only_route!(RefreshUsage, provider: Provider, POST, |provider| format!(
+    "/providers/{}/usage",
+    provider.as_str()
+));
+command_only_route!(CancelProviderTask, task_id: ProviderTaskId, POST, |id| {
+    format!("/provider-tasks/{}/cancel", id.0)
+});
+
+#[derive(Serialize)]
+pub struct CreateThreadCmd {
+    #[serde(flatten)]
+    pub body: CreateThread,
+}
+
+impl CreateThreadCmd {
+    pub fn new(
+        id: ThreadId,
+        project_id: Option<ProjectId>,
+        worktree: WorktreeChoice,
+        provider: Provider,
+        model: String,
+        content: String,
+        attachment_ids: Vec<AttachmentId>,
+    ) -> Self {
+        Self {
+            body: CreateThread {
+                command_id: CommandId::new(),
+                id,
+                project_id,
+                worktree,
+                provider,
+                model,
+                content,
+                attachment_ids,
+            },
+        }
+    }
+}
+
+impl Command for CreateThreadCmd {
+    type Response = IgnoredAny;
+    const METHOD: Method = Method::POST;
+    fn path(&self) -> String {
+        "/threads".into()
+    }
+}
+
+#[derive(Serialize)]
+pub struct SendMessage {
+    #[serde(skip)]
+    pub thread_id: ThreadId,
+    #[serde(flatten)]
+    pub body: protocol::SendMessage,
+}
+
+impl SendMessage {
+    pub fn new(
+        thread_id: ThreadId,
+        content: String,
+        model: String,
+        attachment_ids: Vec<AttachmentId>,
+    ) -> Self {
+        Self {
+            thread_id,
+            body: protocol::SendMessage {
+                command_id: CommandId::new(),
+                content,
+                model,
+                attachment_ids,
+            },
+        }
+    }
+}
+
+impl Command for SendMessage {
+    type Response = IgnoredAny;
+    const METHOD: Method = Method::POST;
+    fn path(&self) -> String {
+        format!("/threads/{}/messages", self.thread_id.0)
+    }
+}
+
+#[derive(Serialize)]
+pub struct UpdateThreadCmd {
+    #[serde(skip)]
+    pub thread_id: ThreadId,
+    #[serde(flatten)]
+    pub body: UpdateThread,
+}
+
+impl UpdateThreadCmd {
+    pub fn new(thread_id: ThreadId, action: ThreadAction) -> Self {
+        Self {
+            thread_id,
+            body: UpdateThread {
+                command_id: CommandId::new(),
+                action,
+            },
+        }
+    }
+}
+
+impl Command for UpdateThreadCmd {
+    type Response = IgnoredAny;
+    const METHOD: Method = Method::PATCH;
+    fn path(&self) -> String {
+        format!("/threads/{}", self.thread_id.0)
+    }
+}
+
+#[derive(Serialize)]
+pub struct UpdateQueuedCmd {
+    #[serde(skip)]
+    pub queued_id: QueuedMessageId,
+    #[serde(flatten)]
+    pub body: UpdateQueued,
+}
+
+impl UpdateQueuedCmd {
+    pub fn new(queued_id: QueuedMessageId, content: String, model: String) -> Self {
+        Self {
+            queued_id,
+            body: UpdateQueued {
+                command_id: CommandId::new(),
+                content,
+                model,
+            },
+        }
+    }
+}
+
+impl Command for UpdateQueuedCmd {
+    type Response = IgnoredAny;
+    const METHOD: Method = Method::PATCH;
+    fn path(&self) -> String {
+        format!("/queued/{}", self.queued_id.0)
+    }
+}
+
+#[derive(Serialize)]
+pub struct CreateProjectCmd {
+    #[serde(flatten)]
+    pub body: CreateProject,
+}
+
+impl CreateProjectCmd {
+    pub fn new(
+        key: String,
+        name: String,
+        path: String,
+        setup_commands: Vec<String>,
+        env_globs: Vec<String>,
+    ) -> Self {
+        Self {
+            body: CreateProject {
+                command_id: CommandId::new(),
+                key,
+                name,
+                path,
+                setup_commands,
+                env_globs,
+            },
+        }
+    }
+}
+
+impl Command for CreateProjectCmd {
+    type Response = IgnoredAny;
+    const METHOD: Method = Method::POST;
+    fn path(&self) -> String {
+        "/projects".into()
+    }
+}
+
+#[derive(Serialize)]
+pub struct UpdateProjectCmd {
+    #[serde(skip)]
+    pub project_id: ProjectId,
+    #[serde(flatten)]
+    pub body: UpdateProject,
+}
+
+impl UpdateProjectCmd {
+    pub fn new(
+        project_id: ProjectId,
+        name: Option<String>,
+        setup_commands: Option<Vec<String>>,
+        env_globs: Option<Vec<String>>,
+    ) -> Self {
+        Self {
+            project_id,
+            body: UpdateProject {
+                command_id: CommandId::new(),
+                name,
+                setup_commands,
+                env_globs,
+            },
+        }
+    }
+}
+
+impl Command for UpdateProjectCmd {
+    type Response = IgnoredAny;
+    const METHOD: Method = Method::PATCH;
+    fn path(&self) -> String {
+        format!("/projects/{}", self.project_id.0)
+    }
+}
+
+#[derive(Serialize)]
+pub struct AnswerSecretCmd {
+    #[serde(skip)]
+    pub secret_id: SecretId,
+    #[serde(flatten)]
+    pub body: AnswerSecret,
+}
+
+impl AnswerSecretCmd {
+    pub fn new(secret_id: SecretId, values: BTreeMap<String, String>) -> Self {
+        Self {
+            secret_id,
+            body: AnswerSecret {
+                command_id: CommandId::new(),
+                values,
+            },
+        }
+    }
+}
+
+impl Command for AnswerSecretCmd {
+    type Response = IgnoredAny;
+    const METHOD: Method = Method::POST;
+    fn path(&self) -> String {
+        format!("/secrets/{}/answer", self.secret_id.0)
+    }
+}
+
+#[derive(Serialize)]
+pub struct RespondProviderTaskCmd {
+    #[serde(skip)]
+    pub task_id: ProviderTaskId,
+    #[serde(flatten)]
+    pub body: RespondProviderTask,
+}
+
+impl RespondProviderTaskCmd {
+    pub fn new(task_id: ProviderTaskId, response: String) -> Self {
+        Self {
+            task_id,
+            body: RespondProviderTask {
+                command_id: CommandId::new(),
+                response,
+            },
+        }
+    }
+}
+
+impl Command for RespondProviderTaskCmd {
+    type Response = IgnoredAny;
+    const METHOD: Method = Method::POST;
+    fn path(&self) -> String {
+        format!("/provider-tasks/{}/respond", self.task_id.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{sample, sample_value};
+
+    #[test]
+    fn every_read_model_sample_decodes() {
+        let _: protocol::Snapshot = sample("snapshot.json");
+        let _: protocol::MessagePage = sample("message-page.json");
+        let _: protocol::CommandError = sample("command-error.json");
+        let _: protocol::PairResponse = sample("pair-response.json");
+        let _: protocol::StreamFrame = sample("stream-frame-change.json");
+        let _: protocol::StreamFrame = sample("stream-frame-snapshot-required.json");
+        let mut changes = 0;
+        for entry in std::fs::read_dir(crate::test_support::contracts_dir()).unwrap() {
+            let name = entry.unwrap().file_name().into_string().unwrap();
+            if name.starts_with("change-") && name.ends_with(".json") {
+                let _: protocol::Change = sample(&name);
+                changes += 1;
+            }
+        }
+        assert!(changes > 0, "no change-*.json samples found");
+    }
+
+    /// The fields the client reads are present in the samples, so a renamed field fails
+    /// here instead of silently decoding as empty.
+    #[test]
+    fn snapshot_and_first_page_carry_the_approved_additions() {
+        let snapshot = sample_value("snapshot.json");
+        assert!(snapshot["turns"].is_array(), "snapshot.json has no turns");
+        assert!(
+            snapshot["providers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|provider| provider.get("pinned_version").is_some())
+        );
+        let page = sample_value("message-page.json");
+        for field in ["checklist", "checklist_tasks", "checklist_agent_runs"] {
+            assert!(
+                page.get(field).is_some(),
+                "message-page.json has no {field}"
+            );
+        }
+    }
+
+    /// The client produces request bodies, so it is the producer side for them: each
+    /// command struct (path ids skipped, body flattened) must serialize to exactly the
+    /// frozen sample the daemon's tests parse. A wrong `#[serde(flatten)]` or a missing
+    /// `#[serde(skip)]` on any struct fails here.
+    #[test]
+    fn request_bodies_match_their_samples() {
+        let thread_id = protocol::ThreadId(ulid::Ulid::nil());
+        let id = ulid::Ulid::nil();
+        fn check<C: Command>(name: &str, command: &C) {
+            assert_eq!(
+                serde_json::to_value(command).unwrap(),
+                sample_value(name),
+                "{name}: the client command does not serialize to its sample"
+            );
+        }
+        check(
+            "send-message.json",
+            &SendMessage {
+                thread_id,
+                body: sample("send-message.json"),
+            },
+        );
+        check(
+            "command-only.json",
+            &Interrupt {
+                thread_id,
+                body: sample("command-only.json"),
+            },
+        );
+        check(
+            "create-thread.json",
+            &CreateThreadCmd {
+                body: sample("create-thread.json"),
+            },
+        );
+        check(
+            "create-thread-existing-worktree.json",
+            &CreateThreadCmd {
+                body: sample("create-thread-existing-worktree.json"),
+            },
+        );
+        for name in [
+            "update-thread-archive.json",
+            "update-thread-rename.json",
+            "update-thread-snooze.json",
+        ] {
+            check(
+                name,
+                &UpdateThreadCmd {
+                    thread_id,
+                    body: sample(name),
+                },
+            );
+        }
+        check(
+            "update-queued.json",
+            &UpdateQueuedCmd {
+                queued_id: protocol::QueuedMessageId(id),
+                body: sample("update-queued.json"),
+            },
+        );
+        check(
+            "create-project.json",
+            &CreateProjectCmd {
+                body: sample("create-project.json"),
+            },
+        );
+        check(
+            "update-project.json",
+            &UpdateProjectCmd {
+                project_id: protocol::ProjectId(id),
+                body: sample("update-project.json"),
+            },
+        );
+        check(
+            "answer-secret.json",
+            &AnswerSecretCmd {
+                secret_id: protocol::SecretId(id),
+                body: sample("answer-secret.json"),
+            },
+        );
+        check(
+            "respond-provider-task.json",
+            &RespondProviderTaskCmd {
+                task_id: protocol::ProviderTaskId(id),
+                body: sample("respond-provider-task.json"),
+            },
+        );
+        check(
+            "pair.json",
+            &PairWith {
+                body: sample("pair.json"),
+            },
+        );
+        // Every route whose body is `CommandOnly`.
+        let only = || -> protocol::CommandOnly { sample("command-only.json") };
+        check(
+            "command-only.json",
+            &DeleteThread {
+                thread_id,
+                body: only(),
+            },
+        );
+        check(
+            "command-only.json",
+            &RemoveQueued {
+                queued_id: protocol::QueuedMessageId(id),
+                body: only(),
+            },
+        );
+        check(
+            "command-only.json",
+            &SendQueuedNow {
+                queued_id: protocol::QueuedMessageId(id),
+                body: only(),
+            },
+        );
+        check(
+            "command-only.json",
+            &DeleteProject {
+                project_id: protocol::ProjectId(id),
+                body: only(),
+            },
+        );
+        check(
+            "command-only.json",
+            &RemoveWorktree {
+                worktree_id: protocol::WorktreeId(id),
+                body: only(),
+            },
+        );
+        check(
+            "command-only.json",
+            &RetrySetup {
+                worktree_id: protocol::WorktreeId(id),
+                body: only(),
+            },
+        );
+        check(
+            "command-only.json",
+            &DeclineSecret {
+                secret_id: protocol::SecretId(id),
+                body: only(),
+            },
+        );
+        check(
+            "command-only.json",
+            &StartSignIn {
+                provider: protocol::Provider::Codex,
+                body: only(),
+            },
+        );
+        check(
+            "command-only.json",
+            &StartUpdate {
+                provider: protocol::Provider::Codex,
+                body: only(),
+            },
+        );
+        check(
+            "command-only.json",
+            &RefreshUsage {
+                provider: protocol::Provider::Codex,
+                body: only(),
+            },
+        );
+        check(
+            "command-only.json",
+            &CancelProviderTask {
+                task_id: protocol::ProviderTaskId(id),
+                body: only(),
+            },
+        );
+        // GET commands send no body; their path ids are skipped too.
+        assert_eq!(
+            serde_json::to_value(GetMessages {
+                thread_id,
+                before: None
+            })
+            .unwrap(),
+            serde_json::json!({})
+        );
+    }
+
+    #[test]
+    fn paths_render_ids_and_the_provider_slug() {
+        let thread_id = protocol::ThreadId(ulid::Ulid::nil());
+        assert_eq!(
+            SendMessage {
+                thread_id,
+                body: sample("send-message.json")
+            }
+            .path(),
+            format!("/threads/{}/messages", thread_id.0)
+        );
+        assert_eq!(
+            StartSignIn {
+                provider: protocol::Provider::Codex,
+                body: sample("command-only.json")
+            }
+            .path(),
+            "/providers/codex/sign-in"
+        );
+        assert_eq!(
+            DeleteProject {
+                project_id: protocol::ProjectId(ulid::Ulid::nil()),
+                body: sample("command-only.json")
+            }
+            .path(),
+            format!("/projects/{}", ulid::Ulid::nil())
+        );
+        assert_eq!(<DeleteProject as Command>::METHOD, Method::DELETE);
+    }
+}

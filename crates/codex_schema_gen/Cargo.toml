@@ -1,0 +1,20 @@
+[package]
+name = "codex_schema_gen"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "codex_schema_gen"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+prettyplease.workspace = true
+schemars.workspace = true
+serde_json.workspace = true
+syn.workspace = true
+typify.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,52 @@
+use laravel::db::Json;
+use laravel::model::model;
+use laravel::str::Ulid;
+use laravel::time::Timestamp;
+
+use super::TurnStatus;
+
+#[model]
+pub struct Turn {
+    pub id: Ulid,
+    pub thread_id: Ulid,
+    #[default]
+    pub status: TurnStatus,
+    pub model: String,
+    #[default]
+    pub interrupt_requested: bool,
+    #[default]
+    pub waiting_on_tasks: bool,
+    pub user_message_id: Ulid,
+    pub assistant_message_id: Option<Ulid>,
+    pub secret_capability_hash: Option<String>,
+    pub process_identity: Option<Json<protocol::process::ProcessIdentity>>,
+    #[default]
+    pub usage_limited: bool,
+    pub usage_resets_at: Option<Timestamp>,
+    pub error: Option<String>,
+    pub created_at: Timestamp,
+    pub started_at: Option<Timestamp>,
+    pub completed_at: Option<Timestamp>,
+}
+
+impl From<&Turn> for protocol::Turn {
+    fn from(turn: &Turn) -> Self {
+        Self {
+            id: protocol::TurnId(turn.id),
+            thread_id: protocol::ThreadId(turn.thread_id),
+            status: turn.status.into(),
+            model: turn.model.clone(),
+            interrupt_requested: turn.interrupt_requested,
+            waiting_on_tasks: turn.waiting_on_tasks,
+            user_message_id: protocol::MessageId(turn.user_message_id),
+            assistant_message_id: turn.assistant_message_id.map(protocol::MessageId),
+            secret_capability_hash: turn.secret_capability_hash.clone(),
+            usage_limited: turn.usage_limited,
+            usage_resets_at: turn.usage_resets_at,
+            error: turn.error.clone(),
+            created_at: turn.created_at,
+            started_at: turn.started_at,
+            completed_at: turn.completed_at,
+        }
+    }
+}

@@ -1,0 +1,93 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/claude_agent_sdk",
+    "crates/codex_app_server",
+    "crates/codex_schema_gen",
+    "crates/composer",
+    "crates/protocol",
+    "crates/providers",
+    "crates/runner_client",
+    "crates/sandbox",
+    "crates/settings_views",
+    "crates/shell",
+    "crates/test_stubs",
+    "crates/thread_list",
+    "crates/thread_view",
+    "crates/vekktor",
+    "crates/vekktord",
+    "crates/vktr",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+anyhow = "1"
+axum = "0.8"
+base64 = "0.22"
+claude_agent_sdk = { path = "crates/claude_agent_sdk" }
+clap = "4.6"
+codex_app_server = { path = "crates/codex_app_server" }
+composer = { path = "crates/composer" }
+futures = "0.3"
+gpui-kit = "0.12"
+gpui-pre-http-client = "=0.3.15"
+gpui-pre-reqwest-client = "=0.3.15"
+hex = "0.4"
+jiff = { version = "1", features = ["serde"] }
+laravel-rust = { version = "0.2", features = ["database-sqlite"] }
+libc = "0.2"
+log = "0.4"
+lsp-types = { version = "0.97.0", features = ["proposed"] }
+mimalloc = "0.1"
+prettyplease = "0.2"
+protocol = { path = "crates/protocol" }
+providers = { path = "crates/providers" }
+rand = "0.9"
+regex = "1"
+rmcp = { version = "3.12", features = ["server", "macros", "transport-streamable-http-server"] }
+runner_client = { path = "crates/runner_client" }
+sandbox = { path = "crates/sandbox" }
+schemars = "0.8.22"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+settings_views = { path = "crates/settings_views" }
+sha2 = "0.11"
+shell = { path = "crates/shell" }
+smol = "2"
+syn = { version = "2", features = ["full"] }
+tempfile = "3.27"
+test_stubs = { path = "crates/test_stubs" }
+thread_list = { path = "crates/thread_list" }
+thread_view = { path = "crates/thread_view" }
+thiserror = "2"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "process", "rt", "sync", "time"] }
+tracing = "0.1"
+tower = { version = "0.5", features = ["util"] }
+typify = "0.10.2"
+ulid = { version = "1", features = ["serde"] }
+vktr = { path = "crates/vktr" }
+
+[workspace.lints.rust]
+unexpected_cfgs = { level = "allow" }
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+declare_interior_mutable_const = "deny"
+redundant_clone = "deny"
+disallowed_methods = "deny"
+style = { level = "allow", priority = -1 }
+type_complexity = "allow"
+too_many_arguments = "allow"
+large_enum_variant = "allow"
+
+# Line tables keep panic and backtrace locations while making builds faster and binaries smaller.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

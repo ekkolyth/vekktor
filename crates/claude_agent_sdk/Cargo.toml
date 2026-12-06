@@ -1,0 +1,26 @@
+[package]
+name = "claude_agent_sdk"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/claude_agent_sdk.rs"
+
+[dependencies]
+anyhow.workspace = true
+futures.workspace = true
+hex.workspace = true
+libc.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "sync", "time"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+test_stubs.workspace = true
+
+[lints]
+workspace = true

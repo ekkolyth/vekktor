@@ -1,0 +1,412 @@
+use std::fmt;
+use std::str::FromStr;
+
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    AttachmentId, MessageId, ProjectId, ProviderTaskId, QueuedMessageId, SecretId, TaskId,
+    ThreadId, Timestamp, ToolEventId, TurnId, WorktreeId,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Provider {
+    Claude,
+    Codex,
+}
+
+impl Provider {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownProvider(pub String);
+
+impl fmt::Display for UnknownProvider {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "unknown provider `{}`", self.0)
+    }
+}
+
+impl std::error::Error for UnknownProvider {}
+
+impl FromStr for Provider {
+    type Err = UnknownProvider;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match text {
+            "claude" => Ok(Self::Claude),
+            "codex" => Ok(Self::Codex),
+            other => Err(UnknownProvider(other.to_owned())),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SetupStatus {
+    Pending,
+    Running,
+    Ready,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnStatus {
+    Pending,
+    Running,
+    Completed,
+    Interrupted,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    User,
+    Assistant,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolStatus {
+    Running,
+    Complete,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskStatus {
+    Running,
+    Completed,
+    Failed,
+    Stopped,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SecretStatus {
+    Pending,
+    Saved,
+    Declined,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderTaskKind {
+    SignIn,
+    Update,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderTaskStatus {
+    Pending,
+    Running,
+    Waiting,
+    Completed,
+    Failed,
+    Canceled,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageWindowKind {
+    Session,
+    Weekly,
+    Monthly,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageUnavailableReason {
+    Unsupported,
+    ProbeFailed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChecklistTaskStatus {
+    Pending,
+    InProgress,
+    Blocked,
+    Completed,
+    Cancelled,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlockedOn {
+    UserInput,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionState {
+    Pending,
+    Running,
+    Waiting,
+    Completed,
+    Interrupted,
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Project {
+    pub id: ProjectId,
+    pub key: String,
+    pub name: String,
+    pub path: String,
+    pub default_branch: Option<String>,
+    pub setup_commands: Vec<String>,
+    pub env_globs: Vec<String>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+    pub removed_at: Option<Timestamp>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Worktree {
+    pub id: WorktreeId,
+    pub project_id: ProjectId,
+    pub name: String,
+    pub folder: String,
+    pub branch: String,
+    pub path: Option<String>,
+    pub setup_status: SetupStatus,
+    pub setup_error: Option<String>,
+    pub created_at: Timestamp,
+    pub last_used_at: Timestamp,
+    pub removed_at: Option<Timestamp>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Thread {
+    pub id: ThreadId,
+    pub project_id: Option<ProjectId>,
+    pub worktree_id: Option<WorktreeId>,
+    pub title: String,
+    pub provider: Provider,
+    pub model: String,
+    pub provider_session_id: Option<String>,
+    pub archived_at: Option<Timestamp>,
+    pub snoozed_until: Option<Timestamp>,
+    pub continue_at: Option<Timestamp>,
+    pub renamed_at: Option<Timestamp>,
+    pub read_at: Option<Timestamp>,
+    pub deleted_at: Option<Timestamp>,
+    pub created_at: Timestamp,
+    pub last_message_at: Timestamp,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Turn {
+    pub id: TurnId,
+    pub thread_id: ThreadId,
+    pub status: TurnStatus,
+    pub model: String,
+    pub interrupt_requested: bool,
+    pub waiting_on_tasks: bool,
+    pub user_message_id: MessageId,
+    pub assistant_message_id: Option<MessageId>,
+    pub secret_capability_hash: Option<String>,
+    pub usage_limited: bool,
+    pub usage_resets_at: Option<Timestamp>,
+    pub error: Option<String>,
+    pub created_at: Timestamp,
+    pub started_at: Option<Timestamp>,
+    pub completed_at: Option<Timestamp>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Message {
+    pub id: MessageId,
+    pub thread_id: ThreadId,
+    pub turn_id: Option<TurnId>,
+    pub role: Role,
+    pub content: String,
+    pub thinking: Option<String>,
+    pub streaming: bool,
+    pub events_truncated: bool,
+    pub error: Option<String>,
+    pub created_at: Timestamp,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ToolEvent {
+    pub id: ToolEventId,
+    pub message_id: MessageId,
+    pub task_id: Option<TaskId>,
+    pub tool_id: String,
+    pub name: String,
+    pub preview: Option<String>,
+    pub status: ToolStatus,
+    pub progress: Option<String>,
+    pub output: Option<String>,
+    pub output_truncated: bool,
+    pub risk_flagged: bool,
+    pub started_at: Timestamp,
+    pub completed_at: Option<Timestamp>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Task {
+    pub id: TaskId,
+    pub message_id: MessageId,
+    pub native_task_id: String,
+    pub tool_id: Option<String>,
+    pub parent_task_id: Option<TaskId>,
+    pub subagent_type: Option<String>,
+    pub description: String,
+    pub status: TaskStatus,
+    pub background: bool,
+    pub last_tool: Option<String>,
+    pub summary: Option<String>,
+    pub tool_uses: Option<i64>,
+    pub tokens: Option<i64>,
+    pub started_at: Timestamp,
+    pub completed_at: Option<Timestamp>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct QueuedMessage {
+    pub id: QueuedMessageId,
+    pub thread_id: ThreadId,
+    pub content: String,
+    pub model: String,
+    pub send_now_requested: bool,
+    pub created_at: Timestamp,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Attachment {
+    pub id: AttachmentId,
+    pub thread_id: ThreadId,
+    pub message_id: Option<MessageId>,
+    pub queued_message_id: Option<QueuedMessageId>,
+    pub name: String,
+    pub mime: String,
+    pub size_bytes: i64,
+    pub storage_path: String,
+    pub created_at: Timestamp,
+    pub expires_at: Option<Timestamp>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SecretField {
+    pub name: String,
+    pub label: String,
+    pub placeholder: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Secret {
+    pub id: SecretId,
+    pub thread_id: ThreadId,
+    pub label: String,
+    pub reason: String,
+    pub url: Option<String>,
+    pub fields: Vec<SecretField>,
+    pub status: SecretStatus,
+    pub error: Option<String>,
+    pub created_at: Timestamp,
+    pub removed_at: Option<Timestamp>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Skill {
+    pub name: String,
+    pub description: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UsageWindow {
+    pub id: String,
+    pub kind: UsageWindowKind,
+    pub label: String,
+    pub used_percent: f64,
+    pub resets_at: Option<Timestamp>,
+    pub window_duration_mins: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UsageUnavailable {
+    pub reason: UsageUnavailableReason,
+    pub message: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ProviderUsage {
+    pub checked_at: Timestamp,
+    pub windows: Vec<UsageWindow>,
+    pub unavailable: Option<UsageUnavailable>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ProviderStatus {
+    pub provider: Provider,
+    pub signed_in: bool,
+    pub account: Option<String>,
+    pub version: Option<String>,
+    pub latest_version: Option<String>,
+    pub pinned_version: Option<String>,
+    pub skills: Vec<Skill>,
+    pub usage: Option<ProviderUsage>,
+    pub checked_at: Timestamp,
+}
+
+/// `response` (the single-use paste) is deliberately absent: EkkoOS never returns it to
+/// clients.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ProviderTask {
+    pub id: ProviderTaskId,
+    pub provider: Provider,
+    pub kind: ProviderTaskKind,
+    pub status: ProviderTaskStatus,
+    pub url: Option<String>,
+    pub error: Option<String>,
+    pub created_at: Timestamp,
+    pub started_at: Option<Timestamp>,
+    pub completed_at: Option<Timestamp>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Checklist {
+    pub id: String,
+    pub thread_id: ThreadId,
+    pub title: String,
+    pub revision: i64,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ChecklistTask {
+    pub id: String,
+    pub checklist_id: String,
+    pub parent_task_id: Option<String>,
+    pub owner_agent_id: String,
+    pub title: String,
+    pub position: i64,
+    pub status_explanation: Option<String>,
+    pub status: ChecklistTaskStatus,
+    pub blocked_on: Option<BlockedOn>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ChecklistAgentRun {
+    pub id: String,
+    pub agent_id: String,
+    pub checklist_id: String,
+    pub provider: Provider,
+    pub parent_agent_id: Option<String>,
+    pub assigned_task_id: Option<String>,
+    pub execution_state: ExecutionState,
+}

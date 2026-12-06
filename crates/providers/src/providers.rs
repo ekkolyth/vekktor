@@ -1,0 +1,120 @@
+use futures::{future::BoxFuture, stream::BoxStream};
+use std::{path::PathBuf, sync::Arc};
+
+pub mod checklist;
+pub mod claude;
+pub mod codex;
+pub mod fake;
+pub mod limits;
+pub mod messages;
+pub mod process;
+mod registry;
+pub mod skills;
+mod snapshot;
+
+pub use checklist::ChecklistTurn;
+pub use protocol::checklist::ChecklistUpdate;
+pub use protocol::process::ProcessIdentity;
+pub use registry::{SessionKey, SessionLease, SessionRegistry};
+
+#[derive(Clone)]
+pub struct SessionConfig {
+    pub cwd: PathBuf,
+    pub sandbox: Arc<dyn sandbox::Sandbox>,
+    pub policy: sandbox::Policy,
+    pub model: String,
+    pub resume: Option<String>,
+    pub instructions: String,
+    pub mcp: McpConfig,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct McpConfig {
+    pub url: String,
+    pub bearer: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Prompt {
+    pub text: String,
+    /// The note naming each attached file, sent after the text. Kept apart from `text` so skill
+    /// mentions are read from what the user wrote and the note goes out once.
+    pub attachment_text: String,
+    pub images: Vec<PathBuf>,
+    pub files: Vec<PathBuf>,
+    pub checklist: Option<ChecklistTurn>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ProviderEvent {
+    SessionId(String),
+    /// the assistant message's full current content; the stored content is replaced, never appended to
+    Text(String),
+    /// the full current thinking; replaces
+    Thinking(String),
+    ToolStarted(ToolStart),
+    /// reserved: neither provider streams tool output
+    ToolOutput {
+        tool_id: String,
+        output: String,
+    },
+    ToolCompleted {
+        tool_id: String,
+        output: Option<String>,
+    },
+    TaskUpdated(TaskUpdate),
+    /// a change to the thread's checklist; the daemon numbers and stores it
+    Checklist(ChecklistUpdate),
+    /// always immediately followed by `Failed`
+    UsageLimit {
+        resets_at: Option<protocol::Timestamp>,
+    },
+    WaitingOnTasks(bool),
+    Completed,
+    Interrupted,
+    Failed(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolStart {
+    pub tool_id: String,
+    pub name: String,
+    pub preview: Option<String>,
+    pub task_native_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TaskUpdate {
+    pub native_task_id: String,
+    pub tool_id: Option<String>,
+    pub parent_native_task_id: Option<String>,
+    pub subagent_type: Option<String>,
+    pub description: String,
+    pub status: protocol::TaskStatus,
+    pub background: bool,
+    pub last_tool: Option<String>,
+    pub summary: Option<String>,
+    pub tool_uses: Option<i64>,
+    pub tokens: Option<i64>,
+    pub started_at: protocol::Timestamp,
+    pub completed_at: Option<protocol::Timestamp>,
+}
+
+pub trait Provider: Send + Sync {
+    fn kind(&self) -> protocol::Provider;
+    fn open(&self, config: SessionConfig) -> BoxFuture<'static, anyhow::Result<Box<dyn Session>>>;
+}
+
+pub trait Session: Send {
+    fn send(
+        &mut self,
+        prompt: Prompt,
+    ) -> BoxFuture<'_, anyhow::Result<BoxStream<'static, ProviderEvent>>>;
+    fn interrupt(&mut self) -> BoxFuture<'_, anyhow::Result<()>>;
+    fn close(self: Box<Self>) -> BoxFuture<'static, ()>;
+    /// false after a stall, an exit, an oversized frame or an interrupt that stopped the lineage
+    fn is_reusable(&self) -> bool;
+    /// the running provider process's group id (its pid, since both providers spawn with
+    /// `process_group(0)`) and start token; `None` when no process runs
+    fn process_group_id(&self) -> Option<ProcessIdentity>;
+}

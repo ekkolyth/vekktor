@@ -1,0 +1,189 @@
+{
+    "empty": {
+        "checklist": null,
+        "tasks": [],
+        "runs": [],
+        "identity": {
+            "agents": [],
+            "attempts": [],
+            "acceptedTools": []
+        },
+        "bindings": [],
+        "cursor": null,
+        "revision": 0
+    },
+    "active": {
+        "checklist": {
+            "id": "checklist",
+            "threadId": "thread",
+            "title": "Checklist",
+            "revision": 1,
+            "createdAt": 1796155371549,
+            "updatedAt": 1796155371551
+        },
+        "tasks": [
+            {
+                "id": "a",
+                "checklistId": "checklist",
+                "parentTaskId": null,
+                "ownerAgentId": "root",
+                "title": "Task a",
+                "position": 0,
+                "status": "pending",
+                "statusExplanation": null
+            },
+            {
+                "id": "b",
+                "checklistId": "checklist",
+                "parentTaskId": "a",
+                "ownerAgentId": "root",
+                "title": "Task b",
+                "position": 0,
+                "status": "pending",
+                "statusExplanation": null
+            }
+        ],
+        "runs": [
+            {
+                "id": "turn",
+                "agentId": "root",
+                "checklistId": "checklist",
+                "provider": "codex",
+                "parentAgentId": null,
+                "assignedTaskId": null,
+                "executionState": "running"
+            }
+        ],
+        "identity": {
+            "agents": [
+                {
+                    "key": {
+                        "provider": "codex",
+                        "rootSessionId": "session",
+                        "nativeAgentId": "session"
+                    },
+                    "agentId": "root",
+                    "parentAgentId": null,
+                    "agentPath": null,
+                    "kind": "root",
+                    "forwardedParentToolUseIds": []
+                }
+            ],
+            "attempts": [
+                {
+                    "runId": "turn",
+                    "key": {
+                        "provider": "codex",
+                        "rootSessionId": "session",
+                        "threadId": "session",
+                        "nativeTurnId": "native-turn"
+                    },
+                    "writerId": "edb3c466-5073-4692-a913-2583156cf6cd",
+                    "originTurnId": "turn",
+                    "launchingRunId": null,
+                    "launchId": null
+                }
+            ],
+            "acceptedTools": []
+        },
+        "bindings": [],
+        "cursor": {
+            "writerId": "edb3c466-5073-4692-a913-2583156cf6cd",
+            "sequence": 2,
+            "lastEnvelopeDigest": "d169a3a116cdc38aeea5bdc71467ba828635cadd08be60c132a3a734e76521ec",
+            "acknowledgedRevision": 1
+        },
+        "revision": 1
+    },
+    "claudeActive": {
+        "checklist": {
+            "id": "checklist",
+            "threadId": "thread",
+            "title": "Checklist",
+            "revision": 1,
+            "createdAt": 1796155371549,
+            "updatedAt": 1796155371551
+        },
+        "tasks": [
+            {
+                "id": "a",
+                "checklistId": "checklist",
+                "parentTaskId": null,
+                "ownerAgentId": "root",
+                "title": "Task a",
+                "position": 0,
+                "status": "pending",
+                "statusExplanation": null
+            },
+            {
+                "id": "b",
+                "checklistId": "checklist",
+                "parentTaskId": "a",
+                "ownerAgentId": "root",
+                "title": "Task b",
+                "position": 0,
+                "status": "pending",
+                "statusExplanation": null
+            }
+        ],
+        "runs": [
+            {
+                "id": "turn",
+                "agentId": "root",
+                "checklistId": "checklist",
+                "provider": "claude",
+                "parentAgentId": null,
+                "assignedTaskId": null,
+                "executionState": "running"
+            }
+        ],
+        "identity": {
+            "agents": [
+                {
+                    "key": {
+                        "provider": "claude",
+                        "rootSessionId": "session",
+                        "nativeAgentId": "session"
+                    },
+                    "agentId": "root",
+                    "parentAgentId": null,
+                    "agentPath": null,
+                    "kind": "root",
+                    "forwardedParentToolUseIds": []
+                }
+            ],
+            "attempts": [
+                {
+                    "runId": "turn",
+                    "key": {
+                        "provider": "claude",
+                        "rootSessionId": "session",
+                        "agentId": "session",
+                        "nativeRunId": "turn"
+                    },
+                    "writerId": "edb3c466-5073-4692-a913-2583156cf6cd",
+                    "originTurnId": "turn",
+                    "launchingRunId": null,
+                    "launchId": null
+                }
+            ],
+            "acceptedTools": [
+                {
+                    "runId": "turn",
+                    "toolUseId": "tool-1"
+                }
+            ]
+        },
+        "bindings": [
+            {
+                "provider": "claude",
+                "sessionId": "session",
+                "nativeTaskId": "1",
+                "taskId": "a",
+                "nativeStatus": "pending"
+            }
+        ],
+        "cursor": null,
+        "revision": 1
+    }
+}

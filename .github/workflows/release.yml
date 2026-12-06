@@ -1,0 +1,166 @@
+name: Release
+
+on:
+    push:
+        branches: [main]
+        paths:
+            - "crates/**"
+            - "Cargo.toml"
+            - "Cargo.lock"
+            - "rust-toolchain.toml"
+            - ".github/workflows/release.yml"
+    workflow_dispatch:
+
+# "Latest release" is resolved as the first v* tag in GitHub's newest-first
+# /releases list, which orders by release creation time, not by version. Two
+# overlapping runs can create releases out of version order, making an older
+# build resolve as latest. Serializing the workflow keeps creation order equal
+# to version order; cancel-in-progress stays false so a running release is never
+# cut short. GitHub keeps one queued run per group, so a newer push can replace
+# a queued one; the surviving run reads the newer version and releases that.
+concurrency:
+    group: release
+    cancel-in-progress: false
+
+permissions:
+    contents: read
+
+jobs:
+    # A push that leaves the workspace version on an existing tag builds
+    # nothing.
+    prep:
+        runs-on: [self-hosted, lab]
+        outputs:
+            version: ${{ steps.version.outputs.version }}
+            tag: ${{ steps.version.outputs.tag }}
+            release: ${{ steps.version.outputs.release }}
+        steps:
+            - uses: actions/checkout@v7
+            - id: version
+              run: |
+                  version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml | head -n 1)
+                  tag="v$version"
+                  echo "version=$version" >>"$GITHUB_OUTPUT"
+                  echo "tag=$tag" >>"$GITHUB_OUTPUT"
+                  # 2 is "no such tag"; anything else is a failed lookup, which
+                  # must not read as an unreleased version
+                  status=0
+                  git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null || status=$?
+                  case $status in
+                      0) echo "$tag is already released"; echo "release=false" >>"$GITHUB_OUTPUT" ;;
+                      2) echo "release=true" >>"$GITHUB_OUTPUT" ;;
+                      *) exit "$status" ;;
+                  esac
+
+    build-macos:
+        needs: prep
+        if: needs.prep.outputs.release == 'true'
+        runs-on: [self-hosted, lab]
+        steps:
+            - uses: actions/checkout@v7
+            # build-macos and build-linux both start the moment prep finishes,
+            # on two lab runners that share one $HOME — so they race each other
+            # over ~/.cargo and ~/.rustup. Must precede the toolchain step,
+            # which installs rustup into CARGO_HOME and the toolchain into
+            # RUSTUP_HOME.
+            - name: Scope cargo and rustup homes to this runner
+              run: |
+                  base="$HOME/.cache/ci/$RUNNER_NAME"
+                  mkdir -p "$base/cargo" "$base/rustup"
+                  echo "CARGO_HOME=$base/cargo" >> "$GITHUB_ENV"
+                  echo "RUSTUP_HOME=$base/rustup" >> "$GITHUB_ENV"
+            - uses: dtolnay/rust-toolchain@stable
+              with:
+                  toolchain: 1.100.1
+                  targets: aarch64-apple-darwin
+            - uses: Swatinem/rust-cache@v2
+            - name: Install cargo-zigbuild
+              run: |
+                  python3 -m venv /tmp/zigvenv
+                  /tmp/zigvenv/bin/pip install --quiet cargo-zigbuild==0.23.0 ziglang==0.16.0
+                  echo "/tmp/zigvenv/bin" >> "$GITHUB_PATH"
+            - name: Build
+              run: cargo zigbuild --release --target aarch64-apple-darwin -p vktr -p vekktord
+            - uses: actions/upload-artifact@v7
+              with:
+                  name: vktr-aarch64-apple-darwin
+                  path: target/aarch64-apple-darwin/release/vktr
+            - uses: actions/upload-artifact@v7
+              with:
+                  name: vekktord-aarch64-apple-darwin
+                  path: target/aarch64-apple-darwin/release/vekktord
+
+    build-linux:
+        needs: prep
+        if: needs.prep.outputs.release == 'true'
+        runs-on: [self-hosted, lab]
+        steps:
+            - uses: actions/checkout@v7
+            # See build-macos: same shared-$HOME race over ~/.cargo and
+            # ~/.rustup, same ordering requirement against the toolchain step.
+            - name: Scope cargo and rustup homes to this runner
+              run: |
+                  base="$HOME/.cache/ci/$RUNNER_NAME"
+                  mkdir -p "$base/cargo" "$base/rustup"
+                  echo "CARGO_HOME=$base/cargo" >> "$GITHUB_ENV"
+                  echo "RUSTUP_HOME=$base/rustup" >> "$GITHUB_ENV"
+            - uses: dtolnay/rust-toolchain@stable
+              with:
+                  toolchain: 1.100.1
+                  targets: x86_64-unknown-linux-musl
+            - uses: Swatinem/rust-cache@v2
+            - name: Install cargo-zigbuild
+              run: |
+                  python3 -m venv /tmp/zigvenv
+                  /tmp/zigvenv/bin/pip install --quiet cargo-zigbuild==0.23.0 ziglang==0.16.0
+                  echo "/tmp/zigvenv/bin" >> "$GITHUB_PATH"
+            - name: Build
+              run: cargo zigbuild --release --target x86_64-unknown-linux-musl -p vktr -p vekktord
+            - uses: actions/upload-artifact@v7
+              with:
+                  name: vktr-x86_64-unknown-linux-musl
+                  path: target/x86_64-unknown-linux-musl/release/vktr
+            - uses: actions/upload-artifact@v7
+              with:
+                  name: vekktord-x86_64-unknown-linux-musl
+                  path: target/x86_64-unknown-linux-musl/release/vekktord
+
+    release:
+        needs: [prep, build-macos, build-linux]
+        runs-on: [self-hosted, lab]
+        steps:
+            - uses: actions/create-github-app-token@v2
+              id: app-token
+              with:
+                  app-id: ${{ vars.EKKOLYTH_BOT_APP_ID }}
+                  private-key: ${{ secrets.EKKOLYTH_BOT_PRIVATE_KEY }}
+                  repositories: vekktor
+
+            - uses: actions/download-artifact@v8
+              with:
+                  path: artifacts
+            - name: Assemble assets
+              run: |
+                  mkdir -p assets
+                  mv artifacts/vktr-aarch64-apple-darwin/vktr assets/vktr-aarch64-apple-darwin
+                  mv artifacts/vktr-x86_64-unknown-linux-musl/vktr assets/vktr-x86_64-unknown-linux-musl
+                  mv artifacts/vekktord-aarch64-apple-darwin/vekktord assets/vekktord-aarch64-apple-darwin
+                  mv artifacts/vekktord-x86_64-unknown-linux-musl/vekktord assets/vekktord-x86_64-unknown-linux-musl
+                  cd assets && sha256sum vktr-* vekktord-* > checksums.txt
+            - name: Release notes
+              run: |
+                  cat >notes.md <<EOF
+                  Built from \`$GITHUB_SHA\`.
+
+                  Targets: \`aarch64-apple-darwin\`, \`x86_64-unknown-linux-musl\`.
+                  Install: \`curl -fsSL https://kenway.me/install/vekktor | sh\` — Upgrade: \`vktr update\`
+                  EOF
+            - name: Release
+              uses: softprops/action-gh-release@v3
+              with:
+                  token: ${{ steps.app-token.outputs.token }}
+                  tag_name: ${{ needs.prep.outputs.tag }}
+                  name: "vekktor ${{ needs.prep.outputs.version }}"
+                  target_commitish: ${{ github.sha }}
+                  body_path: notes.md
+                  files: assets/*

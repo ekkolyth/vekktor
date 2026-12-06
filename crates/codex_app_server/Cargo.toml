@@ -1,0 +1,27 @@
+[package]
+name = "codex_app_server"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/codex_app_server.rs"
+
+[dependencies]
+anyhow.workspace = true
+futures.workspace = true
+libc.workspace = true
+protocol.workspace = true
+sandbox.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+test_stubs.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,57 @@
+use laravel::auth::Authenticate;
+use laravel::http::middleware::LimitBody;
+use laravel::routing::Router;
+
+use crate::auth::SessionGuard;
+use crate::http::handlers::{
+    attachments, changes, mcp, pair, projects, providers, queued, secrets, snapshot, threads,
+    worktrees,
+};
+use crate::http::middleware::check_protocol;
+
+pub fn routes(route: &mut Router) {
+    route.post("/pair", pair::store).middleware(check_protocol);
+    // called by the provider CLIs, which can't send the protocol header; the bearer is checked
+    // by the handler
+    route.any("/mcp", mcp::handle);
+    guarded(route, |route| {
+        route.get("/snapshot", snapshot::show);
+        route.get("/changes/stream", changes::stream);
+        route.post("/projects", projects::store);
+        route.patch("/projects/{project}", projects::update);
+        route.delete("/projects/{project}", projects::destroy);
+        route.get("/projects/{project}/worktrees", worktrees::index);
+        route.delete("/worktrees/{worktree}", worktrees::destroy);
+        route.post("/worktrees/{worktree}/setup", worktrees::retry_setup);
+        route.post("/threads", threads::store);
+        route.patch("/threads/{thread}", threads::update);
+        route.delete("/threads/{thread}", threads::destroy);
+        route.get("/threads/{thread}/messages", threads::messages_page);
+        route.post("/threads/{thread}/messages", threads::messages);
+        route.post("/threads/{thread}/interrupt", threads::interrupt);
+        route.patch("/queued/{queued}", queued::update);
+        route.delete("/queued/{queued}", queued::destroy);
+        route.post("/queued/{queued}/send-now", queued::send_now);
+        route.post("/secrets/{secret}/answer", secrets::answer);
+        route.post("/secrets/{secret}/decline", secrets::decline);
+        // a body read into memory is capped at 2 MB by default; files may be up to 20 MiB
+        route
+            .post("/attachments", attachments::store)
+            .middleware(LimitBody::megabytes(21));
+        route.get("/attachments/{attachment}", attachments::show);
+        route.post("/providers/{provider}/sign-in", providers::sign_in);
+        route.post("/providers/{provider}/update", providers::update);
+        route.post("/providers/{provider}/usage", providers::usage);
+        route.post("/provider-tasks/{task}/respond", providers::respond);
+        route.post("/provider-tasks/{task}/cancel", providers::cancel);
+    });
+
+    route.fallback(async || laravel::abort(404));
+}
+
+/// Every route but `/pair` and `/mcp` sits behind the session guard; the protocol check runs first.
+pub fn guarded(route: &mut Router, routes: impl FnOnce(&mut Router)) {
+    route
+        .middleware((check_protocol, Authenticate::via::<SessionGuard>()))
+        .group(routes);
+}
