@@ -13,7 +13,8 @@ use jiff::Timestamp;
 use protocol::TaskStatus;
 use std::collections::{HashMap, HashSet};
 
-const INTERRUPT_NOTE: &str = "[Request interrupted by user for tool use]";
+// the CLI adds " for tool use]" when Stop lands during a tool call, and just "]" otherwise
+const INTERRUPT_NOTE: &str = "[Request interrupted by user";
 
 /// A run id per task id; `None` until the first frame that names a run.
 type RunMap = HashMap<String, Option<String>>;
@@ -514,14 +515,14 @@ impl ClaudeNormalizer {
         let at = frame_time(frame.timestamp.as_deref(), now);
         let blocks = match &frame.message.content {
             UserContent::Text(text) => {
-                self.interrupted |= text == INTERRUPT_NOTE;
+                self.interrupted |= text.starts_with(INTERRUPT_NOTE);
                 return;
             }
             UserContent::Blocks(blocks) => blocks,
         };
         for block in blocks {
             match block {
-                UserBlock::Text { text } => self.interrupted |= text == INTERRUPT_NOTE,
+                UserBlock::Text { text } => self.interrupted |= text.starts_with(INTERRUPT_NOTE),
                 UserBlock::ToolResult {
                     tool_use_id,
                     content,

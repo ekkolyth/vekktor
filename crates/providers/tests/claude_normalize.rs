@@ -11,8 +11,11 @@ const DIR: &str = concat!(
 const NOW: jiff::Timestamp = jiff::Timestamp::UNIX_EPOCH;
 
 fn replay(name: &str) -> Vec<String> {
+    replay_text(&std::fs::read_to_string(format!("{DIR}/{name}.jsonl")).unwrap())
+}
+
+fn replay_text(text: &str) -> Vec<String> {
     let mut normalizer = ClaudeNormalizer::new();
-    let text = std::fs::read_to_string(format!("{DIR}/{name}.jsonl")).unwrap();
     text.lines()
         .filter_map(|l| match parse_line(l).unwrap() {
             Some(Frame::Message(m)) => Some(m),
@@ -49,6 +52,21 @@ fn interrupt() {
             "tool_completed toolu_01DspNRdRT23ftuqTVDzNx1h 611B",
             "interrupted",
         ]
+    );
+}
+
+#[test]
+fn an_interrupt_outside_a_tool_call_ends_interrupted() {
+    // the CLI writes the note without "for tool use" when Stop lands while the model is writing
+    let text = std::fs::read_to_string(format!("{DIR}/interrupt.jsonl"))
+        .unwrap()
+        .replace(
+            "[Request interrupted by user for tool use]",
+            "[Request interrupted by user]",
+        );
+    assert_eq!(
+        replay_text(&text).last().map(String::as_str),
+        Some("interrupted")
     );
 }
 
