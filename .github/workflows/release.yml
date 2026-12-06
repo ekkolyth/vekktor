@@ -126,8 +126,6 @@ jobs:
     release:
         needs: [prep, build-macos, build-linux]
         runs-on: [self-hosted, lab]
-        permissions:
-            contents: write
         steps:
             - uses: actions/create-github-app-token@v2
               id: app-token
