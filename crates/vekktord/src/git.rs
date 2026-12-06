@@ -147,6 +147,13 @@ pub async fn common_dir(repository: &Path) -> Result<PathBuf, GitError> {
     Ok(resolved(Path::new(common.trim())))
 }
 
+/// The checkout's own git folder, symlinks resolved: `<common>/worktrees/<id>` for a linked
+/// worktree.
+pub async fn git_dir(checkout: &Path) -> Result<PathBuf, GitError> {
+    let dir = git(checkout, &["rev-parse", "--absolute-git-dir"]).await?;
+    Ok(resolved(Path::new(dir.trim())))
+}
+
 /// Runs git inside the sandbox with network access, able to write only to `writable` (the
 /// project's `.git`, the worktree being made) and the user's caches. The runner home is hidden.
 pub async fn git_sandboxed(

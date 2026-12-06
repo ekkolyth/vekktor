@@ -304,7 +304,7 @@ async fn session_config(
     capability: &str,
 ) -> laravel::Result<SessionConfig> {
     let home = git::runner_home();
-    let (cwd, git_common_dir) = match worktree {
+    let (cwd, git_dirs) = match worktree {
         Some(worktree) => {
             let path = worktree
                 .path
@@ -312,7 +312,11 @@ async fn session_config(
                 .ok_or_else(|| laravel::Error::msg("The worktree has no checkout."))?;
             let cwd = git::resolved(Path::new(path));
             let common = git::common_dir(&cwd).await?;
-            (cwd, Some(common))
+            let own = git::git_dir(&cwd).await?;
+            // the sandbox drops a readable path that doesn't exist, and a missing hooks folder
+            // could then be created inside the writable git folder
+            std::fs::create_dir_all(common.join("hooks"))?;
+            (cwd, Some(GitDirs { common, own }))
         }
         None => {
             let chat = home.join("chats").join(thread.id.to_string());
@@ -328,7 +332,7 @@ async fn session_config(
     ]
     .join("\n\n");
     Ok(SessionConfig {
-        policy: policy(&home, &cwd, git_common_dir.as_deref(), thread.id),
+        policy: policy(&home, &cwd, git_dirs.as_ref(), thread.id),
         cwd,
         sandbox: Arc::from(sandbox::native()),
         model: turn.model.clone(),
@@ -341,30 +345,69 @@ async fn session_config(
     })
 }
 
+/// A worktree checkout's git folders, symlinks resolved.
+pub struct GitDirs {
+    pub common: PathBuf,
+    /// `<common>/worktrees/<id>` for a linked worktree.
+    pub own: PathBuf,
+}
+
 /// The turn's sandbox. `home` and `cwd` must already be resolved, since the sandbox refuses a
 /// symlinked path.
 pub fn policy(
     home: &Path,
     cwd: &Path,
-    git_common_dir: Option<&Path>,
+    git_dirs: Option<&GitDirs>,
     thread_id: Ulid,
 ) -> sandbox::Policy {
     let user_home = git::resolved(&PathBuf::from(std::env::var_os("HOME").unwrap_or_default()));
     let mut writable = vec![cwd.to_path_buf()];
-    writable.extend(git_common_dir.map(Path::to_path_buf));
+    writable.extend(git_dirs.map(|dirs| dirs.common.clone()));
     writable.extend(crate::provider_sandbox::config_paths(&user_home));
     let thread = thread_id.to_string();
+    let mut readable = vec![
+        home.join("attachments").join(&thread),
+        home.join("secrets").join(&thread),
+        home.join("tools"),
+    ];
+    readable.extend(git_dirs.map(git_read_only).unwrap_or_default());
     sandbox::Policy {
         writable,
-        readable: vec![
-            home.join("attachments").join(&thread),
-            home.join("secrets").join(&thread),
-            home.join("tools"),
-        ],
+        readable,
         hidden: vec![home.to_path_buf()],
         memory_max_bytes: Some(MEMORY_MAX_BYTES),
         allow_network: true,
     }
+}
+
+/// What git runs or reads config from outside this turn's sandbox: the user's checkout, other
+/// worktrees, and later turns. Objects, refs, the index and logs stay writable.
+fn git_read_only(dirs: &GitDirs) -> Vec<PathBuf> {
+    // a symlink here would make the sandbox refuse every later turn, and a turn can plant one
+    let entries = |folder: PathBuf| -> Vec<PathBuf> {
+        std::fs::read_dir(folder)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+            .map(|entry| entry.path())
+            .collect()
+    };
+    let mut paths = vec![dirs.common.join("config"), dirs.common.join("hooks")];
+    // another worktree's `commondir` or `config.worktree` would redirect or configure git there
+    paths.extend(
+        entries(dirs.common.join("worktrees"))
+            .into_iter()
+            .filter(|admin| *admin != dirs.own),
+    );
+    for module in entries(dirs.common.join("modules")) {
+        paths.extend([module.join("config"), module.join("hooks")]);
+    }
+    paths.push(dirs.own.join("config.worktree"));
+    paths
+        .into_iter()
+        .filter(|path| path.symlink_metadata().is_ok_and(|meta| !meta.is_symlink()))
+        .collect()
 }
 
 pub fn thread_instructions(thread_id: Ulid) -> String {

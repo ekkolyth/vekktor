@@ -463,3 +463,67 @@ async fn a_clean_filter_planted_in_the_project_git_config_cannot_write_outside_t
     );
     Ok(())
 }
+
+async fn run_in_turn_sandbox(checkout: &std::path::Path, script: &str) -> bool {
+    let checkout = app::git::resolved(checkout);
+    let git_dirs = app::turns::GitDirs {
+        common: app::git::common_dir(&checkout).await.expect("common dir"),
+        own: app::git::git_dir(&checkout).await.expect("git dir"),
+    };
+    let mut policy = app::turns::policy(
+        &app::git::runner_home(),
+        &checkout,
+        Some(&git_dirs),
+        laravel::str::Ulid::new(),
+    );
+    // systemd-run needs a user session bus, which test machines may not have
+    policy.memory_max_bytes = None;
+    let arguments = [std::ffi::OsString::from("-c"), script.into()];
+    let wrapped = sandbox::native()
+        .wrap(
+            std::path::Path::new("/bin/sh"),
+            &arguments,
+            &checkout,
+            &policy,
+        )
+        .expect("wrap");
+    laravel::process::Process::new(
+        std::iter::once(wrapped.program.into_os_string()).chain(wrapped.args),
+    )
+    .path(&checkout)
+    .run()
+    .await
+    .expect("sandbox starts")
+    .successful()
+}
+
+#[laravel::test(app = support::in_temp_home)]
+async fn a_turn_cannot_change_the_project_git_config_but_can_commit(
+    _app: Application,
+) -> laravel::Result<()> {
+    let (checkout, _row) = checkout("EKK-T/iiiiiiii").await?;
+    let common = app::git::common_dir(&checkout).await.expect("common dir");
+    let config_before = std::fs::read_to_string(common.join("config"))?;
+
+    let changed = run_in_turn_sandbox(&checkout, "git config core.fsmonitor ./planted.sh").await;
+    let hooked = run_in_turn_sandbox(
+        &checkout,
+        "printf '#!/bin/sh\\n' > \"$(git rev-parse --git-common-dir)/hooks/post-checkout\"",
+    )
+    .await;
+    let committed = run_in_turn_sandbox(
+        &checkout,
+        "echo change >> README.md && git -c user.name=t -c user.email=t@vekktor.invalid commit --all --message change",
+    )
+    .await;
+
+    assert!(!changed, "the turn changed the shared git config");
+    assert!(!hooked, "the turn wrote a hook");
+    assert_eq!(
+        std::fs::read_to_string(common.join("config"))?,
+        config_before
+    );
+    assert!(!common.join("hooks/post-checkout").exists());
+    assert!(committed, "the turn could not commit");
+    Ok(())
+}
