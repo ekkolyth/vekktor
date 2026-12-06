@@ -43,7 +43,9 @@ pub struct ThreadView {
     secret_inputs: HashMap<SecretId, SecretInputs>,
     revealed: HashSet<SecretId>,
     previews: HashMap<AttachmentId, Preview>,
-    marked_read: bool,
+    /// The thread's `last_message_at` when it was last marked read, so each new reply is marked
+    /// once while the thread stays open.
+    marked_read_at: Option<protocol::Timestamp>,
     /// Cleared when an older page is requested, set again once the user scrolls away from
     /// the first row, so a failed page waits for the next scroll instead of retrying.
     older_armed: bool,
@@ -91,7 +93,7 @@ impl ThreadView {
             secret_inputs: HashMap::new(),
             revealed: HashSet::new(),
             previews: HashMap::new(),
-            marked_read: false,
+            marked_read_at: None,
             older_armed: true,
             checklist,
             queue,
@@ -366,7 +368,7 @@ impl ThreadView {
     }
 
     fn maybe_mark_read(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.marked_read || self.runner.read(cx).state() != ConnectionState::Connected {
+        if self.runner.read(cx).state() != ConnectionState::Connected {
             return;
         }
         let store = self.store(cx);
@@ -374,10 +376,13 @@ impl ThreadView {
         let Some(thread) = store.thread(self.thread_id) else {
             return;
         };
+        if self.marked_read_at == Some(thread.last_message_at) {
+            return;
+        }
         let unread = thread_status(thread, store.latest_turn(self.thread_id))
             == ThreadStatus::Unread
             || thread.read_at < Some(thread.last_message_at);
-        self.marked_read = true;
+        self.marked_read_at = Some(thread.last_message_at);
         if unread {
             send(
                 &self.runner,
@@ -715,6 +720,27 @@ pub(crate) mod tests {
             row: Some(protocol::Entity::ToolEvent(event.clone())),
             occurred_at: event.started_at,
         }
+    }
+
+    #[gpui_kit::test]
+    fn a_reply_finishing_while_the_thread_is_open_is_marked_read(cx: &mut TestAppContext) {
+        let fixture = open_thread(cx);
+        let mut thread: protocol::Thread =
+            serde_json::from_value(thread_snapshot(fixture.thread)["threads"][0].clone()).unwrap();
+        thread.read_at = Some(thread.last_message_at);
+        push(&fixture, 900, protocol::Entity::Thread(thread.clone()), cx);
+        assert_eq!(thread_patches(&fixture).len(), 1, "read on open");
+
+        thread.last_message_at = "2026-12-03T00:00:00Z".parse().unwrap();
+        push(&fixture, 901, protocol::Entity::Thread(thread), cx);
+
+        assert_eq!(
+            thread_patches(&fixture),
+            [
+                protocol::ThreadAction::MarkRead,
+                protocol::ThreadAction::MarkRead
+            ]
+        );
     }
 
     #[gpui_kit::test]
