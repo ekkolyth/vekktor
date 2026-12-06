@@ -67,11 +67,25 @@ pub async fn remove(worktree: Worktree) -> laravel::Result<()> {
         Ok(Some(worktree))
     })
     .await?;
-    match claimed {
-        Some(worktree) => finish(worktree)
-            .await?
-            .map_err(|message| ApiError::Conflict(message).into()),
-        None => Ok(()),
+    let Some(worktree) = claimed else {
+        return Ok(());
+    };
+    let path = worktree.path.clone().unwrap_or_default();
+    match finish(worktree).await {
+        Ok(result) => result.map_err(|message| ApiError::Conflict(message).into()),
+        Err(error) => {
+            // a checkout that is still there (or can't be checked) goes back to removable;
+            // one git already deleted stays for `finish_removals` to clear at boot
+            if tokio::fs::try_exists(&path).await.unwrap_or(true) {
+                db::transaction(async move |_tx| {
+                    let mut worktree = Worktree::find_or_fail(id).await?;
+                    update!(worktree { removed_at: None }).await?;
+                    changes::record(Entity::Worktree((&worktree).into())).await
+                })
+                .await?;
+            }
+            Err(error)
+        }
     }
 }
 

@@ -251,6 +251,40 @@ async fn checkout(name: &str) -> laravel::Result<(std::path::PathBuf, Worktree)>
 }
 
 #[laravel::test(app = support::in_temp_home)]
+async fn a_removal_that_fails_before_git_runs_leaves_the_worktree_removable(
+    app: Application,
+) -> laravel::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let locked = laravel::config().app.base_path.join("locked");
+    std::fs::create_dir_all(&locked)?;
+    let project = project_at("/nonexistent").await?;
+    let row = worktree(
+        &project,
+        "EKK-T/abababab",
+        Some(locked.join("checkout").to_string_lossy().into_owned()),
+        0,
+    )
+    .await?;
+    // the folder check errors instead of answering, so the removal fails before git runs
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000))?;
+    let token = app::auth::issue_session("tests").await?;
+
+    let status = app
+        .delete(format!("/api/worktrees/{}", row.id))
+        .token(&token)
+        .json(delete_body())
+        .await
+        .status();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700))?;
+
+    assert!(status.is_server_error(), "{status}");
+    let row = Worktree::find_or_fail(row.id).await?;
+    assert_eq!(row.removed_at, None, "a later removal can try again");
+    Ok(())
+}
+
+#[laravel::test(app = support::in_temp_home)]
 async fn a_removal_git_refuses_puts_the_worktree_back(app: Application) -> laravel::Result<()> {
     let (checkout, row) = checkout("EKK-T/ffffffff").await?;
     std::fs::write(checkout.join("scratch.txt"), "untracked\n")?;
