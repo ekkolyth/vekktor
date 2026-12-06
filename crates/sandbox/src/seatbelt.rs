@@ -51,8 +51,13 @@ impl Sandbox for Seatbelt {
     }
 }
 
-/// The shared `temp_root` is not writable, so sandboxed processes cannot read or write each other's temp files.
+/// The shared `temp_root` is hidden and not writable, so sandboxed processes cannot read or write
+/// each other's temp files.
 fn create_private_dir(temp_root: &Path) -> anyhow::Result<PathBuf> {
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(temp_root)?;
     let private = temp_root.canonicalize()?.join(format!(
         "vekktor-{}",
         ulid::Ulid::new().to_string().to_lowercase()
@@ -82,7 +87,8 @@ fn command_args(
     policy: &Policy,
     private: &Path,
 ) -> anyhow::Result<Vec<OsString>> {
-    let hidden = existing_paths(&policy.hidden)?;
+    let mut hidden = existing_paths(&policy.hidden)?;
+    hidden.extend(private.parent().map(Path::to_path_buf));
     let readable = exact_existing_paths(&policy.readable)?;
     let mut writable = exact_existing_paths(&policy.writable)?;
     writable.push(private.to_path_buf());
@@ -280,7 +286,7 @@ mod tests {
         assert_eq!(args[0], "-p");
         let profile = &args[1];
         assert!(profile.starts_with("(version 1)"));
-        assert!(profile.contains("(allow file-read* (require-all (subpath (param \"READABLE_ROOT_0\")) (require-not (literal (param \"READABLE_ROOT_0_EXCLUDED_0\"))) (require-not (subpath (param \"READABLE_ROOT_0_EXCLUDED_0\")))))"));
+        assert!(profile.contains("(allow file-read* (require-all (subpath (param \"READABLE_ROOT_0\")) (require-not (literal (param \"READABLE_ROOT_0_EXCLUDED_0\"))) (require-not (subpath (param \"READABLE_ROOT_0_EXCLUDED_0\"))) (require-not (literal (param \"READABLE_ROOT_0_EXCLUDED_1\"))) (require-not (subpath (param \"READABLE_ROOT_0_EXCLUDED_1\")))))"));
         assert!(profile.contains("(allow file-read* (subpath (param \"READABLE_ROOT_1\")))"));
         assert!(profile.contains("(allow file-write* (subpath (param \"WRITABLE_ROOT_0\")) (subpath (param \"WRITABLE_ROOT_1\")))"));
         assert!(profile.contains("(allow file-read* (subpath (param \"WRITABLE_ROOT_0\")) (subpath (param \"WRITABLE_ROOT_1\")))"), "a worktree under the hidden home stays readable");
@@ -288,6 +294,10 @@ mod tests {
         assert!(profile.contains("(deny system-fcntl (fcntl-command 80 110))"));
         assert!(args.contains(&"-DREADABLE_ROOT_0=/".to_string()));
         assert!(args.contains(&format!("-DREADABLE_ROOT_0_EXCLUDED_0={}", home.display())));
+        assert!(args.contains(&format!(
+            "-DREADABLE_ROOT_0_EXCLUDED_1={}",
+            base.join("tmp").display()
+        )));
         assert!(args.contains(&format!("-DWRITABLE_ROOT_0={}", worktree.display())));
         assert!(args.contains(&format!("-DWRITABLE_ROOT_1={}", private.display())));
         let dashdash = args.iter().position(|a| a == "--").unwrap();
@@ -316,6 +326,46 @@ mod tests {
             second.temp_dir, wrapped.temp_dir,
             "each wrapped process gets its own temp dir"
         );
+    }
+
+    #[test]
+    fn other_processes_private_temp_dirs_are_hidden() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let worktree = base.join("worktree");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let temp_root = base.join("tmp");
+        let seatbelt = Seatbelt {
+            temp_root: temp_root.clone(),
+        };
+        let policy = Policy {
+            writable: vec![worktree.clone()],
+            readable: Vec::new(),
+            hidden: Vec::new(),
+            memory_max_bytes: None,
+            allow_network: false,
+        };
+
+        let other = seatbelt
+            .wrap(Path::new("sh"), &[], &worktree, &policy)
+            .unwrap();
+        let wrapped = seatbelt
+            .wrap(Path::new("sh"), &[], &worktree, &policy)
+            .unwrap();
+
+        let args: Vec<String> = wrapped
+            .args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(!args[1].contains("(allow file-read*)\n"));
+        assert!(args.contains(&format!(
+            "-DREADABLE_ROOT_0_EXCLUDED_0={}",
+            temp_root.display()
+        )));
+        let private = wrapped.temp_dir.unwrap();
+        assert!(args.contains(&format!("-DWRITABLE_ROOT_1={}", private.display())));
+        assert_ne!(Some(private), other.temp_dir);
     }
 
     #[test]

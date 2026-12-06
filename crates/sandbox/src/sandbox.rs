@@ -61,7 +61,8 @@ pub fn native() -> Box<dyn Sandbox> {
 #[cfg(target_os = "macos")]
 pub fn native() -> Box<dyn Sandbox> {
     Box::new(seatbelt::Seatbelt {
-        temp_root: std::env::temp_dir(),
+        // its own folder, since hiding all of the system temp dir would hide callers' cwd
+        temp_root: std::env::temp_dir().join("vekktor-sandbox"),
     })
 }
 
