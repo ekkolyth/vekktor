@@ -29,7 +29,7 @@ jobs:
     # A push that leaves the workspace version on an existing tag builds
     # nothing.
     prep:
-        runs-on: [self-hosted, lab]
+        runs-on: ubuntu-latest
         outputs:
             version: ${{ steps.version.outputs.version }}
             tag: ${{ steps.version.outputs.tag }}
@@ -55,20 +55,9 @@ jobs:
     build-macos:
         needs: prep
         if: needs.prep.outputs.release == 'true'
-        runs-on: [self-hosted, lab]
+        runs-on: ubuntu-latest
         steps:
             - uses: actions/checkout@v7
-            # build-macos and build-linux both start the moment prep finishes,
-            # on two lab runners that share one $HOME — so they race each other
-            # over ~/.cargo and ~/.rustup. Must precede the toolchain step,
-            # which installs rustup into CARGO_HOME and the toolchain into
-            # RUSTUP_HOME.
-            - name: Scope cargo and rustup homes to this runner
-              run: |
-                  base="$HOME/.cache/ci/$RUNNER_NAME"
-                  mkdir -p "$base/cargo" "$base/rustup"
-                  echo "CARGO_HOME=$base/cargo" >> "$GITHUB_ENV"
-                  echo "RUSTUP_HOME=$base/rustup" >> "$GITHUB_ENV"
             - uses: dtolnay/rust-toolchain@stable
               with:
                   toolchain: 1.100.1
@@ -93,17 +82,9 @@ jobs:
     build-linux:
         needs: prep
         if: needs.prep.outputs.release == 'true'
-        runs-on: [self-hosted, lab]
+        runs-on: ubuntu-latest
         steps:
             - uses: actions/checkout@v7
-            # See build-macos: same shared-$HOME race over ~/.cargo and
-            # ~/.rustup, same ordering requirement against the toolchain step.
-            - name: Scope cargo and rustup homes to this runner
-              run: |
-                  base="$HOME/.cache/ci/$RUNNER_NAME"
-                  mkdir -p "$base/cargo" "$base/rustup"
-                  echo "CARGO_HOME=$base/cargo" >> "$GITHUB_ENV"
-                  echo "RUSTUP_HOME=$base/rustup" >> "$GITHUB_ENV"
             - uses: dtolnay/rust-toolchain@stable
               with:
                   toolchain: 1.100.1
@@ -127,7 +108,7 @@ jobs:
 
     release:
         needs: [prep, build-macos, build-linux]
-        runs-on: [self-hosted, lab]
+        runs-on: ubuntu-latest
         steps:
             - uses: actions/create-github-app-token@v2
               id: app-token
