@@ -14,7 +14,7 @@ claude_agent_sdk.workspace = true
 codex_app_server.workspace = true
 futures.workspace = true
 jiff.workspace = true
-libc.workspace = true
+platform.workspace = true
 protocol.workspace = true
 regex.workspace = true
 sandbox.workspace = true
@@ -27,6 +27,9 @@ tracing.workspace = true
 tempfile.workspace = true
 test_stubs.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+libc.workspace = true
 
 [lints]
 workspace = true

@@ -1,5 +1,4 @@
 use std::ffi::OsString;
-use std::os::unix::process::CommandExt as _;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 
@@ -49,7 +48,7 @@ fn main() -> ExitCode {
         .replace_env(process_env)
         .with_env("APP_BASE_PATH", home.to_string_lossy().into_owned())
         .with_env("DB_CONNECTION", "sqlite")
-        .with_env("DATABASE_URL", home::DATABASE_URL)
+        .with_env("DATABASE_URL", home::database_url(&home))
         .run()
 }
 
@@ -67,11 +66,33 @@ fn reexec(flag: PathBuf, arguments: Vec<OsString>) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let error = Command::new(executable)
-        .arg0(program)
-        .args(arguments)
-        .env(HOME_ENV, flag)
-        .exec();
+    let mut command = Command::new(executable);
+    command.args(arguments).env(HOME_ENV, flag);
+    run_in_place(command, program)
+}
+
+#[cfg(unix)]
+fn run_in_place(mut command: Command, program: OsString) -> ExitCode {
+    use std::os::unix::process::CommandExt as _;
+    let error = command.arg0(program).exec();
     eprintln!("vekktord: {error}");
     ExitCode::FAILURE
+}
+
+/// Windows has no `exec`: the copy runs as a child that shares this console (so Ctrl+C reaches
+/// both), and its exit code becomes this process's. A supervisor should pass `VKTR_HOME` instead,
+/// as `vktr launch` does, so the pid it starts is the daemon's own.
+#[cfg(windows)]
+#[allow(clippy::disallowed_methods)]
+fn run_in_place(mut command: Command, _program: OsString) -> ExitCode {
+    match command.status() {
+        Ok(status) => status
+            .code()
+            .and_then(|code| u8::try_from(code).ok())
+            .map_or(ExitCode::FAILURE, ExitCode::from),
+        Err(error) => {
+            eprintln!("vekktord: {error}");
+            ExitCode::FAILURE
+        }
+    }
 }

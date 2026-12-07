@@ -22,7 +22,7 @@ doc = false
 anyhow.workspace = true
 clap = { workspace = true, features = ["derive"] }
 hex.workspace = true
-libc.workspace = true
+platform.workspace = true
 protocol.workspace = true
 rand.workspace = true
 serde_json.workspace = true

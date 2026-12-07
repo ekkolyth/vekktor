@@ -5,7 +5,9 @@ use support::Client;
 use app::models::ProviderTask;
 use laravel::queue;
 use laravel::testing::prelude::*;
-use protocol::{Provider, ProviderTaskKind, ProviderTaskStatus, RespondProviderTask};
+#[cfg(target_os = "linux")]
+use protocol::{Provider, ProviderTaskKind};
+use protocol::{ProviderTaskStatus, RespondProviderTask};
 
 #[laravel::test]
 async fn one_sign_in_or_update_at_a_time(app: Application) -> laravel::Result<()> {

@@ -1,4 +1,4 @@
-//! Stands in for `vekktord` in `vktr`'s tests: `--home <h> run` serves 200 to every request and
+//! Stands in for `vekktord` in `vktr`'s tests: `run` (home in `VKTR_HOME`) serves 200 to every request and
 //! writes the pid and port files; `--home <h> pair:create --json` prints a pairing token line.
 //! `FAKE_VEKKTORD_UP_DELAY_MS` holds every answer back that long after the files are written, the
 //! way a busy or restarting daemon is alive but slow to answer `/up`.
@@ -12,7 +12,10 @@ fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
     match arguments.as_slice() {
-        ["--home", home, "run"] => run(PathBuf::from(home)),
+        ["run"] => match std::env::var_os("VKTR_HOME") {
+            Some(home) => run(PathBuf::from(home)),
+            None => ExitCode::from(2),
+        },
         ["--home", _, "pair:create", "--json"] => {
             println!(
                 "{}",

@@ -16,7 +16,9 @@ pub fn resolve(flag: Option<PathBuf>, env: Option<OsString>) -> PathBuf {
     if let Some(env) = env.filter(|value| !value.is_empty()) {
         return PathBuf::from(env);
     }
-    PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(DEFAULT_FOLDER)
+    platform::user_home()
+        .unwrap_or_default()
+        .join(DEFAULT_FOLDER)
 }
 
 #[cfg(test)]
@@ -45,7 +47,7 @@ mod tests {
 
     #[test]
     fn default_is_dot_vktr_in_the_user_home() {
-        let user_home = PathBuf::from(std::env::var_os("HOME").expect("HOME is set"));
+        let user_home = platform::user_home().expect("the home folder is known");
         assert_eq!(resolve(None, None), user_home.join(".vktr"));
     }
 }

@@ -64,10 +64,7 @@ pub fn in_temp_home() -> Application {
         .with_env("APP_BASE_PATH", home.to_string_lossy().into_owned())
         .with_env(
             "DATABASE_URL",
-            format!(
-                "sqlite://{}?mode=rwc",
-                home.join("testing.sqlite").display()
-            ),
+            app::home::sqlite_url(&home.join("testing.sqlite"), "mode=rwc"),
         )
         .create()
 }

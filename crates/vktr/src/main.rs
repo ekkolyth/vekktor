@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
 
 use clap::Parser;
@@ -74,7 +74,7 @@ fn run(home: &Path, command: Command) -> anyhow::Result<()> {
                     provider: ProviderArg::Claude,
                     ..
                 } => {
-                    let claude = find_in_path("claude")
+                    let claude = platform::find_in_path("claude")
                         .ok_or_else(|| anyhow::anyhow!("claude not found"))?;
                     provider::update_claude(&claude)?
                 }
@@ -82,20 +82,13 @@ fn run(home: &Path, command: Command) -> anyhow::Result<()> {
                     provider: ProviderArg::Claude,
                     ..
                 } => {
-                    let user_home = std::env::var_os("HOME")
-                        .ok_or_else(|| anyhow::anyhow!("HOME is not set"))?;
-                    provider::install_claude(provider::CLAUDE_INSTALLER, Path::new(&user_home))?
+                    let user_home = platform::user_home()
+                        .ok_or_else(|| anyhow::anyhow!("the home folder is unknown"))?;
+                    provider::install_claude(provider::CLAUDE_INSTALLER, &user_home)?
                 }
             };
             println!("{}", serde_json::to_string(&installed)?);
         }
     }
     Ok(())
-}
-
-/// The first executable `name` on `PATH`.
-fn find_in_path(name: &str) -> Option<PathBuf> {
-    std::env::split_paths(&std::env::var_os("PATH")?)
-        .map(|dir| dir.join(name))
-        .find(|path| provider::is_executable(path))
 }

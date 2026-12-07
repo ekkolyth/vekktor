@@ -39,12 +39,12 @@ struct Finished {
 /// The path as the sandbox wants it: symlinks resolved. A path that doesn't exist yet stays as
 /// written.
 pub fn resolved(path: &Path) -> PathBuf {
-    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+    platform::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// Package-manager caches under the user's home that setup commands and git may write to.
 pub fn user_cache_dirs() -> Vec<PathBuf> {
-    let user_home = resolved(&PathBuf::from(std::env::var_os("HOME").unwrap_or_default()));
+    let user_home = resolved(&platform::user_home().unwrap_or_default());
     [
         user_home.join(".cache"),
         user_home.join(".bun/install/cache"),

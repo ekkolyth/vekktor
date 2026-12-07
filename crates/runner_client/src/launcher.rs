@@ -27,7 +27,8 @@ pub(crate) struct Tools {
     pub ssh: String,
     pub vktr: String,
     /// Off in tests, so a local `vktr` runs under plain `sh` without the developer's
-    /// profile.
+    /// profile. Windows runs `vktr` directly, with no shell.
+    #[cfg_attr(windows, allow(dead_code))]
     pub login_shell: bool,
 }
 
@@ -119,20 +120,14 @@ async fn run_vktr<T: DeserializeOwned>(
     let command_line = format!("{} {args}", shell_word(&tools.vktr));
     let output = match &config.kind {
         RunnerKind::Local => {
-            let mut command = smol::process::Command::new("sh");
-            if tools.login_shell {
-                command.args(["-c", LOGIN_SHELL, &command_line]);
-            } else {
-                command.args(["-c", &command_line]);
-            }
-            command
+            local_vktr(tools, args, &command_line)
                 .stdin(Stdio::null())
                 .kill_on_drop(true)
                 .output()
                 .await?
         }
         RunnerKind::Ssh { target } => {
-            smol::process::Command::new(&tools.ssh)
+            command(&tools.ssh)
                 .args(ssh_base_args())
                 .arg("--")
                 .arg(target)
@@ -157,6 +152,34 @@ async fn run_vktr<T: DeserializeOwned>(
     }
     last_json_line(&String::from_utf8_lossy(&output.stdout))
         .with_context(|| format!("`vktr {args}` printed no JSON result"))
+}
+
+/// A command for `program` that opens no console window when this GUI app starts it.
+fn command(program: impl AsRef<std::ffi::OsStr>) -> smol::process::Command {
+    let mut command = std::process::Command::new(program);
+    platform::no_window(&mut command);
+    smol::process::Command::from(command)
+}
+
+/// The local `vktr`, under the login shell so a GUI-launched app sees the terminal's `PATH`.
+#[cfg(unix)]
+fn local_vktr(tools: &Tools, _args: &str, command_line: &str) -> smol::process::Command {
+    let mut sh = command("sh");
+    if tools.login_shell {
+        sh.args(["-c", LOGIN_SHELL, command_line]);
+    } else {
+        sh.args(["-c", command_line]);
+    }
+    sh
+}
+
+/// The local `vktr`, run directly: Windows apps get the user's `PATH` from the environment, with
+/// no login shell in between.
+#[cfg(windows)]
+fn local_vktr(tools: &Tools, args: &str, _command_line: &str) -> smol::process::Command {
+    let mut vktr = command(&tools.vktr);
+    vktr.args(args.split_whitespace());
+    vktr
 }
 
 /// Launch and pair leave ControlMaster to the user's ssh config so an existing master is
@@ -187,7 +210,7 @@ async fn open_tunnel(tools: &Tools, target: &str, remote_port: u16) -> Result<En
         .local_addr()?
         .port();
     let forward = format!("{local_port}:127.0.0.1:{remote_port}");
-    let mut child = smol::process::Command::new(&tools.ssh)
+    let mut child = command(&tools.ssh)
         .args([
             "-o",
             "BatchMode=yes",
@@ -301,7 +324,8 @@ fn shell_word(value: &str) -> String {
     }
 }
 
-#[cfg(test)]
+// the tools are `#!/bin/sh` stand-ins
+#[cfg(all(test, unix))]
 mod tests {
     use std::os::unix::fs::PermissionsExt as _;
 

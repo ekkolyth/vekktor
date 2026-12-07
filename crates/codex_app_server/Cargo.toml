@@ -10,7 +10,7 @@ path = "src/codex_app_server.rs"
 [dependencies]
 anyhow.workspace = true
 futures.workspace = true
-libc.workspace = true
+platform.workspace = true
 protocol.workspace = true
 sandbox.workspace = true
 serde.workspace = true

@@ -362,7 +362,7 @@ pub async fn read(provider: protocol::Provider) -> laravel::Result<()> {
 }
 
 fn user_home() -> PathBuf {
-    PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+    platform::user_home().unwrap_or_default()
 }
 
 /// A bare session: no hooks, no MCP servers, no permission callback. It only reads usage.

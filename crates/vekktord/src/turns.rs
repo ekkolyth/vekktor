@@ -360,7 +360,7 @@ pub fn policy(
     git_dirs: Option<&GitDirs>,
     thread_id: Ulid,
 ) -> sandbox::Policy {
-    let user_home = git::resolved(&PathBuf::from(std::env::var_os("HOME").unwrap_or_default()));
+    let user_home = git::resolved(&platform::user_home().unwrap_or_default());
     let mut writable = vec![cwd.to_path_buf()];
     writable.extend(git_dirs.map(|dirs| dirs.common.clone()));
     writable.extend(crate::provider_sandbox::config_paths(&user_home));
@@ -526,13 +526,9 @@ fn kill_process_group(turn_id: Ulid, identity: &ProcessIdentity) {
     if !same_process {
         return;
     }
-    // SAFETY: kill only sends a signal; pgid > 1, so the target is that one process group.
-    let result = unsafe { libc::kill(-pgid, libc::SIGKILL) };
-    if result == -1 {
-        let error = std::io::Error::last_os_error();
-        if error.raw_os_error() != Some(libc::ESRCH) {
-            tracing::warn!(turn_id = %turn_id, pgid, error = %error, "failed to kill provider process group");
-        }
+    // pgid > 1, so the target is that one process group; one already gone is not an error
+    if let Err(error) = platform::kill_group(pgid as u32) {
+        tracing::warn!(turn_id = %turn_id, pgid, error = %error, "failed to kill provider process group");
     }
 }
 

@@ -28,6 +28,10 @@ async fn thread(app: &Application) -> ThreadId {
     id
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "needs the OS sandbox, which Windows does not have yet"
+)]
 #[laravel::test]
 async fn the_first_turn_gets_a_generated_title(app: Application) -> laravel::Result<()> {
     let queue = laravel::queue::fake();

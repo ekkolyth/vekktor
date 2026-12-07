@@ -3,6 +3,7 @@ mod support;
 use support::Client;
 
 use std::collections::BTreeMap;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
 use app::models::{QueuedMessage, Secret, SecretStatus, Thread, Turn, TurnStatus};
@@ -28,18 +29,21 @@ fn the_vault_writes_private_files_and_revokes_them() {
         std::fs::read_to_string(&files[0].1).unwrap(),
         "s3cr3t-value"
     );
-    assert_eq!(
-        std::fs::metadata(&files[0].1).unwrap().permissions().mode() & 0o777,
-        0o600
-    );
-    assert_eq!(
-        std::fs::metadata(vault.folder(thread))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777,
-        0o700
-    );
+    #[cfg(unix)]
+    {
+        assert_eq!(
+            std::fs::metadata(&files[0].1).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::metadata(vault.folder(thread))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+    }
     let mut seen = vault.redactions(thread).unwrap();
     seen.sort();
     assert_eq!(seen, ["ekko", "s3cr3t-value"]);
@@ -124,11 +128,11 @@ async fn an_answer_writes_files_and_tells_the_agent(app: Application) -> laravel
         SecretStatus::Saved
     );
     // the sandbox only sees resolved paths, so that is what the agent is told
-    let path = laravel::config()
-        .app
-        .base_path
-        .canonicalize()?
-        .join(format!("secrets/{}/{}/FLY_TOKEN", thread.id, secret.id));
+    let path = platform::canonicalize(&laravel::config().app.base_path)?
+        .join("secrets")
+        .join(thread.id.to_string())
+        .join(secret.id.to_string())
+        .join("FLY_TOKEN");
     assert_eq!(std::fs::read_to_string(&path)?, "fo1_live");
     // a reply is running, so the follow-up waits in the queue
     let queued = QueuedMessage::query().first().await?.unwrap();

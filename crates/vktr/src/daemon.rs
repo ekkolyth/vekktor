@@ -1,15 +1,13 @@
 //! `launch`, `pair`, `status` and `stop`: adopt a running `vekktord run`, or start one.
 
 use std::fmt;
-use std::fs::OpenOptions;
 use std::io::ErrorKind;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use protocol::PairingToken;
 use protocol::cli::LaunchOutput;
-use protocol::home::{PID_FILE, PORT_FILE};
+use protocol::home::{HOME_ENV, PID_FILE, PORT_FILE};
 
 use crate::lock::LaunchLock;
 use crate::probe::ready;
@@ -42,7 +40,7 @@ impl fmt::Display for Status {
 
 /// Where `vktr install` puts the daemon.
 pub fn installed(home: &Path) -> PathBuf {
-    home.join("bin").join("vekktord")
+    home.join("bin").join(platform::exe_name("vekktord"))
 }
 
 pub fn launch(home: &Path, vekktord: &Path) -> anyhow::Result<LaunchOutput> {
@@ -79,16 +77,18 @@ pub fn launch_locked(home: &Path, vekktord: &Path) -> anyhow::Result<LaunchOutpu
     let logs = home.join("logs");
     private_dir(&logs)?;
     let log_path = logs.join("vekktord-run.log");
-    let log = OpenOptions::new()
+    let log = platform::private_file()
         .write(true)
         .create(true)
         .truncate(true)
-        .mode(0o600)
         .open(&log_path)?;
+    // the daemon outlives `vktr`, so it must not hold the pipe our caller reads to its end
+    platform::keep_std_handles_private();
+    // the home goes in `VKTR_HOME`, not `--home`: the flag makes vekktord start a fresh copy of
+    // itself, which on Windows (no `exec`) would be a second process under a different pid
     let mut child = process::in_own_group(vekktord)
-        .arg("--home")
-        .arg(home)
         .arg("run")
+        .env(HOME_ENV, home)
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log)
@@ -119,8 +119,8 @@ pub fn launch_locked(home: &Path, vekktord: &Path) -> anyhow::Result<LaunchOutpu
     for line in &lines[lines.len().saturating_sub(LOG_TAIL_LINES)..] {
         eprintln!("{line}");
     }
-    // SAFETY: a negative pid signals the process group the child leads; nothing else is touched.
-    unsafe { libc::kill(-group, libc::SIGTERM) };
+    // the child leads its own group (`process::in_own_group`); nothing else is touched
+    platform::terminate_group(child.id()).ok();
     anyhow::bail!(
         "vekktord didn't start. Its log is at {}.",
         log_path.display()
@@ -155,8 +155,7 @@ pub fn stop(home: &Path) -> anyhow::Result<bool> {
         remove_file(&home.join(PID_FILE))?;
         return Ok(false);
     };
-    // SAFETY: plain SIGTERM to the pid `vekktord run` recorded for itself.
-    unsafe { libc::kill(pid, libc::SIGTERM) };
+    shut_down(pid)?;
     let deadline = Instant::now() + STOP_WAIT;
     while alive(pid) {
         if Instant::now() >= deadline {
@@ -182,34 +181,30 @@ pub fn status(home: &Path) -> Status {
 /// process of this user, so a live pid counts as the daemon only when it runs the installed binary.
 fn is_vekktord(home: &Path, pid: i32) -> bool {
     alive(pid)
-        && match (executable(pid), std::fs::canonicalize(installed(home))) {
+        && match (executable(pid), platform::canonicalize(installed(home))) {
             (Some(running), Ok(installed)) => running == installed,
             _ => false,
         }
 }
 
-#[cfg(target_os = "linux")]
+/// `vktr install` renames a new binary over a running daemon's; Linux then still reports the old
+/// path (`platform::executable` drops the " (deleted)" suffix), so the daemon is still recognized.
 fn executable(pid: i32) -> Option<PathBuf> {
-    let link = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
-    // `vktr install` renames a new binary over a running daemon's; the kernel then reports the
-    // old one's path with this suffix.
-    let path = link.to_str()?;
-    Some(PathBuf::from(
-        path.strip_suffix(" (deleted)").unwrap_or(path),
-    ))
+    platform::executable(u32::try_from(pid).ok()?)
 }
 
-#[cfg(target_os = "macos")]
-fn executable(pid: i32) -> Option<PathBuf> {
-    use std::os::unix::ffi::OsStrExt;
-    let mut buffer = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
-    // SAFETY: the buffer is writable for the length passed, and the call writes at most that many
-    // bytes and returns how many it wrote.
-    let length =
-        unsafe { libc::proc_pidpath(pid, buffer.as_mut_ptr().cast(), buffer.len() as u32) };
-    let length = usize::try_from(length).ok().filter(|length| *length > 0)?;
-    buffer.truncate(length);
-    std::fs::canonicalize(std::ffi::OsStr::from_bytes(&buffer)).ok()
+/// Asks `vekktord run` to stop. On Unix that is SIGTERM to its pid, after which it gives each of
+/// its children time to stop. Windows has no signal for a windowless process, so there the daemon
+/// and everything it started are ended at once; its SQLite database is WAL-journaled and survives
+/// that.
+fn shut_down(pid: i32) -> anyhow::Result<()> {
+    let pid = u32::try_from(pid)?;
+    if cfg!(windows) {
+        platform::kill_group(pid)?;
+    } else {
+        platform::terminate(pid)?;
+    }
+    Ok(())
 }
 
 fn read_pid(home: &Path) -> Option<i32> {

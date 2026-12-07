@@ -67,7 +67,7 @@ impl Provider for CodexProvider {
         let skills_root = self
             .home
             .clone()
-            .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+            .or_else(platform::user_home)
             .map(|home| home.join(CODEX_ROOT));
         let session = CodexSession {
             resolve_bin: Arc::clone(&self.resolve_bin),

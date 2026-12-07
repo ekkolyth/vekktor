@@ -2,7 +2,6 @@
 //! come from GitHub through an authenticated `gh`, checked against the release's `checksums.txt`.
 
 use std::io::ErrorKind;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
@@ -19,15 +18,25 @@ pub fn target() -> anyhow::Result<&'static str> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("macos", "aarch64") => Ok("aarch64-apple-darwin"),
         ("linux", "x86_64") => Ok("x86_64-unknown-linux-musl"),
+        ("windows", "x86_64") => Ok("x86_64-pc-windows-msvc"),
         (os, arch) => anyhow::bail!(
-            "unsupported platform: {os} {arch} (supported: macOS arm64, Linux x86_64)"
+            "unsupported platform: {os} {arch} (supported: macOS arm64, Linux x86_64, Windows x64)"
         ),
     }
 }
 
+/// The release asset of program `name` for this machine, e.g. `vekktord-x86_64-pc-windows-msvc.exe`.
+pub fn asset(name: &str) -> anyhow::Result<String> {
+    Ok(format!(
+        "{name}-{}{}",
+        target()?,
+        std::env::consts::EXE_SUFFIX
+    ))
+}
+
 /// Places `vekktord` for `tag` at `<home>/bin/vekktord`.
 pub fn install(home: &Path, gh: &Path, tag: &str) -> anyhow::Result<()> {
-    let asset = format!("vekktord-{}", target()?);
+    let asset = asset("vekktord")?;
     preflight(gh)?;
     let download = Download::new(home)?;
     download.fetch(gh, tag, &[&asset])?;
@@ -43,8 +52,7 @@ pub fn install(home: &Path, gh: &Path, tag: &str) -> anyhow::Result<()> {
 /// Replaces this `vktr` with the latest release, stages its `vekktord`, and runs the new `vktr`'s
 /// `update --apply` so the daemon swap runs from the new version.
 pub fn update(home: &Path, gh: &Path) -> anyhow::Result<()> {
-    let target = target()?;
-    let (vktr_asset, daemon_asset) = (format!("vktr-{target}"), format!("vekktord-{target}"));
+    let (vktr_asset, daemon_asset) = (asset("vktr")?, asset("vekktord")?);
     preflight(gh)?;
     let tag = latest_tag(gh)?;
     let download = Download::new(home)?;
@@ -65,7 +73,7 @@ pub fn update(home: &Path, gh: &Path) -> anyhow::Result<()> {
     place(
         &daemon_bytes,
         &staging.join(format!(".vekktord.new.{}", std::process::id())),
-        &staging.join("vekktord"),
+        &staging.join(platform::exe_name("vekktord")),
     )?;
 
     let applied = process::status(
@@ -83,7 +91,7 @@ pub fn update(home: &Path, gh: &Path) -> anyhow::Result<()> {
 /// Swaps `<home>/staging/vekktord` in, stopping the daemon first and relaunching it when it had
 /// been running.
 pub fn apply(home: &Path) -> anyhow::Result<()> {
-    let staged = home.join("staging").join("vekktord");
+    let staged = home.join("staging").join(platform::exe_name("vekktord"));
     if !staged.is_file() {
         return Ok(());
     }
@@ -92,7 +100,7 @@ pub fn apply(home: &Path) -> anyhow::Result<()> {
     let was_running = daemon::stop(home)?;
     let installed = daemon::installed(home);
     private_dir(installed.parent().unwrap_or(home))?;
-    std::fs::rename(&staged, &installed)?;
+    replace(&staged, &installed)?;
     if was_running {
         daemon::launch_locked(home, &installed)?;
     }
@@ -195,10 +203,37 @@ fn place(bytes: &[u8], temp: &Path, destination: &Path) -> anyhow::Result<()> {
         private_dir(parent)?;
     }
     let written = std::fs::write(temp, bytes)
-        .and_then(|()| std::fs::set_permissions(temp, std::fs::Permissions::from_mode(0o755)))
-        .and_then(|()| std::fs::rename(temp, destination));
+        .and_then(|()| platform::set_executable(temp))
+        .and_then(|()| replace(temp, destination));
     if written.is_err() {
         std::fs::remove_file(temp).ok();
     }
     Ok(written?)
+}
+
+/// Renames `source` over `destination`.
+#[cfg(unix)]
+fn replace(source: &Path, destination: &Path) -> std::io::Result<()> {
+    std::fs::rename(source, destination)
+}
+
+/// Renames `source` over `destination`. Windows refuses to replace a running program, but lets it
+/// be renamed, so an existing `destination` is first moved aside to `<destination>.old` (left from
+/// the previous update and removed once nothing runs it) and put back if the swap fails.
+#[cfg(windows)]
+fn replace(source: &Path, destination: &Path) -> std::io::Result<()> {
+    let mut aside = destination.as_os_str().to_owned();
+    aside.push(".old");
+    let aside = PathBuf::from(aside);
+    std::fs::remove_file(&aside).ok();
+    let moved_aside = match std::fs::rename(destination, &aside) {
+        Ok(()) => true,
+        Err(error) if error.kind() == ErrorKind::NotFound => false,
+        Err(error) => return Err(error),
+    };
+    let swapped = std::fs::rename(source, destination);
+    if swapped.is_err() && moved_aside {
+        std::fs::rename(&aside, destination).ok();
+    }
+    swapped
 }

@@ -293,10 +293,7 @@ fn live_pid(home: &Path) -> Option<i32> {
         .parse::<i32>()
         .ok()
         .filter(|pid| *pid > 0 && u32::try_from(*pid).ok() != Some(std::process::id()))?;
-    // SAFETY: signal 0 sends nothing; it only checks that the process exists.
-    let alive = unsafe { libc::kill(pid, 0) } == 0
-        || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
-    alive.then_some(pid)
+    platform::alive(pid as u32).then_some(pid)
 }
 
 fn write_atomically(path: &Path, contents: &str) -> std::io::Result<()> {

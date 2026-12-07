@@ -1,7 +1,6 @@
 //! `vktr provider install|update`: the managed Codex install and Claude Code's own updater and
 //! installer (ported from EkkoOS's provider maintenance).
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use protocol::Provider;
@@ -14,7 +13,12 @@ use sha2::{Digest, Sha256};
 use crate::process::{self, Command, Stdio, private_dir};
 use crate::release::listed_sha256;
 
-pub const CLAUDE_INSTALLER: &str = "https://claude.ai/install.sh";
+/// Anthropic's native installer: a shell script, or a PowerShell one on Windows.
+pub const CLAUDE_INSTALLER: &str = if cfg!(windows) {
+    "https://claude.ai/install.ps1"
+} else {
+    "https://claude.ai/install.sh"
+};
 pub const CODEX_RELEASES: &str = "https://github.com/openai/codex/releases/download";
 
 /// Credentials a provider's updater or installer must not see.
@@ -153,23 +157,21 @@ pub fn update_claude(claude: &Path) -> anyhow::Result<ProviderInstalled> {
     })
 }
 
-/// Runs Anthropic's native install script with `HOME=<home_dir>`.
+/// Runs Anthropic's native install script with `home_dir` as the user's home folder.
 pub fn install_claude(installer_url: &str, home_dir: &Path) -> anyhow::Result<ProviderInstalled> {
-    let result = process::output(
-        without_credentials(
-            Command::new("bash")
-                .args(["-c", r#"set -o pipefail; curl -fsSL "$0" | bash"#])
-                .arg(installer_url),
-        )
-        .env("HOME", home_dir),
-    )?;
+    let result = process::output(without_credentials(&mut installer_command(
+        installer_url,
+        home_dir,
+    )))?;
     if !result.status.success() {
         anyhow::bail!(
             failure_line(&String::from_utf8_lossy(&result.stderr))
                 .unwrap_or_else(|| "Claude Code didn't install.".to_owned())
         );
     }
-    let local = home_dir.join(".local/bin/claude");
+    let local = home_dir
+        .join(".local/bin")
+        .join(platform::exe_name("claude"));
     let claude = if is_executable(&local) {
         local
     } else {
@@ -182,9 +184,35 @@ pub fn install_claude(installer_url: &str, home_dir: &Path) -> anyhow::Result<Pr
     })
 }
 
+#[cfg(unix)]
+fn installer_command(installer_url: &str, home_dir: &Path) -> Command {
+    let mut command = Command::new("bash");
+    command
+        .args(["-c", r#"set -o pipefail; curl -fsSL "$0" | bash"#])
+        .arg(installer_url)
+        .env("HOME", home_dir);
+    command
+}
+
+#[cfg(windows)]
+fn installer_command(installer_url: &str, home_dir: &Path) -> Command {
+    let mut command = Command::new("powershell.exe");
+    command
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+        ])
+        .arg("$ErrorActionPreference = 'Stop'; irm $env:VKTR_CLAUDE_INSTALLER | iex")
+        .env("VKTR_CLAUDE_INSTALLER", installer_url)
+        .env("USERPROFILE", home_dir);
+    command
+}
+
 pub fn is_executable(path: &Path) -> bool {
-    std::fs::metadata(path)
-        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+    platform::is_executable(path)
 }
 
 /// Interrupting the installer can leave the CLI binary truncated, so stdin is closed and the
@@ -342,6 +370,7 @@ mod tests {
         assert!(finished.join("in-use").exists());
     }
 
+    #[cfg(unix)]
     fn archive(dir: &Path, name: &str, members: &[&str]) -> PathBuf {
         let archive = dir.join(name);
         let mut tar = Command::new("tar");
@@ -355,6 +384,7 @@ mod tests {
         archive
     }
 
+    #[cfg(unix)]
     #[test]
     fn parent_symlink_and_hard_link_entries_are_refused() {
         let dir = tempfile::tempdir().unwrap();

@@ -16,8 +16,10 @@ name = "codex_replay_stub"
 path = "src/bin/codex_replay_stub.rs"
 
 [dependencies]
-libc.workspace = true
 serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["io-util", "macros", "process", "rt"] }

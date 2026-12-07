@@ -1,3 +1,6 @@
+//! The sandbox these tests check exists on Unix only (bwrap, Seatbelt).
+#![cfg(unix)]
+
 mod support;
 
 use std::os::unix::fs::PermissionsExt as _;

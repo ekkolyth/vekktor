@@ -96,6 +96,10 @@ async fn a_project_without_a_default_branch_is_refused(_app: Application) -> lar
     Ok(())
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "needs the OS sandbox, which Windows does not have yet"
+)]
 #[laravel::test(app = support::in_temp_home)]
 async fn setup_creates_the_git_worktree_copies_env_files_and_runs_commands(
     app: Application,
@@ -135,6 +139,10 @@ async fn setup_creates_the_git_worktree_copies_env_files_and_runs_commands(
     Ok(())
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "needs the OS sandbox, which Windows does not have yet"
+)]
 #[laravel::test(app = support::in_temp_home)]
 async fn a_failed_command_waits_and_a_retry_resumes_at_that_command(
     app: Application,
@@ -177,6 +185,10 @@ async fn a_failed_command_waits_and_a_retry_resumes_at_that_command(
     Ok(())
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "needs the OS sandbox, which Windows does not have yet"
+)]
 #[laravel::test(app = support::in_temp_home)]
 async fn a_failed_command_is_stored_redacted(app: Application) -> laravel::Result<()> {
     let repository = support::git_repository().await;
@@ -261,6 +273,7 @@ async fn a_worktree_being_removed_is_not_restored(_app: Application) -> laravel:
 
 /// A runner home reached through a symlink (macOS `/var` → `/private/var`, a symlinked
 /// `~/.vktr`), with its own SQLite file.
+#[cfg(unix)]
 fn in_symlinked_home() -> Application {
     let root =
         std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(laravel::str::ulid().to_string());
@@ -271,14 +284,12 @@ fn in_symlinked_home() -> Application {
         .with_env("APP_BASE_PATH", home.to_string_lossy().into_owned())
         .with_env(
             "DATABASE_URL",
-            format!(
-                "sqlite://{}?mode=rwc",
-                home.join("testing.sqlite").display()
-            ),
+            app::home::sqlite_url(&home.join("testing.sqlite"), "mode=rwc"),
         )
         .create()
 }
 
+#[cfg(unix)]
 #[laravel::test(app = in_symlinked_home)]
 async fn an_existing_checkout_under_a_symlinked_home_is_reused(
     _app: Application,
@@ -322,6 +333,10 @@ async fn a_git_failure_fails_setup_with_the_git_message(app: Application) -> lar
     Ok(())
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "needs the OS sandbox, which Windows does not have yet"
+)]
 #[laravel::test(app = support::in_temp_home)]
 async fn a_setup_command_runs_inside_the_sandbox(app: Application) -> laravel::Result<()> {
     let repository = support::git_repository().await;
@@ -403,6 +418,10 @@ async fn the_retry_route_marks_setup_running_and_restarts_a_finished_run(
     Ok(())
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "needs the OS sandbox, which Windows does not have yet"
+)]
 #[laravel::test(app = support::in_temp_home)]
 async fn a_smudge_filter_planted_in_the_project_git_config_cannot_write_outside_the_sandbox(
     _app: Application,
@@ -445,6 +464,10 @@ async fn a_smudge_filter_planted_in_the_project_git_config_cannot_write_outside_
     Ok(())
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "needs the OS sandbox, which Windows does not have yet"
+)]
 #[laravel::test(app = support::in_temp_home)]
 async fn an_empty_checkout_folder_left_by_a_crash_is_reused_as_absent(
     _app: Application,
@@ -465,6 +488,10 @@ async fn an_empty_checkout_folder_left_by_a_crash_is_reused_as_absent(
     Ok(())
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "needs the OS sandbox, which Windows does not have yet"
+)]
 #[laravel::test(app = support::in_temp_home)]
 async fn a_woken_run_on_a_recreated_checkout_runs_every_command_again(
     app: Application,
@@ -511,6 +538,10 @@ async fn a_woken_run_on_a_recreated_checkout_runs_every_command_again(
     Ok(())
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "needs the OS sandbox, which Windows does not have yet"
+)]
 #[laravel::test(app = support::in_temp_home)]
 async fn a_project_whose_git_folder_lives_elsewhere_gets_a_checkout(
     _app: Application,

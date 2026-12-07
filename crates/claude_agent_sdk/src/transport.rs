@@ -66,8 +66,8 @@ pub(crate) fn spawn(options: &Options) -> Result<Spawned, Error> {
         .env("PWD", &options.cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .kill_on_drop(true)
-        .process_group(0);
+        .kill_on_drop(true);
+    platform::own_group(command.as_std_mut());
     for name in env_remove {
         command.env_remove(name);
     }

@@ -89,21 +89,18 @@ impl Shared {
             .map_err(|_| anyhow::anyhow!("Codex stdin is closed."))
     }
 
-    /// Sends SIGKILL to the group once. Later calls do nothing, because after the first kill
+    /// Kills the group once. Later calls do nothing, because after the first kill
     /// every member dies and the number is free for the kernel to reuse.
     fn kill_process_group(&self) {
         let process_group = self.process_group.swap(0, Ordering::SeqCst);
         if process_group == 0 {
             return;
         }
-        // SAFETY: killpg only sends a signal. The group id is the child's pid because the child
-        // was spawned with process_group(0). Linux keeps that number reserved while any member of
-        // the group is alive. Once every member is gone the number can be reused, so a kill that
-        // comes after the whole group has exited on its own can reach an unrelated group; that
-        // window lasts until pid wraparound. ESRCH, for a group with no members, is ignored.
-        unsafe {
-            libc::killpg(process_group as libc::pid_t, libc::SIGKILL);
-        }
+        // The group id is the child's pid (see `platform::own_group`). On Unix the kernel keeps that
+        // number reserved while any member is alive; once every member is gone it can be reused, so a
+        // kill after the whole group exited on its own can reach an unrelated group until pid
+        // wraparound. A group that is already gone is not an error.
+        platform::kill_group(process_group).ok();
     }
 }
 
@@ -129,8 +126,8 @@ impl CodexClient {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .process_group(0);
+            .kill_on_drop(true);
+        platform::own_group(process.as_std_mut());
         for name in &command.env_remove {
             process.env_remove(name);
         }
