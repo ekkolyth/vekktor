@@ -533,6 +533,7 @@ async fn a_running_turn_stores_its_process_group_until_it_ends(
     Ok(())
 }
 
+#[cfg(unix)]
 #[laravel::test]
 async fn recovery_kills_a_process_group_only_when_its_start_matches(
     _app: Application,

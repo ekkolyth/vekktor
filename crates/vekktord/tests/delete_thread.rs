@@ -30,6 +30,7 @@ fn claude_transcripts_and_sidecars_are_removed() {
     assert!(project.join("other.jsonl").exists());
 }
 
+#[cfg(unix)]
 #[laravel::test]
 fn invalid_ids_and_symlinked_projects_are_refused() {
     let config = tempfile::tempdir().unwrap();
@@ -254,6 +255,10 @@ async fn deleted_thread_in_worktree(
     Ok((worktree, thread))
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "needs the OS sandbox, which Windows does not have yet"
+)]
 #[laravel::test(app = support::in_temp_home)]
 async fn cleanup_removes_a_worktree_no_other_thread_uses(app: Application) -> laravel::Result<()> {
     let _queue = queue::fake();

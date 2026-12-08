@@ -24,7 +24,7 @@ codex_app_server.workspace = true
 futures.workspace = true
 hex.workspace = true
 laravel-rust.workspace = true
-libc.workspace = true
+platform.workspace = true
 mimalloc.workspace = true
 providers.workspace = true
 protocol.workspace = true
@@ -42,3 +42,6 @@ tracing.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+libc.workspace = true

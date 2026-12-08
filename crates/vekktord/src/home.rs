@@ -1,9 +1,35 @@
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub const HOME_FLAG: &str = "--home";
-pub const DATABASE_URL: &str =
-    "sqlite://vekktor.sqlite?mode=rwc&journal_mode=wal&busy_timeout=5000";
+const DATABASE_FILE: &str = "vekktor.sqlite";
+const DATABASE_PARAMETERS: &str = "mode=rwc&journal_mode=wal&busy_timeout=5000";
+
+/// The daemon's database URL for the runner home `home`. Off Windows it is relative, and the
+/// framework resolves it against the runner home (`APP_BASE_PATH`); see `sqlite_url` for Windows.
+pub fn database_url(home: &Path) -> String {
+    if cfg!(windows) {
+        sqlite_url(&home.join(DATABASE_FILE), DATABASE_PARAMETERS)
+    } else {
+        format!("sqlite://{DATABASE_FILE}?{DATABASE_PARAMETERS}")
+    }
+}
+
+/// `sqlite://<file>?<parameters>` for an absolute `file`.
+///
+/// On Windows the path goes in with forward slashes. sqlx-sqlite 0.9 turns the file name back into
+/// a URL when the database boots and panics on `C:\...`, which parses as host `C` with an invalid
+/// port; `C:/...` parses (as an empty port), and Windows accepts `/` in paths. That is also why
+/// Windows never gets a relative URL: the framework would join it onto the backslashed home.
+pub fn sqlite_url(file: &Path, parameters: &str) -> String {
+    let file = file.to_string_lossy();
+    let file = if cfg!(windows) {
+        file.replace('\\', "/")
+    } else {
+        file.into_owned()
+    };
+    format!("sqlite://{file}?{parameters}")
+}
 
 #[derive(Debug)]
 pub struct HomeArgs {

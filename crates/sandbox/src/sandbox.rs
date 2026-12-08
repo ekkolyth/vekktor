@@ -3,9 +3,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", all(unix, test)))]
 mod bwrap;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(unix, test)))]
 mod seatbelt;
 
 /// What a sandboxed process may touch, the same on every backend.
@@ -90,7 +90,7 @@ pub fn native() -> Box<dyn Sandbox> {
 /// Absolute, symlink-resolved forms of the paths that exist. A path that
 /// cannot be inspected for any reason other than not existing is an error,
 /// because skipping it would leave a hidden path exposed.
-#[cfg(any(target_os = "linux", target_os = "macos", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", all(unix, test)))]
 fn existing_paths(paths: &[PathBuf]) -> anyhow::Result<Vec<PathBuf>> {
     let mut found = Vec::new();
     for path in paths {
@@ -111,7 +111,7 @@ fn existing_paths(paths: &[PathBuf]) -> anyhow::Result<Vec<PathBuf>> {
 /// Like `existing_paths`, but a path that resolves somewhere other than where
 /// it is written is an error. A symlink planted at a `readable` or `writable`
 /// path would otherwise redirect the mount or allow rule to its target.
-#[cfg(any(target_os = "linux", target_os = "macos", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", all(unix, test)))]
 fn exact_existing_paths(paths: &[PathBuf]) -> anyhow::Result<Vec<PathBuf>> {
     let mut found = Vec::new();
     for path in paths {
@@ -128,7 +128,7 @@ fn exact_existing_paths(paths: &[PathBuf]) -> anyhow::Result<Vec<PathBuf>> {
     Ok(found)
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", all(unix, test)))]
 enum Mount {
     Hide(PathBuf),
     HideFile(PathBuf),
@@ -138,7 +138,7 @@ enum Mount {
 
 /// Mounts in the order bwrap must apply them: a parent before its children,
 /// and at equal depth hide, then write, then read, so the later mount wins.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", all(unix, test)))]
 fn mounts(policy: &Policy) -> anyhow::Result<Vec<Mount>> {
     let mut mounts: Vec<Mount> = Vec::new();
     mounts.extend(existing_paths(&policy.hidden)?.into_iter().map(|path| {

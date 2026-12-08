@@ -82,9 +82,7 @@ pub async fn repository(path: &str) -> Result<Repository, ApiError> {
     if !Path::new(path).is_absolute() {
         return Err(invalid(RELATIVE_PATH));
     }
-    let canonical = tokio::fs::canonicalize(path)
-        .await
-        .map_err(|_| invalid(MISSING_FOLDER))?;
+    let canonical = platform::canonicalize(path).map_err(|_| invalid(MISSING_FOLDER))?;
     if !canonical.is_dir() {
         return Err(invalid(MISSING_FOLDER));
     }

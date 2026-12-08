@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 use std::io::{ErrorKind, Write as _};
-use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::{Component, Path, PathBuf};
 
 use laravel::db::{self, Json};
@@ -100,19 +99,20 @@ fn create_key(file: &Path) -> laravel::Result<Vec<u8>> {
     let key: [u8; KEY_BYTES] = rand::random();
     let folder = file.parent().unwrap_or(Path::new("."));
     let draft = folder.join(format!("{KEY_FILE}.{}", laravel::str::ulid()));
-    let mut handle = std::fs::OpenOptions::new()
+    let mut handle = platform::private_file()
         .write(true)
         .create_new(true)
-        .mode(0o600)
         .open(&draft)?;
     let written = handle
         .write_all(hex::encode(key).as_bytes())
         .and_then(|()| handle.sync_all())
         .and_then(|()| std::fs::hard_link(&draft, file));
+    // closed first: Windows refuses to delete a file that is still open
+    drop(handle);
     let _ = std::fs::remove_file(&draft);
     match written {
         Ok(()) => {
-            std::fs::File::open(folder)?.sync_all()?;
+            platform::sync_dir(folder)?;
             Ok(key.to_vec())
         }
         // another process created it first; use theirs
@@ -206,10 +206,9 @@ fn write_files(
     let mut files = Vec::with_capacity(values.len());
     for (name, value) in values {
         let path = folder.join(name);
-        let mut file = std::fs::OpenOptions::new()
+        let mut file = platform::private_file()
             .write(true)
             .create_new(true)
-            .mode(0o600)
             .open(&path)?;
         file.write_all(value.as_bytes())?;
         files.push((name.clone(), path));
@@ -217,9 +216,12 @@ fn write_files(
     Ok(files)
 }
 
+/// Folders only this user can read on Unix; on Windows they inherit the runner home's ACL.
 fn private_dir() -> std::fs::DirBuilder {
+    #[allow(unused_mut)]
     let mut builder = std::fs::DirBuilder::new();
-    builder.mode(0o700);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
     builder
 }
 

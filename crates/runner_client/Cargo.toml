@@ -22,6 +22,7 @@ gpui-pre-http-client.workspace = true
 gpui-pre-reqwest-client.workspace = true
 jiff.workspace = true
 log.workspace = true
+platform.workspace = true
 protocol.workspace = true
 serde.workspace = true
 serde_json.workspace = true

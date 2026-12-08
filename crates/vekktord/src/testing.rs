@@ -7,8 +7,15 @@ pub fn create() -> Application {
 }
 
 pub fn configure() -> ApplicationBuilder {
-    crate::configure()
-        .for_testing(env!("CARGO_MANIFEST_DIR"))
+    let builder = crate::configure().for_testing(env!("CARGO_MANIFEST_DIR"));
+    // `.env.testing`'s relative URL would be joined onto a backslashed path (see `home::sqlite_url`)
+    let builder = if cfg!(windows) {
+        let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("database/testing.sqlite");
+        builder.with_env("DATABASE_URL", crate::home::sqlite_url(&file, "mode=rwc"))
+    } else {
+        builder
+    };
+    builder
         .with_envs([
             ("APP_ENV", "testing"),
             ("APP_DEBUG", "true"),

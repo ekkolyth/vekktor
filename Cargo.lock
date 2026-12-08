@@ -1390,7 +1390,7 @@ dependencies = [
  "anyhow",
  "futures",
  "hex",
- "libc",
+ "platform",
  "rand 0.9.5",
  "serde",
  "serde_json",
@@ -1489,7 +1489,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "futures",
- "libc",
+ "platform",
  "protocol",
  "sandbox",
  "serde",
@@ -7249,6 +7249,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
+name = "platform"
+version = "0.1.0"
+dependencies = [
+ "dunce",
+ "libc",
+ "tempfile",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "plotters"
 version = "0.3.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7499,6 +7509,7 @@ version = "0.1.0"
 dependencies = [
  "hex",
  "jiff 1.1.0",
+ "platform",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -7516,6 +7527,7 @@ dependencies = [
  "futures",
  "jiff 1.1.0",
  "libc",
+ "platform",
  "protocol",
  "regex",
  "sandbox",
@@ -8128,6 +8140,7 @@ dependencies = [
  "gpui-pre-reqwest-client",
  "jiff 1.1.0",
  "log",
+ "platform",
  "protocol",
  "serde",
  "serde_json",
@@ -10377,6 +10390,7 @@ dependencies = [
  "laravel-rust",
  "libc",
  "mimalloc",
+ "platform",
  "protocol",
  "providers",
  "rand 0.9.5",
@@ -10416,7 +10430,7 @@ dependencies = [
  "anyhow",
  "clap",
  "hex",
- "libc",
+ "platform",
  "protocol",
  "rand 0.9.5",
  "serde",

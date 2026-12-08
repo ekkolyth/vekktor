@@ -134,10 +134,14 @@ async fn oversized_frame_is_reported() {
 }
 
 async fn grandchild_is_running(pid: i32) -> bool {
-    // SAFETY: signal 0 only checks that the process exists.
-    if unsafe { libc::kill(pid, 0) } != 0 {
+    if !platform::alive(pid as u32) {
         return false;
     }
+    // Windows has no zombies: a process that exited is no longer alive
+    if cfg!(windows) {
+        return true;
+    }
+    // a zombie still exists on Unix, but it has stopped running
     let state = tokio::process::Command::new("ps")
         .args(["-o", "stat=", "-p", &pid.to_string()])
         .output()

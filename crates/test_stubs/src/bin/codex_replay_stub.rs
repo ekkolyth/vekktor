@@ -90,6 +90,7 @@ fn is_set(id: &Value) -> bool {
 }
 
 /// Forks a long-lived child that stays in this process group, records its pid, and exits without it.
+#[cfg(unix)]
 fn leave_grandchild_and_exit(pid_file: &str) -> ! {
     // SAFETY: the stub is single-threaded here. The child only closes its standard streams, so it
     // does not hold the parent's pipes open, then sleeps and exits without running destructors.
@@ -108,7 +109,33 @@ fn leave_grandchild_and_exit(pid_file: &str) -> ! {
     std::process::exit(0);
 }
 
+/// Starts a long-lived copy of this stub that only sleeps, records its pid, and exits without it.
+/// The copy's parent pid stays this process's, which is how a Windows group kill finds it.
+#[cfg(windows)]
+#[allow(clippy::disallowed_methods)]
+fn leave_grandchild_and_exit(pid_file: &str) -> ! {
+    use std::process::{Command, Stdio};
+    let grandchild = Command::new(std::env::current_exe().expect("own path"))
+        .arg(SLEEP_FLAG)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn grandchild");
+    std::fs::write(pid_file, grandchild.id().to_string()).expect("write grandchild pid");
+    std::process::exit(0);
+}
+
+/// Makes the stub sleep instead of replaying; see `leave_grandchild_and_exit`.
+#[cfg(windows)]
+const SLEEP_FLAG: &str = "--sleep-as-grandchild";
+
 fn main() {
+    #[cfg(windows)]
+    if std::env::args().nth(1).as_deref() == Some(SLEEP_FLAG) {
+        std::thread::sleep(std::time::Duration::from_secs(300));
+        return;
+    }
     let mut args = std::env::args().skip(1);
     let directory = PathBuf::from(
         args.next()

@@ -1,3 +1,7 @@
+// A release build is a GUI app on Windows: no console window opens beside it. Debug builds keep
+// the console so logs and panics stay visible.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod keymap;
 
 use std::path::PathBuf;

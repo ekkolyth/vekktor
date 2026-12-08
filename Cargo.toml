@@ -5,6 +5,7 @@ members = [
     "crates/codex_app_server",
     "crates/codex_schema_gen",
     "crates/composer",
+    "crates/platform",
     "crates/protocol",
     "crates/providers",
     "crates/runner_client",
@@ -30,6 +31,7 @@ axum = "0.8"
 base64 = "0.22"
 claude_agent_sdk = { path = "crates/claude_agent_sdk" }
 clap = "4.6"
+dunce = "1"
 codex_app_server = { path = "crates/codex_app_server" }
 composer = { path = "crates/composer" }
 futures = "0.3"
@@ -44,6 +46,7 @@ log = "0.4"
 lsp-types = { version = "0.97.0", features = ["proposed"] }
 mimalloc = "0.1"
 prettyplease = "0.2"
+platform = { path = "crates/platform" }
 protocol = { path = "crates/protocol" }
 providers = { path = "crates/providers" }
 rand = "0.9"
@@ -70,6 +73,7 @@ tower = { version = "0.5", features = ["util"] }
 typify = "0.10.2"
 ulid = { version = "1", features = ["serde"] }
 vktr = { path = "crates/vktr" }
+windows-sys = "0.61"
 
 [workspace.lints.rust]
 unexpected_cfgs = { level = "allow" }

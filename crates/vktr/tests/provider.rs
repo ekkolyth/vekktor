@@ -1,3 +1,6 @@
+//! These tests drive `#!/bin/sh` stand-ins for `gh`, `claude` and the installers.
+#![cfg(unix)]
+
 use std::path::Path;
 
 use sha2::{Digest, Sha256};

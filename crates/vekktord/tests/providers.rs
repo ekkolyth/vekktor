@@ -12,6 +12,10 @@ use laravel::testing::prelude::*;
 use protocol::Provider;
 use protocol::cli::{CodexActive, CodexInstallComplete, CodexLayout};
 
+#[cfg_attr(
+    windows,
+    ignore = "needs the OS sandbox, which Windows does not have yet"
+)]
 #[laravel::test]
 async fn refresh_records_sign_in_version_and_latest(_app: Application) -> laravel::Result<()> {
     // the probes run sandboxed, so the program is the sandbox and the CLI comes later
@@ -311,6 +315,10 @@ async fn codex_installs_the_pinned_version_through_vktr(_app: Application) -> la
     Ok(())
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "needs the OS sandbox, which Windows does not have yet"
+)]
 #[laravel::test]
 async fn a_failed_update_keeps_the_last_error_line(_app: Application) -> laravel::Result<()> {
     let queue = laravel::queue::fake();
@@ -586,6 +594,10 @@ async fn finished(task_id: laravel::str::Ulid) -> laravel::Result<app::models::P
 }
 
 // the worker kills a job at its timeout, and a reply can run longer than any timeout
+#[cfg_attr(
+    windows,
+    ignore = "needs the OS sandbox, which Windows does not have yet"
+)]
 #[laravel::test]
 async fn an_update_waiting_on_a_running_reply_frees_the_queue(
     _app: Application,

@@ -10,6 +10,9 @@ path = "src/sandbox.rs"
 
 [dependencies]
 anyhow.workspace = true
+
+# the backends name their private temp folders with it
+[target.'cfg(unix)'.dependencies]
 ulid.workspace = true
 
 [dev-dependencies]

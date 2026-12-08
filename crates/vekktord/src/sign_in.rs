@@ -1,5 +1,5 @@
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -40,7 +40,7 @@ const AUTH_LINK: &str = "https://claude.ai/oauth/authorize?";
 /// Drives a sandboxed `claude auth login --claudeai` in a pseudo-terminal: posts its authorize
 /// link, then types the code the user pastes.
 pub async fn claude(task_id: Ulid, bin: &Path) -> laravel::Result<()> {
-    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    let home = platform::user_home().unwrap_or_default();
     let arguments: Vec<OsString> = script_arguments(bin).into_iter().map(Into::into).collect();
     let wrapped = match provider_sandbox::wrap(Path::new("script"), &arguments, &home) {
         Ok(wrapped) => wrapped,
@@ -76,8 +76,8 @@ async fn claude_flow(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .process_group(0);
+        .kill_on_drop(true);
+    platform::own_group(command.as_std_mut());
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
@@ -280,17 +280,10 @@ fn claude_error(output: &str, code: &str) -> Option<String> {
     )
 }
 
+/// Ends the group the sign-in child leads (`platform::own_group`).
 fn terminate(group: Option<u32>) {
-    let Some(group) = group.and_then(|group| libc::pid_t::try_from(group).ok()) else {
-        return;
-    };
-    if group <= 1 {
-        return;
-    }
-    // SAFETY: kill only sends a signal; group > 1 is the process group the child leads, since it
-    // was spawned with process_group(0).
-    unsafe {
-        libc::kill(-group, libc::SIGTERM);
+    if let Some(group) = group {
+        platform::terminate_group(group).ok();
     }
 }
 

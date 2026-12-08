@@ -72,7 +72,7 @@ impl Provider for ClaudeProvider {
         let skills_root = self
             .home
             .clone()
-            .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+            .or_else(platform::user_home)
             .map(|home| home.join(CLAUDE_ROOT));
         async move {
             let session = ClaudeSession::open(bin, stall, skills_root, config).await?;

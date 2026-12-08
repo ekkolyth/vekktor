@@ -59,7 +59,7 @@ async fn a_project_is_created_with_its_default_branch(app: Application) -> larav
     assert_eq!(project.default_branch.as_deref(), Some("trunk"));
     assert_eq!(
         project.path,
-        std::fs::canonicalize(&repository)?.to_string_lossy()
+        platform::canonicalize(&repository)?.to_string_lossy()
     );
 
     let change = ChangeRow::query()

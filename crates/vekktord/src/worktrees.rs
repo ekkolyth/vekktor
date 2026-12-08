@@ -278,12 +278,8 @@ pub async fn ensure_checkout(
             .map_err(|_| FOREIGN_FOLDER.to_owned())?;
         // Git prints the resolved path; `path` may run through a symlink, so compare both
         // resolved.
-        let ours = tokio::fs::canonicalize(path)
-            .await
-            .map_err(|_| FOREIGN_FOLDER.to_owned())?;
-        let theirs = tokio::fs::canonicalize(&top_level)
-            .await
-            .map_err(|_| FOREIGN_FOLDER.to_owned())?;
+        let ours = platform::canonicalize(path).map_err(|_| FOREIGN_FOLDER.to_owned())?;
+        let theirs = platform::canonicalize(&top_level).map_err(|_| FOREIGN_FOLDER.to_owned())?;
         return if ours == theirs {
             Ok(false)
         } else {

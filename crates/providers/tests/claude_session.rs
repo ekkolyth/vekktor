@@ -83,6 +83,7 @@ async fn a_turn_streams_events_and_passes_launch_settings() {
         .unwrap();
     let identity = session.process_group_id().expect("the CLI runs from open");
     // SAFETY: getpgid only reads the process table.
+    #[cfg(unix)]
     assert_eq!(
         unsafe { libc::getpgid(identity.pgid) },
         identity.pgid,
@@ -321,7 +322,15 @@ async fn interrupting_a_turn_with_subagents_stops_the_whole_process_group() {
     let mut alive = true;
     for _ in 0..100 {
         // SAFETY: killpg with signal 0 only checks that the group still has a member.
-        alive = unsafe { libc::killpg(pid, 0) } == 0;
+        #[cfg(unix)]
+        {
+            alive = unsafe { libc::killpg(pid, 0) } == 0;
+        }
+        // Windows has no groups to ask about; the leader is what the SDK reaps
+        #[cfg(windows)]
+        {
+            alive = platform::alive(pid as u32);
+        }
         if !alive {
             break;
         }

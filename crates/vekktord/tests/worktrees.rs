@@ -159,6 +159,10 @@ async fn removal_is_refused_while_setup_runs(app: Application) -> laravel::Resul
     Ok(())
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "needs the OS sandbox, which Windows does not have yet"
+)]
 #[laravel::test(app = support::in_temp_home)]
 async fn removal_runs_git_worktree_remove(app: Application) -> laravel::Result<()> {
     let repository = support::git_repository().await;
@@ -250,6 +254,8 @@ async fn checkout(name: &str) -> laravel::Result<(std::path::PathBuf, Worktree)>
     Ok((checkout, row))
 }
 
+// relies on a mode-000 folder making the folder check fail, which Windows has no counterpart for
+#[cfg(unix)]
 #[laravel::test(app = support::in_temp_home)]
 async fn a_removal_that_fails_before_git_runs_leaves_the_worktree_removable(
     app: Application,
@@ -284,6 +290,10 @@ async fn a_removal_that_fails_before_git_runs_leaves_the_worktree_removable(
     Ok(())
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "needs the OS sandbox, which Windows does not have yet"
+)]
 #[laravel::test(app = support::in_temp_home)]
 async fn a_removal_git_refuses_puts_the_worktree_back(app: Application) -> laravel::Result<()> {
     let (checkout, row) = checkout("EKK-T/ffffffff").await?;
@@ -321,6 +331,10 @@ async fn a_removal_git_refuses_puts_the_worktree_back(app: Application) -> larav
     Ok(())
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "needs the OS sandbox, which Windows does not have yet"
+)]
 #[laravel::test(app = support::in_temp_home)]
 async fn a_removal_that_stopped_while_git_ran_is_finished_at_boot(
     _app: Application,
@@ -392,6 +406,10 @@ async fn an_unknown_worktree_is_not_found(app: Application) -> laravel::Result<(
     Ok(())
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "needs the OS sandbox, which Windows does not have yet"
+)]
 #[laravel::test(app = support::in_temp_home)]
 async fn a_clean_filter_planted_in_the_project_git_config_cannot_write_outside_the_sandbox(
     app: Application,
@@ -497,6 +515,10 @@ async fn run_in_turn_sandbox(checkout: &std::path::Path, script: &str) -> bool {
     .successful()
 }
 
+#[cfg_attr(
+    windows,
+    ignore = "needs the OS sandbox, which Windows does not have yet"
+)]
 #[laravel::test(app = support::in_temp_home)]
 async fn a_turn_cannot_change_the_project_git_config_but_can_commit(
     _app: Application,

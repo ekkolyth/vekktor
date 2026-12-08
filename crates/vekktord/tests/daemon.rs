@@ -181,6 +181,7 @@ fn the_recorded_port_is_reused_while_free() {
     assert_ne!(app::daemon::pick_port(home.path()).unwrap(), first);
 }
 
+#[cfg(unix)]
 #[laravel::test]
 async fn a_live_pid_file_refuses_a_second_runner(_app: Application) -> laravel::Result<()> {
     let home = tempfile::tempdir()?;

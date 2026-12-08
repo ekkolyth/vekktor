@@ -106,8 +106,30 @@ jobs:
                   name: vekktord-x86_64-unknown-linux-musl
                   path: target/x86_64-unknown-linux-musl/release/vekktord
 
+    build-windows:
+        needs: prep
+        if: needs.prep.outputs.release == 'true'
+        runs-on: windows-latest
+        steps:
+            - uses: actions/checkout@v7
+            - uses: dtolnay/rust-toolchain@stable
+              with:
+                  toolchain: 1.100.1
+                  targets: x86_64-pc-windows-msvc
+            - uses: Swatinem/rust-cache@v2
+            - name: Build
+              run: cargo build --release --target x86_64-pc-windows-msvc -p vktr -p vekktord
+            - uses: actions/upload-artifact@v7
+              with:
+                  name: vktr-x86_64-pc-windows-msvc
+                  path: target/x86_64-pc-windows-msvc/release/vktr.exe
+            - uses: actions/upload-artifact@v7
+              with:
+                  name: vekktord-x86_64-pc-windows-msvc
+                  path: target/x86_64-pc-windows-msvc/release/vekktord.exe
+
     release:
-        needs: [prep, build-macos, build-linux]
+        needs: [prep, build-macos, build-linux, build-windows]
         runs-on: ubuntu-latest
         steps:
             - uses: actions/create-github-app-token@v2
@@ -127,6 +149,8 @@ jobs:
                   mv artifacts/vktr-x86_64-unknown-linux-musl/vktr assets/vktr-x86_64-unknown-linux-musl
                   mv artifacts/vekktord-aarch64-apple-darwin/vekktord assets/vekktord-aarch64-apple-darwin
                   mv artifacts/vekktord-x86_64-unknown-linux-musl/vekktord assets/vekktord-x86_64-unknown-linux-musl
+                  mv artifacts/vktr-x86_64-pc-windows-msvc/vktr.exe assets/vktr-x86_64-pc-windows-msvc.exe
+                  mv artifacts/vekktord-x86_64-pc-windows-msvc/vekktord.exe assets/vekktord-x86_64-pc-windows-msvc.exe
                   cd assets && sha256sum vktr-* vekktord-* > checksums.txt
             - name: Release notes
               run: |

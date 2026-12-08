@@ -4,6 +4,7 @@ use std::{io::Write as _, path::PathBuf};
 /// test executables away from the target folder, so the folder is found from the workspace layout
 /// (or `CARGO_TARGET_DIR`) as well as from the test executable's own location.
 pub fn bin_path(name: &str) -> PathBuf {
+    let name = &format!("{name}{}", std::env::consts::EXE_SUFFIX);
     let profile = if cfg!(debug_assertions) {
         "debug"
     } else {

@@ -47,7 +47,7 @@ pub async fn refresh() -> laravel::Result<()> {
 }
 
 fn user_home() -> PathBuf {
-    PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+    platform::user_home().unwrap_or_default()
 }
 
 async fn probe_claude(user_home: &Path) -> Probe {

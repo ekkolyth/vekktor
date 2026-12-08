@@ -22,11 +22,7 @@ fn last_json<T: serde::de::DeserializeOwned>(output: &Output) -> T {
 fn installed_home() -> tempfile::TempDir {
     let home = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(home.path().join("bin")).unwrap();
-    std::os::unix::fs::symlink(
-        env!("CARGO_BIN_EXE_fake-vekktord"),
-        home.path().join("bin/vekktord"),
-    )
-    .unwrap();
+    install_fake_daemon(home.path());
     home
 }
 
@@ -120,10 +116,10 @@ fn wait_for(path: &Path) {
 #[test]
 fn a_live_daemon_slow_to_answer_is_adopted_not_replaced() {
     let home = installed_home();
-    let mut daemon = Command::new(env!("CARGO_BIN_EXE_fake-vekktord"))
-        .arg("--home")
-        .arg(home.path())
+    // run from where it is installed, so `vktr` recognizes it (a copy on Windows, not a symlink)
+    let mut daemon = Command::new(home.path().join("bin").join(platform::exe_name("vekktord")))
         .arg("run")
+        .env("VKTR_HOME", home.path())
         .env("FAKE_VEKKTORD_UP_DELAY_MS", "2000")
         .spawn()
         .unwrap();
@@ -158,8 +154,8 @@ fn a_restart_after_a_crash_keeps_the_recorded_port() {
         .unwrap()
         .parse()
         .unwrap();
-    // SAFETY: SIGKILL to the fake daemon this test just launched, so it leaves its files behind.
-    unsafe { libc::kill(pid, libc::SIGKILL) };
+    // kill the fake daemon this test just launched outright, so it leaves its files behind
+    platform::kill_group(pid as u32).unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while vktr::process::alive(pid) {
         assert!(std::time::Instant::now() < deadline, "{pid} never exited");
@@ -248,14 +244,18 @@ fn update_apply_restarts_a_running_daemon_on_the_staged_binary() {
     std::fs::create_dir_all(home.path().join("staging")).unwrap();
     std::fs::copy(
         env!("CARGO_BIN_EXE_fake-vekktord"),
-        home.path().join("staging/vekktord"),
+        home.path()
+            .join("staging")
+            .join(platform::exe_name("vekktord")),
     )
     .unwrap();
 
     let applied = vktr(home.path(), &["update", "--apply"]);
     let new_pid = recorded_pid(home.path());
     let new_running = vktr::process::alive(new_pid);
-    let installed = std::fs::symlink_metadata(home.path().join("bin/vekktord")).unwrap();
+    let installed =
+        std::fs::symlink_metadata(home.path().join("bin").join(platform::exe_name("vekktord")))
+            .unwrap();
     let relaunch = vktr(home.path(), &["launch", "--json"]);
     vktr(home.path(), &["stop"]);
 
@@ -267,16 +267,28 @@ fn update_apply_restarts_a_running_daemon_on_the_staged_binary() {
     assert_ne!(new_pid, old_pid);
     assert!(new_running);
     assert!(installed.is_file(), "bin/vekktord is still the old symlink");
-    assert!(!home.path().join("staging/vekktord").exists());
+    assert!(
+        !home
+            .path()
+            .join("staging")
+            .join(platform::exe_name("vekktord"))
+            .exists()
+    );
     assert!(last_json::<LaunchOutput>(&relaunch).adopted);
 }
 
+// Windows refuses to rename over a running program, so this is a Unix-only situation.
+#[cfg(unix)]
 #[test]
 fn a_daemon_whose_binary_was_replaced_is_still_adopted() {
     let home = tempfile::tempdir().unwrap();
     let bin = home.path().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    std::fs::copy(env!("CARGO_BIN_EXE_fake-vekktord"), bin.join("vekktord")).unwrap();
+    std::fs::copy(
+        env!("CARGO_BIN_EXE_fake-vekktord"),
+        bin.join(platform::exe_name("vekktord")),
+    )
+    .unwrap();
     let started: LaunchOutput = last_json(&vktr(home.path(), &["launch", "--json"]));
     let pid = recorded_pid(home.path());
     // what `vktr install` does: a new file renamed over the running daemon's binary
@@ -285,7 +297,11 @@ fn a_daemon_whose_binary_was_replaced_is_still_adopted() {
         bin.join(".vekktord.new"),
     )
     .unwrap();
-    std::fs::rename(bin.join(".vekktord.new"), bin.join("vekktord")).unwrap();
+    std::fs::rename(
+        bin.join(".vekktord.new"),
+        bin.join(platform::exe_name("vekktord")),
+    )
+    .unwrap();
 
     let second = vktr(home.path(), &["launch", "--json"]);
     let recorded = recorded_pid(home.path());
@@ -294,4 +310,23 @@ fn a_daemon_whose_binary_was_replaced_is_still_adopted() {
     let adopted: LaunchOutput = last_json(&second);
     assert_eq!((adopted.port, adopted.adopted), (started.port, true));
     assert_eq!(recorded, pid);
+}
+
+#[cfg(unix)]
+fn install_fake_daemon(home: &std::path::Path) {
+    std::os::unix::fs::symlink(
+        env!("CARGO_BIN_EXE_fake-vekktord"),
+        home.join("bin/vekktord"),
+    )
+    .unwrap();
+}
+
+/// A copy, since a Windows symlink needs Developer Mode or elevation.
+#[cfg(windows)]
+fn install_fake_daemon(home: &std::path::Path) {
+    std::fs::copy(
+        env!("CARGO_BIN_EXE_fake-vekktord"),
+        home.join("bin/vekktord.exe"),
+    )
+    .unwrap();
 }

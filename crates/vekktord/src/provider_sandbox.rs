@@ -14,7 +14,7 @@ use crate::git;
 // needs a user systemd.
 
 fn user_home() -> PathBuf {
-    git::resolved(&PathBuf::from(std::env::var_os("HOME").unwrap_or_default()))
+    git::resolved(&platform::user_home().unwrap_or_default())
 }
 
 /// The provider config a turn and a sign-in write, symlinks resolved.

@@ -11,6 +11,7 @@ workspace = true
 path = "src/protocol.rs"
 
 [dependencies]
+platform.workspace = true
 hex.workspace = true
 jiff.workspace = true
 serde.workspace = true

@@ -1,5 +1,4 @@
-use std::fs::{File, OpenOptions, TryLockError};
-use std::os::unix::fs::OpenOptionsExt;
+use std::fs::{File, TryLockError};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -8,9 +7,9 @@ use crate::process::private_dir;
 const POLL: Duration = Duration::from_millis(100);
 const WAIT: Duration = Duration::from_secs(30);
 
-/// An exclusive `flock` on `<home>/run/launch.lock`, released when this value drops or the process
-/// dies. The file itself is never removed: deleting it would let a later caller lock a new file
-/// while an earlier one still holds the old one.
+/// An exclusive lock (`flock`; `LockFileEx` on Windows) on `<home>/run/launch.lock`, released
+/// when this value drops or the process dies. The file itself is never removed: deleting it would
+/// let a later caller lock a new file while an earlier one still holds the old one.
 pub struct LaunchLock {
     _file: File,
 }
@@ -23,11 +22,10 @@ impl LaunchLock {
     fn acquire_within(home: &Path, wait: Duration) -> anyhow::Result<Self> {
         let dir = home.join("run");
         private_dir(&dir)?;
-        let file = OpenOptions::new()
+        let file = platform::private_file()
             .write(true)
             .create(true)
             .truncate(false)
-            .mode(0o600)
             .open(dir.join("launch.lock"))?;
         let deadline = Instant::now() + wait;
         loop {
@@ -56,7 +54,10 @@ mod tests {
         for contents in ["", "999999999\n"] {
             let home = tempfile::tempdir().unwrap();
             let held = LaunchLock::acquire(home.path()).unwrap();
-            std::fs::write(home.path().join("run/launch.lock"), contents).unwrap();
+            // Windows locks are mandatory: nothing can rewrite the file while it is held
+            if cfg!(unix) {
+                std::fs::write(home.path().join("run/launch.lock"), contents).unwrap();
+            }
 
             let second = LaunchLock::acquire_within(home.path(), Duration::from_millis(300));
 

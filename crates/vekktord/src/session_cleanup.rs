@@ -32,7 +32,7 @@ pub fn is_provider_session_id(id: &str) -> bool {
 }
 
 fn user_home() -> PathBuf {
-    PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+    platform::user_home().unwrap_or_default()
 }
 
 pub fn delete_claude_session(session_id: &str) -> anyhow::Result<()> {
