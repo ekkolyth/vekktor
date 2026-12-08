@@ -168,3 +168,25 @@ async fn each_process_gets_a_private_tmpdir() {
     );
     assert!(!shared.join("vekktor-escape").exists());
 }
+
+#[tokio::test]
+async fn folders_above_the_worktree_can_be_stated_but_not_listed() {
+    // git's `worktree add` and `mkdir -p` stat every folder above the one they fill
+    let fixture = fixture();
+    let worktrees = fixture.home.join("worktrees");
+    let script = format!(
+        "mkdir -p {worktree}/a/b && git init -q {worktree}/repo && [ -d {worktrees} ] && ! ls {home} && ! ls {worktrees} && ! mkdir {worktrees}/other",
+        worktree = fixture.worktree.display(),
+        worktrees = worktrees.display(),
+        home = fixture.home.display()
+    );
+    let out = run(&policy(&fixture), &fixture.worktree, &script).await;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(fixture.worktree.join("a/b").is_dir());
+    assert!(fixture.worktree.join("repo/.git").is_dir());
+    assert!(!worktrees.join("other").exists());
+}
