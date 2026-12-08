@@ -52,10 +52,12 @@ jobs:
                       *) exit "$status" ;;
                   esac
 
+    # Native, not zigbuild: vekktord links Apple's Security and CoreFoundation
+    # frameworks (reqwest -> rustls-platform-verifier), and zig has no Apple SDK.
     build-macos:
         needs: prep
         if: needs.prep.outputs.release == 'true'
-        runs-on: ubuntu-latest
+        runs-on: macos-latest
         steps:
             - uses: actions/checkout@v7
             - uses: dtolnay/rust-toolchain@stable
@@ -63,13 +65,8 @@ jobs:
                   toolchain: 1.100.1
                   targets: aarch64-apple-darwin
             - uses: Swatinem/rust-cache@v2
-            - name: Install cargo-zigbuild
-              run: |
-                  python3 -m venv /tmp/zigvenv
-                  /tmp/zigvenv/bin/pip install --quiet cargo-zigbuild==0.23.0 ziglang==0.16.0
-                  echo "/tmp/zigvenv/bin" >> "$GITHUB_PATH"
             - name: Build
-              run: cargo zigbuild --release --target aarch64-apple-darwin -p vktr -p vekktord
+              run: cargo build --release --target aarch64-apple-darwin -p vktr -p vekktord
             - uses: actions/upload-artifact@v7
               with:
                   name: vktr-aarch64-apple-darwin
@@ -157,7 +154,7 @@ jobs:
                   cat >notes.md <<EOF
                   Built from \`$GITHUB_SHA\`.
 
-                  Targets: \`aarch64-apple-darwin\`, \`x86_64-unknown-linux-musl\`.
+                  Targets: \`aarch64-apple-darwin\`, \`x86_64-unknown-linux-musl\`, \`x86_64-pc-windows-msvc\`.
                   Install: \`curl -fsSL https://kenway.me/install/vekktor | sh\` — Upgrade: \`vktr update\`
                   EOF
             - name: Release
