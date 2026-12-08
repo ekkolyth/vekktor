@@ -509,6 +509,9 @@ async fn run_in_turn_sandbox(checkout: &std::path::Path, script: &str) -> bool {
         std::iter::once(wrapped.program.into_os_string()).chain(wrapped.args),
     )
     .path(&checkout)
+    // the user's global config can sign commits through an agent the sandbox can't reach
+    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+    .env("GIT_CONFIG_NOSYSTEM", "1")
     .run()
     .await
     .expect("sandbox starts")
