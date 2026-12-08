@@ -12,7 +12,7 @@ use gpui_kit::{
 };
 use runner_client::launcher::Launcher;
 use runner_client::runner_list::{RunnerList, client_file_path};
-use runner_client::{Connector, RunnerConfig};
+use runner_client::{Connector, RunnerConfig, RunnerKind};
 
 fn main() {
     // The full Lucide catalog: the views use icons outside Kit's default bundle.
@@ -21,7 +21,12 @@ fn main() {
     // then reopens the workspace. GPUI calls this only when no window is visible.
     app.on_reopen(open_main_window);
     app.run(|cx: &mut App| {
-        init_app(client_file_path(), cx);
+        let client_file = client_file_path();
+        let first_run = !client_file.exists();
+        init_app(client_file, packaged_tools(), cx);
+        if first_run {
+            add_this_machine(cx);
+        }
         // Elsewhere the app quits with its last window, as Zed does.
         #[cfg(not(target_os = "macos"))]
         cx.on_window_closed(|cx, _| {
@@ -35,14 +40,50 @@ fn main() {
     });
 }
 
+/// The `vktr` and `vekktord` shipped beside this executable, as in `Vekktor.app`. A build run
+/// from `target/` has both there too. `None` when either is missing: local runners then use
+/// the `vktr` on `PATH` and the daemon `vktr install` placed.
+fn packaged_tools() -> Option<(PathBuf, PathBuf)> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    let vktr = dir.join(format!("vktr{}", std::env::consts::EXE_SUFFIX));
+    let vekktord = dir.join(format!("vekktord{}", std::env::consts::EXE_SUFFIX));
+    (vktr.is_file() && vekktord.is_file()).then_some((vktr, vekktord))
+}
+
+/// A first run starts with this machine as its runner, so the app opens ready to use. Only
+/// then: a user who removes every runner keeps an empty list.
+fn add_this_machine(cx: &mut App) {
+    RunnerList::global(cx).update(cx, |list, cx| {
+        list.add(
+            RunnerConfig {
+                id: ulid::Ulid::new(),
+                name: "This machine".into(),
+                kind: RunnerKind::Local,
+            },
+            cx,
+        );
+    });
+}
+
 /// Every global the views read, in dependency order.
-fn init_app(client_file: PathBuf, cx: &mut App) {
+fn init_app(client_file: PathBuf, packaged: Option<(PathBuf, PathBuf)>, cx: &mut App) {
     gpui_kit::init(cx);
     // RunnerList's runners need the HTTP client this installs.
     runner_client::init(cx);
     RunnerList::init(
         client_file,
-        Arc::new(|config: &RunnerConfig| -> Arc<dyn Connector> { Launcher::new(config.clone()) }),
+        Arc::new(move |config: &RunnerConfig| -> Arc<dyn Connector> {
+            // the packaged paths are on this machine, so an SSH runner never gets them
+            match (&config.kind, &packaged) {
+                (RunnerKind::Local, Some((vktr, vekktord))) => Launcher::packaged(
+                    config.clone(),
+                    vktr.to_string_lossy().into_owned(),
+                    vekktord.clone(),
+                ),
+                _ => Launcher::new(config.clone()),
+            }
+        }),
         cx,
     );
     shell::init(cx);
@@ -80,7 +121,7 @@ mod tests {
     fn the_production_init_chain_opens_the_workspace(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         cx.update(|cx| {
-            super::init_app(dir.path().join("client.json"), cx);
+            super::init_app(dir.path().join("client.json"), None, cx);
             super::open_main_window(cx);
         });
         cx.run_until_parked();
@@ -92,6 +133,27 @@ mod tests {
                     .runners()
                     .is_empty()
             );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_first_run_adds_this_machine_as_the_active_runner(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| {
+            // a connector that never launches: the real one would start a daemon
+            gpui_kit::init(cx);
+            runner_client::init(cx);
+            runner_client::runner_list::RunnerList::init(
+                dir.path().join("client.json"),
+                std::sync::Arc::new(|_| runner_client::test_support::FakeConnector::never()),
+                cx,
+            );
+            super::add_this_machine(cx);
+        });
+        cx.update(|cx| {
+            let list = runner_client::runner_list::RunnerList::global(cx).read(cx);
+            assert_eq!(list.runners().len(), 1);
+            assert!(list.active().is_some());
         });
     }
 }

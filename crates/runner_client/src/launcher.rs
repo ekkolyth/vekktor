@@ -26,6 +26,8 @@ const LOGIN_SHELL: &str = r#"case "${SHELL##*/}" in bash|zsh|ksh|fish) exec "$SH
 pub(crate) struct Tools {
     pub ssh: String,
     pub vktr: String,
+    /// The `vekktord` a local `vktr` runs instead of the installed one.
+    pub daemon: Option<std::path::PathBuf>,
     /// Off in tests, so a local `vktr` runs under plain `sh` without the developer's
     /// profile. Windows runs `vktr` directly, with no shell.
     #[cfg_attr(windows, allow(dead_code))]
@@ -37,6 +39,7 @@ impl Default for Tools {
         Self {
             ssh: "ssh".into(),
             vktr: "vktr".into(),
+            daemon: None,
             login_shell: true,
         }
     }
@@ -81,6 +84,23 @@ impl Launcher {
             },
         })
     }
+
+    /// Runs the `vktr` and `vekktord` packaged with the app, so a local runner needs nothing
+    /// installed. Not for SSH: both paths are on this machine.
+    pub fn packaged(
+        config: RunnerConfig,
+        vktr: impl Into<String>,
+        daemon: impl Into<std::path::PathBuf>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            config,
+            tools: Tools {
+                vktr: vktr.into(),
+                daemon: Some(daemon.into()),
+                ..Tools::default()
+            },
+        })
+    }
 }
 
 impl Connector for Launcher {
@@ -120,8 +140,11 @@ async fn run_vktr<T: DeserializeOwned>(
     let command_line = format!("{} {args}", shell_word(&tools.vktr));
     let output = match &config.kind {
         RunnerKind::Local => {
-            local_vktr(tools, args, &command_line)
-                .stdin(Stdio::null())
+            let mut vktr = local_vktr(tools, args, &command_line);
+            if let Some(daemon) = &tools.daemon {
+                vktr.env(protocol::home::DAEMON_ENV, daemon);
+            }
+            vktr.stdin(Stdio::null())
                 .kill_on_drop(true)
                 .output()
                 .await?
@@ -342,6 +365,7 @@ mod tests {
         Tools {
             ssh: ssh.into(),
             vktr: vktr.into(),
+            daemon: None,
             login_shell: false,
         }
     }
@@ -381,6 +405,27 @@ mod tests {
             endpoint.base_url(),
             format!("http://127.0.0.1:{}/api", expected.port)
         );
+    }
+
+    #[test]
+    fn a_packaged_daemon_is_named_to_the_local_vktr() {
+        let dir = tempfile::tempdir().unwrap();
+        let seen = dir.path().join("seen");
+        let vktr = script(
+            &dir,
+            "vktr",
+            &format!(
+                r#"printf %s "$VKTR_DAEMON" > '{}'; cat '{}'"#,
+                seen.display(),
+                cli_sample("cli-launch.json")
+            ),
+        );
+        let tools = Tools {
+            daemon: Some("/bundle/vekktord".into()),
+            ..tools("ssh", &vktr)
+        };
+        smol::block_on(launch_with(&local(), &tools)).unwrap();
+        assert_eq!(std::fs::read_to_string(seen).unwrap(), "/bundle/vekktord");
     }
 
     #[test]

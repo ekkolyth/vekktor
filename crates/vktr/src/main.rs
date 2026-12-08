@@ -21,6 +21,7 @@ fn main() -> ExitCode {
 fn run(home: &Path, command: Command) -> anyhow::Result<()> {
     let home = std::path::absolute(home)?;
     let gh = Path::new("gh");
+    let vekktord = daemon::chosen(&home);
     match command {
         Command::Install => {
             release::install(&home, gh, &format!("v{}", env!("CARGO_PKG_VERSION")))?;
@@ -28,7 +29,7 @@ fn run(home: &Path, command: Command) -> anyhow::Result<()> {
         Command::Update { apply: false } => release::update(&home, gh)?,
         Command::Update { apply: true } => release::apply(&home)?,
         Command::Launch { json } => {
-            let launched = daemon::launch(&home, &daemon::installed(&home))?;
+            let launched = daemon::launch(&home, &vekktord)?;
             if json {
                 println!("{}", serde_json::to_string(&launched)?);
             } else {
@@ -36,7 +37,7 @@ fn run(home: &Path, command: Command) -> anyhow::Result<()> {
             }
         }
         Command::Pair { json } => {
-            let token = daemon::pair(&home, &daemon::installed(&home))?;
+            let token = daemon::pair(&home, &vekktord)?;
             if json {
                 println!("{}", serde_json::to_string(&token)?);
             } else {
