@@ -154,15 +154,17 @@ mod tests {
     #[test]
     fn argv_matches_ekkoos_order() {
         let root = tempfile::tempdir().unwrap();
-        let hidden = root.path().join("vktr");
+        // the policy refuses unresolved paths, and macOS temp dirs sit behind the /var symlink
+        let base = root.path().canonicalize().unwrap();
+        let hidden = base.join("vktr");
         let worktree = hidden.join("worktrees/EKK-T-0123abcd");
-        let git_config = root.path().join("repo/.git/config");
+        let git_config = base.join("repo/.git/config");
         std::fs::create_dir_all(&worktree).unwrap();
         std::fs::create_dir_all(git_config.parent().unwrap()).unwrap();
         std::fs::write(&git_config, "").unwrap();
         let policy = Policy {
             // the worktree is deliberately not first: `--chdir` comes from the `cwd` argument
-            writable: vec![root.path().join("repo/.git"), worktree.clone()],
+            writable: vec![base.join("repo/.git"), worktree.clone()],
             readable: vec![git_config.clone()],
             hidden: vec![hidden.clone()],
             memory_max_bytes: Some(64 * 1024 * 1024),

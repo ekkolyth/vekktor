@@ -162,6 +162,25 @@ fn command_args(
         params.push((param, path.clone()));
     }
     sections.extend(precedence_overrides(&rules));
+    // Tools stat each folder above the path they work in (git's leading-directory walk for
+    // `worktree add`, `mkdir -p`), and a hidden subtree fails that with EPERM. Bwrap leaves the
+    // mount points above an allowed path visible; this is the same, as `stat` on the exact
+    // folders and nothing else, so a hidden folder still can't be listed or read.
+    let allowed: Vec<&Path> = writable
+        .iter()
+        .chain(readable.iter())
+        .map(PathBuf::as_path)
+        .collect();
+    let ancestors = hidden_ancestors(&allowed, &hidden);
+    if !ancestors.is_empty() {
+        let mut literals = Vec::new();
+        for (index, path) in ancestors.into_iter().enumerate() {
+            let param = format!("HIDDEN_ANCESTOR_{index}");
+            literals.push(format!(r#"(literal (param "{param}"))"#));
+            params.push((param, path));
+        }
+        sections.push(format!("(allow file-read-metadata {})", literals.join(" ")));
+    }
 
     if policy.allow_network {
         sections.push(format!(
@@ -197,6 +216,22 @@ fn command_args(
     argv.push(program.as_os_str().to_owned());
     argv.extend(args.iter().cloned());
     Ok(argv)
+}
+
+/// The folders above each allowed path that a hidden path covers, from the hidden path itself
+/// down to the allowed path's parent, without repeats.
+fn hidden_ancestors(allowed: &[&Path], hidden: &[PathBuf]) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = Vec::new();
+    for path in allowed {
+        for ancestor in path.ancestors().skip(1) {
+            let covered = hidden.iter().any(|hide| ancestor.starts_with(hide));
+            if covered && !found.iter().any(|seen| seen == ancestor) {
+                found.push(ancestor.to_path_buf());
+            }
+        }
+    }
+    found.sort();
+    found
 }
 
 /// The rules above let a later allow override an earlier hide, which is wrong
@@ -300,6 +335,24 @@ mod tests {
         )));
         assert!(args.contains(&format!("-DWRITABLE_ROOT_0={}", worktree.display())));
         assert!(args.contains(&format!("-DWRITABLE_ROOT_1={}", private.display())));
+        assert!(profile.contains("(allow file-read-metadata (literal (param \"HIDDEN_ANCESTOR_0\")) (literal (param \"HIDDEN_ANCESTOR_1\")) (literal (param \"HIDDEN_ANCESTOR_2\")) (literal (param \"HIDDEN_ANCESTOR_3\")))"), "the folders above an allowed path inside a hidden one can be stat'ed");
+        let mut ancestors: Vec<String> = args
+            .iter()
+            .filter_map(|arg| arg.strip_prefix("-DHIDDEN_ANCESTOR_"))
+            .map(|arg| arg.split_once('=').unwrap().1.to_owned())
+            .collect();
+        ancestors.sort();
+        let mut expected = vec![
+            home.display().to_string(),
+            home.join("secrets").display().to_string(),
+            home.join("worktrees").display().to_string(),
+            base.join("tmp").display().to_string(),
+        ];
+        expected.sort();
+        expected.dedup();
+        // the temp root is hidden too, and the private dir under it is writable
+        assert_eq!(ancestors.len(), 4, "{ancestors:?}");
+        assert_eq!(ancestors, expected);
         let dashdash = args.iter().position(|a| a == "--").unwrap();
         let tmpdir = format!("TMPDIR={}/", private.display());
         assert_eq!(
