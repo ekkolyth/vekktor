@@ -32,3 +32,6 @@
 .codex
 .cursor
 AGENTS.md
+
+# Release tooling (changesets)
+node_modules/
