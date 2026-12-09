@@ -175,7 +175,10 @@ jobs:
                   targets: x86_64-pc-windows-msvc
             - uses: Swatinem/rust-cache@v2
             - name: Build
-              run: cargo build --release --target x86_64-pc-windows-msvc -p vktr -p vekktord
+              run: cargo build --release --target x86_64-pc-windows-msvc -p vktr -p vekktord -p vekktor
+            - name: Pack vekktor, vktr and vekktord into an installer
+              shell: pwsh
+              run: scripts/bundle-windows.ps1 target/x86_64-pc-windows-msvc/release "${{ needs.prep.outputs.version }}" dist
             - uses: actions/upload-artifact@v7
               with:
                   name: vktr-x86_64-pc-windows-msvc
@@ -184,6 +187,10 @@ jobs:
               with:
                   name: vekktord-x86_64-pc-windows-msvc
                   path: target/x86_64-pc-windows-msvc/release/vekktord.exe
+            - uses: actions/upload-artifact@v7
+              with:
+                  name: vekktor-setup-x86_64-pc-windows-msvc
+                  path: dist/Vekktor-${{ needs.prep.outputs.version }}-x86_64-setup.exe
 
     release:
         needs: [prep, build-macos, build-linux, build-windows]
@@ -209,6 +216,7 @@ jobs:
                   mv artifacts/vktr-x86_64-pc-windows-msvc/vktr.exe assets/vktr-x86_64-pc-windows-msvc.exe
                   mv artifacts/vekktord-x86_64-pc-windows-msvc/vekktord.exe assets/vekktord-x86_64-pc-windows-msvc.exe
                   mv artifacts/vekktor-dmg-aarch64-apple-darwin/*.dmg assets/
+                  mv artifacts/vekktor-setup-x86_64-pc-windows-msvc/*.exe assets/
                   cd assets && sha256sum vktr-* vekktord-* Vekktor-* > checksums.txt
             - uses: actions/checkout@v7
               with:

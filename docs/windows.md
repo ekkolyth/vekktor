@@ -39,11 +39,27 @@ Credential Manager.
 
 - **SSH runners** work as on macOS and Linux, using the OpenSSH client that ships with Windows.
   Keys must be in `ssh-agent` or `~/.ssh`; the app never prompts.
-- **A local runner** runs `vktr.exe` from `PATH`. `vktr`, `vekktord`, launch, stop, update and
-  pairing all work on Windows, but **agent turns don't**: every turn runs inside an OS sandbox
-  (bwrap on Linux, Seatbelt on macOS), and there is no Windows backend yet, so turns and Claude
-  sign-in fail with "This platform has no sandbox." Until there is one, point the Windows app at
-  an SSH runner (a WSL2 distro running `sshd` can serve as one).
+- **A local runner** runs the `vktr.exe` and `vekktord.exe` beside `vekktor.exe` when both are
+  there (the installer and `cargo build` put them there), else `vktr.exe` from `PATH`. `vktr`,
+  `vekktord`, launch, stop, update and pairing all work on Windows, but **agent turns don't**:
+  every turn runs inside an OS sandbox (bwrap on Linux, Seatbelt on macOS), and there is no
+  Windows backend yet, so turns and Claude sign-in fail with "This platform has no sandbox."
+  Until there is one, point the Windows app at an SSH runner (a WSL2 distro running `sshd` can serve as one).
+
+## Install
+
+Each release ships `Vekktor-<version>-x86_64-setup.exe`. It installs `vekktor.exe`, `vktr.exe` and
+`vekktord.exe` side by side in `%LOCALAPPDATA%\Programs\Vekktor` (per user, no administrator) and
+adds Vekktor to the Start menu. Opening the app is enough: on first run it adds this machine as a
+runner and starts the `vekktord` installed beside it, so nothing else is installed. Upgrading or
+uninstalling stops that daemon first.
+
+To build the installer locally (needs [Inno Setup 6](https://jrsoftware.org/isinfo.php)):
+
+```powershell
+cargo build --release -p vktr -p vekktord -p vekktor
+scripts/bundle-windows.ps1 target/release 0.1.0 dist
+```
 
 ## Platform notes for contributors
 
