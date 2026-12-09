@@ -55,6 +55,43 @@ fn launch_starts_then_adopts_then_stop_stops() {
     assert!(std::net::TcpStream::connect(("127.0.0.1", started.port)).is_err());
 }
 
+/// The desktop app's daemon lives in its bundle, not in the home. Unrecognized, it would be
+/// started again on the same database by every launch.
+#[test]
+fn a_daemon_named_by_vktr_daemon_is_started_once_then_adopted_and_stopped() {
+    let (home, bundle) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let daemon = bundle
+        .path()
+        .join(format!("vekktord{}", std::env::consts::EXE_SUFFIX));
+    std::fs::copy(env!("CARGO_BIN_EXE_fake-vekktord"), &daemon).unwrap();
+    let packaged = |args: &[&str]| {
+        vktr::process::output(
+            Command::new(env!("CARGO_BIN_EXE_vktr"))
+                .env("VKTR_DAEMON", &daemon)
+                .arg("--home")
+                .arg(home.path())
+                .args(args),
+        )
+        .unwrap()
+    };
+
+    let first = packaged(&["launch", "--json"]);
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let started: LaunchOutput = last_json(&first);
+    assert!(!started.adopted);
+
+    let second: LaunchOutput = last_json(&packaged(&["launch", "--json"]));
+    assert_eq!((second.port, second.adopted), (started.port, true));
+
+    assert!(packaged(&["stop"]).status.success());
+    assert!(!home.path().join("vekktord.pid").exists());
+    assert!(std::net::TcpStream::connect(("127.0.0.1", started.port)).is_err());
+}
+
 #[test]
 fn vktr_home_is_used_unless_the_flag_is_given() {
     let (env_home, flag_home) = (installed_home(), installed_home());

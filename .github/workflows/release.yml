@@ -66,7 +66,9 @@ jobs:
                   targets: aarch64-apple-darwin
             - uses: Swatinem/rust-cache@v2
             - name: Build
-              run: cargo build --release --target aarch64-apple-darwin -p vktr -p vekktord
+              run: cargo build --release --target aarch64-apple-darwin -p vktr -p vekktord -p vekktor
+            - name: Bundle Vekktor.app into a dmg
+              run: scripts/bundle-macos.sh target/aarch64-apple-darwin/release "${{ needs.prep.outputs.version }}" dist
             - uses: actions/upload-artifact@v7
               with:
                   name: vktr-aarch64-apple-darwin
@@ -75,6 +77,10 @@ jobs:
               with:
                   name: vekktord-aarch64-apple-darwin
                   path: target/aarch64-apple-darwin/release/vekktord
+            - uses: actions/upload-artifact@v7
+              with:
+                  name: vekktor-dmg-aarch64-apple-darwin
+                  path: dist/Vekktor-${{ needs.prep.outputs.version }}-aarch64.dmg
 
     build-linux:
         needs: prep
@@ -148,7 +154,8 @@ jobs:
                   mv artifacts/vekktord-x86_64-unknown-linux-musl/vekktord assets/vekktord-x86_64-unknown-linux-musl
                   mv artifacts/vktr-x86_64-pc-windows-msvc/vktr.exe assets/vktr-x86_64-pc-windows-msvc.exe
                   mv artifacts/vekktord-x86_64-pc-windows-msvc/vekktord.exe assets/vekktord-x86_64-pc-windows-msvc.exe
-                  cd assets && sha256sum vktr-* vekktord-* > checksums.txt
+                  mv artifacts/vekktor-dmg-aarch64-apple-darwin/*.dmg assets/
+                  cd assets && sha256sum vktr-* vekktord-* Vekktor-* > checksums.txt
             - name: Release notes
               run: |
                   cat >notes.md <<EOF

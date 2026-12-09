@@ -2,6 +2,9 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 pub const HOME_ENV: &str = "VKTR_HOME";
+/// Names a `vekktord` for `vktr launch` and `vktr pair` to run instead of the one
+/// `vktr install` placed in the home. The desktop app sets it to the daemon packaged with it.
+pub const DAEMON_ENV: &str = "VKTR_DAEMON";
 const DEFAULT_FOLDER: &str = ".vktr";
 /// The pid file `vekktord run` writes in the home folder; `vktr` reads it.
 pub const PID_FILE: &str = "vekktord.pid";

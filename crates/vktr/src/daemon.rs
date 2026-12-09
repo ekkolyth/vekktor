@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use protocol::PairingToken;
 use protocol::cli::LaunchOutput;
-use protocol::home::{HOME_ENV, PID_FILE, PORT_FILE};
+use protocol::home::{DAEMON_ENV, HOME_ENV, PID_FILE, PORT_FILE};
 
 use crate::lock::LaunchLock;
 use crate::probe::ready;
@@ -41,6 +41,28 @@ impl fmt::Display for Status {
 /// Where `vktr install` puts the daemon.
 pub fn installed(home: &Path) -> PathBuf {
     home.join("bin").join(platform::exe_name("vekktord"))
+}
+
+/// The daemon `launch` and `pair` run: the one `VKTR_DAEMON` names, which the desktop app sets
+/// to the daemon packaged with it, or else the installed one. With nothing installed, a daemon
+/// packaged beside this `vktr` is used, so the app's own `vktr` works from a terminal too.
+pub fn chosen(home: &Path) -> PathBuf {
+    if let Some(named) = std::env::var_os(DAEMON_ENV).filter(|path| !path.is_empty()) {
+        return PathBuf::from(named);
+    }
+    let installed = installed(home);
+    if installed.is_file() {
+        return installed;
+    }
+    packaged()
+        .filter(|path| path.is_file())
+        .unwrap_or(installed)
+}
+
+/// A `vekktord` beside this `vktr`, as in the desktop app's bundle.
+fn packaged() -> Option<PathBuf> {
+    let vktr = std::env::current_exe().ok()?;
+    Some(vktr.parent()?.join(platform::exe_name("vekktord")))
 }
 
 pub fn launch(home: &Path, vekktord: &Path) -> anyhow::Result<LaunchOutput> {
@@ -168,7 +190,7 @@ pub fn stop(home: &Path) -> anyhow::Result<bool> {
 }
 
 pub fn status(home: &Path) -> Status {
-    if !installed(home).is_file() {
+    if !chosen(home).is_file() {
         return Status::NotInstalled;
     }
     match (read_pid(home), read_port(home)) {
@@ -178,13 +200,22 @@ pub fn status(home: &Path) -> Status {
 }
 
 /// The pid file outlives a crash, a SIGKILL or a reboot, and its pid can then belong to another
-/// process of this user, so a live pid counts as the daemon only when it runs the installed binary.
+/// process of this user, so a live pid counts as the daemon only when it runs a binary this
+/// `vktr` would start: the installed one, the one `VKTR_DAEMON` names, or the one packaged
+/// beside this `vktr`. The last two matter for the desktop app's daemon: unrecognized, it would
+/// be started a second time on the same database, and `stop` would drop its pid file.
 fn is_vekktord(home: &Path, pid: i32) -> bool {
-    alive(pid)
-        && match (executable(pid), platform::canonicalize(installed(home))) {
-            (Some(running), Ok(installed)) => running == installed,
-            _ => false,
-        }
+    if !alive(pid) {
+        return false;
+    }
+    let Some(running) = executable(pid) else {
+        return false;
+    };
+    [Some(installed(home)), Some(chosen(home)), packaged()]
+        .into_iter()
+        .flatten()
+        .filter_map(|path| platform::canonicalize(path).ok())
+        .any(|known| known == running)
 }
 
 /// `vktr install` renames a new binary over a running daemon's; Linux then still reports the old
