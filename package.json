@@ -1,6 +1,6 @@
 {
     "name": "vekktor",
-    "version": "0.1.0",
+    "version": "0.1.1",
     "private": true,
     "description": "Release tooling only: changesets drives the workspace version in Cargo.toml.",
     "scripts": {
