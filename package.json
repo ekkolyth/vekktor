@@ -1,0 +1,13 @@
+{
+    "name": "vekktor",
+    "version": "0.1.0",
+    "private": true,
+    "description": "Release tooling only: changesets drives the workspace version in Cargo.toml.",
+    "scripts": {
+        "changeset": "changeset",
+        "ci:version": "changeset version && node scripts/sync-cargo-version.mjs"
+    },
+    "devDependencies": {
+        "@changesets/cli": "^2.31.1"
+    }
+}

@@ -8,6 +8,8 @@ on:
             - "Cargo.toml"
             - "Cargo.lock"
             - "rust-toolchain.toml"
+            - "package.json"
+            - ".changeset/**"
             - ".github/workflows/release.yml"
     workflow_dispatch:
 
@@ -26,19 +28,65 @@ permissions:
     contents: read
 
 jobs:
-    # A push that leaves the workspace version on an existing tag builds
-    # nothing.
+    # Consumes any pending changesets into a version bump committed straight to
+    # main, then decides whether that version still needs releasing. A push
+    # that leaves the workspace version on an existing tag builds nothing.
     prep:
         runs-on: ubuntu-latest
         outputs:
             version: ${{ steps.version.outputs.version }}
             tag: ${{ steps.version.outputs.tag }}
             release: ${{ steps.version.outputs.release }}
+            sha: ${{ steps.bump.outputs.sha }}
         steps:
+            # The bot token can push to main; its push re-triggers this
+            # workflow, which queues behind this run and then finds the tag
+            # already released.
+            - uses: actions/create-github-app-token@v2
+              id: app-token
+              with:
+                  app-id: ${{ vars.EKKOLYTH_BOT_APP_ID }}
+                  private-key: ${{ secrets.EKKOLYTH_BOT_PRIVATE_KEY }}
+                  repositories: vekktor
+            # main's head, not the triggering sha: runs are serialized, and a
+            # rerun after a failed build must see the changesets as already
+            # consumed rather than bump the version a second time.
             - uses: actions/checkout@v7
+              with:
+                  ref: main
+                  token: ${{ steps.app-token.outputs.token }}
+            - uses: actions/setup-node@v6
+              with:
+                  node-version: 24
+                  cache: npm
+            - id: bump
+              env:
+                  GH_TOKEN: ${{ steps.app-token.outputs.token }}
+                  BOT: ${{ steps.app-token.outputs.app-slug }}[bot]
+              run: |
+                  pending=$(find .changeset -maxdepth 1 -name '*.md' ! -name README.md | wc -l)
+                  if [ "$pending" -gt 0 ]; then
+                      npm ci
+                      npm run ci:version
+                      version=$(jq -r .version package.json)
+                      bot_id=$(gh api "/users/$BOT" --jq .id)
+                      git config user.name "$BOT"
+                      git config user.email "$bot_id+$BOT@users.noreply.github.com"
+                      git add -A
+                      git commit -m "[release] v$version"
+                      git push origin HEAD:main
+                  fi
+                  echo "sha=$(git rev-parse HEAD)" >>"$GITHUB_OUTPUT"
             - id: version
               run: |
                   version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml | head -n 1)
+                  # changesets owns the version in package.json and copies it
+                  # into Cargo.toml; a hand bump of only one would drift them
+                  pkg_version=$(jq -r .version package.json)
+                  if [ "$pkg_version" != "$version" ]; then
+                      echo "::error::Cargo.toml is $version but package.json is $pkg_version; bump with changesets (npm run ci:version)"
+                      exit 1
+                  fi
                   tag="v$version"
                   echo "version=$version" >>"$GITHUB_OUTPUT"
                   echo "tag=$tag" >>"$GITHUB_OUTPUT"
@@ -60,6 +108,8 @@ jobs:
         runs-on: macos-latest
         steps:
             - uses: actions/checkout@v7
+              with:
+                  ref: ${{ needs.prep.outputs.sha }}
             - uses: dtolnay/rust-toolchain@stable
               with:
                   toolchain: 1.100.1
@@ -88,6 +138,8 @@ jobs:
         runs-on: ubuntu-latest
         steps:
             - uses: actions/checkout@v7
+              with:
+                  ref: ${{ needs.prep.outputs.sha }}
             - uses: dtolnay/rust-toolchain@stable
               with:
                   toolchain: 1.100.1
@@ -115,13 +167,18 @@ jobs:
         runs-on: windows-latest
         steps:
             - uses: actions/checkout@v7
+              with:
+                  ref: ${{ needs.prep.outputs.sha }}
             - uses: dtolnay/rust-toolchain@stable
               with:
                   toolchain: 1.100.1
                   targets: x86_64-pc-windows-msvc
             - uses: Swatinem/rust-cache@v2
             - name: Build
-              run: cargo build --release --target x86_64-pc-windows-msvc -p vktr -p vekktord
+              run: cargo build --release --target x86_64-pc-windows-msvc -p vktr -p vekktord -p vekktor
+            - name: Pack vekktor, vktr and vekktord into an installer
+              shell: pwsh
+              run: scripts/bundle-windows.ps1 target/x86_64-pc-windows-msvc/release "${{ needs.prep.outputs.version }}" dist
             - uses: actions/upload-artifact@v7
               with:
                   name: vktr-x86_64-pc-windows-msvc
@@ -130,6 +187,10 @@ jobs:
               with:
                   name: vekktord-x86_64-pc-windows-msvc
                   path: target/x86_64-pc-windows-msvc/release/vekktord.exe
+            - uses: actions/upload-artifact@v7
+              with:
+                  name: vekktor-setup-x86_64-pc-windows-msvc
+                  path: dist/Vekktor-${{ needs.prep.outputs.version }}-x86_64-setup.exe
 
     release:
         needs: [prep, build-macos, build-linux, build-windows]
@@ -155,11 +216,26 @@ jobs:
                   mv artifacts/vktr-x86_64-pc-windows-msvc/vktr.exe assets/vktr-x86_64-pc-windows-msvc.exe
                   mv artifacts/vekktord-x86_64-pc-windows-msvc/vekktord.exe assets/vekktord-x86_64-pc-windows-msvc.exe
                   mv artifacts/vekktor-dmg-aarch64-apple-darwin/*.dmg assets/
+                  mv artifacts/vekktor-setup-x86_64-pc-windows-msvc/*.exe assets/
                   cd assets && sha256sum vktr-* vekktord-* Vekktor-* > checksums.txt
+            - uses: actions/checkout@v7
+              with:
+                  ref: ${{ needs.prep.outputs.sha }}
+                  path: src
+                  sparse-checkout: CHANGELOG.md
+                  sparse-checkout-cone-mode: false
             - name: Release notes
+              env:
+                  VERSION: ${{ needs.prep.outputs.version }}
+                  SHA: ${{ needs.prep.outputs.sha }}
               run: |
-                  cat >notes.md <<EOF
-                  Built from \`$GITHUB_SHA\`.
+                  # This version's section of the changesets changelog, if any
+                  if [ -f src/CHANGELOG.md ]; then
+                      awk -v v="$VERSION" '$0 == "## " v { f = 1; next } /^## / { f = 0 } f' src/CHANGELOG.md >notes.md
+                  fi
+                  cat >>notes.md <<EOF
+
+                  Built from \`$SHA\`.
 
                   Targets: \`aarch64-apple-darwin\`, \`x86_64-unknown-linux-musl\`, \`x86_64-pc-windows-msvc\`.
                   Install: \`curl -fsSL https://kenway.me/install/vekktor | sh\` — Upgrade: \`vktr update\`
@@ -170,6 +246,6 @@ jobs:
                   token: ${{ steps.app-token.outputs.token }}
                   tag_name: ${{ needs.prep.outputs.tag }}
                   name: "vekktor ${{ needs.prep.outputs.version }}"
-                  target_commitish: ${{ github.sha }}
+                  target_commitish: ${{ needs.prep.outputs.sha }}
                   body_path: notes.md
                   files: assets/*
