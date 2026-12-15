@@ -6,7 +6,7 @@ use crate::attachments;
 use crate::changes;
 use crate::commands;
 use crate::errors::ApiError;
-use crate::models::{Attachment, Provider, QueuedMessage, Thread};
+use crate::models::{Attachment, Provider, QueuedMessage, Thread, TurnStatus};
 use crate::threads::{self, live_thread, parse_content, require_model};
 use crate::workflows::ReleaseEditHold;
 use crate::worktrees::stored_precision;
@@ -20,11 +20,20 @@ pub fn is_edit_held(queued: &QueuedMessage, now: Timestamp) -> bool {
         .is_some_and(|editing_at| editing_at + EDIT_HOLD > now)
 }
 
-/// Sends the next queued message when no reply is running, as a finished reply would.
+/// Sends the next queued message when no reply is running, as a finished reply would: after an
+/// interrupted or usage-limited reply only a message that asked to go now is sent.
 async fn promote_if_idle(thread: &Thread) -> laravel::Result<()> {
-    if threads::active_turn(thread.id).await?.is_none() {
-        threads::promote_queued(thread.id, false).await?;
-    }
+    let latest = threads::latest_turn(thread.id).await?;
+    let stopped = match &latest {
+        Some(turn) => match turn.status {
+            TurnStatus::Pending | TurnStatus::Running => return Ok(()),
+            TurnStatus::Interrupted => true,
+            TurnStatus::Failed => turn.usage_limited,
+            TurnStatus::Completed => false,
+        },
+        None => false,
+    };
+    threads::promote_unless_archived(thread, stopped).await?;
     Ok(())
 }
 

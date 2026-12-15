@@ -288,7 +288,10 @@ async fn drive(
                         tracing::warn!(turn_id = %turn.id, error = %error, "failed to interrupt provider");
                     }
                 }
-                deliver_steers(turn, thread, &mut **lease, &mut delivered).await?;
+                // a stopping reply takes nothing more; `finish` returns the steers to the queue
+                if !interrupted {
+                    deliver_steers(turn, thread, &mut **lease, &mut delivered).await?;
+                }
             }
         }
         if coalescer.due(laravel::now().timestamp()) {

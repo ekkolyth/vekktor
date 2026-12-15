@@ -485,6 +485,137 @@ async fn the_hold_release_promotes_only_its_own_hold(app: Application) -> larave
     Ok(())
 }
 
+/// One turn and the queued "second", counted after the queue was given the chance to send.
+async fn turns_and_queued() -> laravel::Result<(u64, u64)> {
+    Ok((
+        Turn::query().count().await?,
+        QueuedMessage::query().count().await?,
+    ))
+}
+
+#[laravel::test]
+async fn cancelling_an_edit_after_a_stopped_reply_keeps_the_queue(
+    app: Application,
+) -> laravel::Result<()> {
+    let _queue = queue::fake();
+    let _workflows = workflow::fake();
+    let token = support::token().await;
+    let (_, turn, queued) =
+        running_with_queued(&app, &token, Provider::Claude, "claude-sonnet-5-5").await?;
+    post(&app, &token, format!("/api/queued/{}/edit", queued.id)).await;
+    app::threads::finish_turn(turn, app::threads::TurnEnd::Interrupted).await?;
+
+    post(
+        &app,
+        &token,
+        format!("/api/queued/{}/edit/cancel", queued.id),
+    )
+    .await;
+
+    assert_eq!(turns_and_queued().await?, (1, 1));
+    Ok(())
+}
+
+#[laravel::test]
+async fn saving_an_edit_after_a_stopped_reply_keeps_the_queue(
+    app: Application,
+) -> laravel::Result<()> {
+    let _queue = queue::fake();
+    let token = support::token().await;
+    let (_, turn, queued) =
+        running_with_queued(&app, &token, Provider::Claude, "claude-sonnet-5-5").await?;
+    app::threads::finish_turn(turn, app::threads::TurnEnd::Interrupted).await?;
+
+    app.patch(&format!("/api/queued/{}", queued.id))
+        .client(&token)
+        .json(&protocol::UpdateQueued {
+            command_id: support::command_id(),
+            content: "edited".into(),
+            model: "claude-sonnet-5-5".into(),
+        })
+        .await
+        .assert_no_content();
+
+    assert_eq!(turns_and_queued().await?, (1, 1));
+    Ok(())
+}
+
+#[laravel::test]
+async fn the_hold_release_after_a_stopped_reply_keeps_the_queue(
+    app: Application,
+) -> laravel::Result<()> {
+    let _queue = queue::fake();
+    let token = support::token().await;
+    let (_, turn, queued) =
+        running_with_queued(&app, &token, Provider::Claude, "claude-sonnet-5-5").await?;
+    {
+        let _workflows = workflow::fake();
+        post(&app, &token, format!("/api/queued/{}/edit", queued.id)).await;
+    }
+    let editing_at = QueuedMessage::find(queued.id)
+        .await?
+        .unwrap()
+        .editing_at
+        .unwrap();
+    app::threads::finish_turn(turn, app::threads::TurnEnd::Interrupted).await?;
+
+    let run = app
+        .workflow(ReleaseEditHold {
+            queued_id: protocol::QueuedMessageId(queued.id),
+            editing_at,
+        })
+        .await;
+    app.travel(11.minutes());
+    run.advance().await.assert_completed();
+
+    assert_eq!(turns_and_queued().await?, (1, 1));
+    assert!(
+        QueuedMessage::find(queued.id)
+            .await?
+            .unwrap()
+            .editing_at
+            .is_none()
+    );
+    Ok(())
+}
+
+#[laravel::test]
+async fn the_hold_release_on_an_archived_thread_starts_no_turn(
+    app: Application,
+) -> laravel::Result<()> {
+    let _queue = queue::fake();
+    let token = support::token().await;
+    let (thread_id, turn, queued) =
+        running_with_queued(&app, &token, Provider::Claude, "claude-sonnet-5-5").await?;
+    {
+        let _workflows = workflow::fake();
+        post(&app, &token, format!("/api/queued/{}/edit", queued.id)).await;
+    }
+    let editing_at = QueuedMessage::find(queued.id)
+        .await?
+        .unwrap()
+        .editing_at
+        .unwrap();
+    app::threads::finish_turn(turn, app::threads::TurnEnd::Completed).await?;
+    let mut thread = app::models::Thread::find(thread_id.0).await?.unwrap();
+    laravel::model::update!(thread {
+        archived_at: Some(laravel::now().timestamp())
+    })
+    .await?;
+
+    let run = app
+        .workflow(ReleaseEditHold {
+            queued_id: protocol::QueuedMessageId(queued.id),
+            editing_at,
+        })
+        .await;
+    app.travel(11.minutes());
+    run.advance().await.assert_completed();
+
+    assert_eq!(turns_and_queued().await?, (1, 1));
+    Ok(())
+}
+
 #[laravel::test]
 async fn finishing_a_turn_returns_an_undelivered_steer_to_the_queue(
     app: Application,

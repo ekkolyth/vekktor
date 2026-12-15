@@ -424,6 +424,68 @@ async fn a_steered_message_reaches_the_running_turn(app: Application) -> laravel
 }
 
 #[laravel::test(app = support::in_temp_home)]
+async fn a_steer_marked_on_an_interrupted_turn_stays_queued(
+    app: Application,
+) -> laravel::Result<()> {
+    let _queue = queue::fake();
+    let fake = FakeProvider::new(protocol::Provider::Claude);
+    fake.script_until_interrupt(
+        vec![ProviderEvent::Text("working".into())],
+        vec![ProviderEvent::Completed],
+    );
+    with_fake(&app, &fake);
+    let (thread, turn) = pending_chat("go").await?;
+    let queued = laravel::model::create!(QueuedMessage {
+        thread_id: thread.id,
+        content: "also this",
+        model: thread.model.as_str(),
+        send_now_requested: false,
+        created_at: laravel::now().timestamp(),
+    })
+    .await?;
+    let (id, queued_id) = (turn.id, queued.id);
+    let flag = laravel::task::spawn(async move {
+        until_reply_reads(id, "working").await?;
+        let mut turn = Turn::find(id).await?.unwrap();
+        let mut queued = QueuedMessage::find(queued_id).await?.unwrap();
+        laravel::model::update!(turn {
+            interrupt_requested: true
+        })
+        .await?;
+        laravel::model::update!(queued { turn_id: Some(id) }).await?;
+        Ok::<_, laravel::Error>(())
+    });
+
+    app.job(RunTurn {
+        turn_id: TurnId(id),
+    })
+    .await
+    .assert_succeeded();
+    flag.await??;
+
+    assert_eq!(
+        Turn::find(id).await?.unwrap().status,
+        TurnStatus::Interrupted
+    );
+    assert!(
+        fake.steers().is_empty(),
+        "nothing is written to a stopping provider"
+    );
+    let row = QueuedMessage::find(queued_id)
+        .await?
+        .expect("the row stays queued");
+    assert_eq!(row.turn_id, None);
+    assert!(
+        Message::query()
+            .filter(Message::content.eq("also this") & Message::role.eq(Role::User))
+            .first()
+            .await?
+            .is_none()
+    );
+    Ok(())
+}
+
+#[laravel::test(app = support::in_temp_home)]
 async fn an_interrupt_request_stops_the_session(app: Application) -> laravel::Result<()> {
     let _queue = queue::fake();
     let fake = FakeProvider::new(protocol::Provider::Claude);

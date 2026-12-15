@@ -193,7 +193,7 @@ pub async fn interrupt(thread_id: ThreadId, command_id: CommandId) -> laravel::R
 }
 
 /// Only the latest turn counts: an older open turn can't exist once a newer one started.
-async fn latest_turn(thread_id: Ulid) -> laravel::Result<Option<Turn>> {
+pub async fn latest_turn(thread_id: Ulid) -> laravel::Result<Option<Turn>> {
     Turn::query()
         .filter(Turn::thread_id.eq(thread_id))
         .order_by(Turn::created_at.desc())
@@ -456,11 +456,7 @@ async fn finish(turn: Turn, end: TurnEnd, writer_id: Option<&str>) -> laravel::R
             if thread.deleted_at.is_some() {
                 return Ok(());
             }
-            if thread.archived_at.is_none()
-                && promote_queued(
-                    thread.id,
-                    status == TurnStatus::Interrupted || usage_limited,
-                )
+            if promote_unless_archived(&thread, status == TurnStatus::Interrupted || usage_limited)
                 .await?
             {
                 return Ok(());
@@ -474,6 +470,14 @@ async fn finish(turn: Turn, end: TurnEnd, writer_id: Option<&str>) -> laravel::R
         },
     ))
     .await
+}
+
+/// An archived thread never starts a turn.
+pub async fn promote_unless_archived(thread: &Thread, stopped: bool) -> laravel::Result<bool> {
+    if thread.archived_at.is_some() {
+        return Ok(false);
+    }
+    promote_queued(thread.id, stopped).await
 }
 
 /// A stopped or usage-limited reply holds the queue unless a message asked to go now.

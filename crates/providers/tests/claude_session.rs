@@ -519,6 +519,36 @@ async fn a_steer_writes_another_user_message_mid_turn() {
     session.close().await;
 }
 
+#[tokio::test]
+async fn a_steer_with_no_turn_streaming_is_refused() {
+    let report = tempfile::NamedTempFile::new().unwrap();
+    let mut session = provider(Duration::from_secs(900))
+        .open(config(files(
+            &format!("{DIR}/turn.jsonl"),
+            &format!("{DIR}/interrupt.jsonl"),
+            report.path(),
+            &[],
+        )))
+        .await
+        .unwrap();
+    assert!(
+        session.steer(prompt("before any turn")).await.is_err(),
+        "a steer before the first turn"
+    );
+    let events: Vec<ProviderEvent> = session.send(prompt("first")).await.unwrap().collect().await;
+    assert!(
+        matches!(events.last(), Some(ProviderEvent::Completed)),
+        "{events:?}"
+    );
+    assert!(
+        session.steer(prompt("after the turn")).await.is_err(),
+        "a steer after the turn ended"
+    );
+    let users = wait_for_user_frames(report.path(), 1).await;
+    assert_eq!(users.len(), 1, "no steer frame reached the CLI");
+    session.close().await;
+}
+
 const SYNTHETIC: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../claude_agent_sdk/testdata/synthetic"

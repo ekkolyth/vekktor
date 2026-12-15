@@ -364,6 +364,10 @@ impl Session for ClaudeSession {
             let Some(query) = &self.query else {
                 anyhow::bail!("the agent has exited");
             };
+            // between turns the CLI would start a reply nobody reads
+            if self.shared.turn.lock().expect("turn lock").is_none() {
+                anyhow::bail!("no reply is streaming");
+            }
             let message = self
                 .build_user_message(prompt, String::new())
                 .await?
