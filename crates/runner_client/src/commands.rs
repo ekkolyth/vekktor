@@ -4,12 +4,13 @@
 
 use std::collections::BTreeMap;
 
+use http_client::Url;
 use http_client::http::Method;
 use protocol::{
     AddPrLink, AnswerSecret, AttachmentId, CommandId, CommandOnly, CreateProject, CreateThread,
-    MessageId, MessagePage, Pair, PairResponse, PrLinkId, ProjectId, Provider, ProviderTaskId,
-    QueuedMessageId, RespondProviderTask, SecretId, Snapshot, ThreadAction, ThreadId,
-    UpdateProject, UpdateQueued, UpdateThread, WorktreeChoice, WorktreeId,
+    FileContent, MessageId, MessagePage, Pair, PairResponse, PrLinkId, ProjectId, Provider,
+    ProviderTaskId, QueuedMessageId, RespondProviderTask, SecretId, Snapshot, ThreadAction,
+    ThreadId, UpdateProject, UpdateQueued, UpdateThread, WorktreeChoice, WorktreeId,
 };
 use serde::{
     Serialize,
@@ -56,6 +57,28 @@ impl Command for GetMessages {
             Some(before) => format!("/threads/{}/messages?before={}", self.thread_id.0, before.0),
             None => format!("/threads/{}/messages", self.thread_id.0),
         }
+    }
+}
+
+#[derive(Serialize)]
+pub struct ReadFile {
+    #[serde(skip)]
+    pub thread_id: ThreadId,
+    #[serde(skip)]
+    pub path: String,
+}
+
+impl Command for ReadFile {
+    type Response = FileContent;
+    const METHOD: Method = Method::GET;
+    fn path(&self) -> String {
+        let mut url = Url::parse("http://runner/").expect("static base url");
+        url.query_pairs_mut().append_pair("path", &self.path);
+        format!(
+            "/threads/{}/file?{}",
+            self.thread_id.0,
+            url.query().unwrap_or_default()
+        )
     }
 }
 
@@ -444,10 +467,25 @@ mod tests {
     use crate::test_support::{sample, sample_value};
 
     #[test]
+    fn read_file_encodes_the_path_in_the_query() {
+        let thread_id = protocol::ThreadId(ulid::Ulid::nil());
+        let command = ReadFile {
+            thread_id,
+            path: "src/a b#?.rs".into(),
+        };
+        assert_eq!(ReadFile::METHOD, Method::GET);
+        assert_eq!(
+            command.path(),
+            format!("/threads/{}/file?path=src%2Fa+b%23%3F.rs", thread_id.0)
+        );
+    }
+
+    #[test]
     fn every_read_model_sample_decodes() {
         let _: protocol::Snapshot = sample("snapshot.json");
         let _: protocol::MessagePage = sample("message-page.json");
         let _: protocol::CommandError = sample("command-error.json");
+        let _: protocol::FileContent = sample("file-content.json");
         let _: protocol::PairResponse = sample("pair-response.json");
         let _: protocol::StreamFrame = sample("stream-frame-change.json");
         let _: protocol::StreamFrame = sample("stream-frame-snapshot-required.json");

@@ -4,8 +4,8 @@ use laravel::routing::Router;
 
 use crate::auth::SessionGuard;
 use crate::http::handlers::{
-    attachments, changes, mcp, pair, pr_links, projects, providers, queued, secrets, snapshot,
-    threads, worktrees,
+    attachments, changes, files, mcp, pair, pr_links, projects, providers, queued, secrets,
+    snapshot, threads, worktrees,
 };
 use crate::http::middleware::check_protocol;
 
@@ -27,6 +27,7 @@ pub fn routes(route: &mut Router) {
         route.patch("/threads/{thread}", threads::update);
         route.delete("/threads/{thread}", threads::destroy);
         route.get("/threads/{thread}/messages", threads::messages_page);
+        route.get("/threads/{thread}/file", files::show);
         route.post("/threads/{thread}/messages", threads::messages);
         route.post("/threads/{thread}/interrupt", threads::interrupt);
         route.patch("/queued/{queued}", queued::update);

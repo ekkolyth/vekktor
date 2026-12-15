@@ -30,6 +30,12 @@ pub enum ApiError {
     #[error("{0}")]
     #[status(409)]
     VersionMismatch(String),
+    #[error("{0}")]
+    #[status(403)]
+    OutsideWorktree(String),
+    #[error("{0}")]
+    #[status(415)]
+    Binary(String),
 }
 
 impl ApiError {
@@ -42,6 +48,8 @@ impl ApiError {
             Self::Unauthorized(_) => ErrorCode::Unauthorized,
             Self::SetupNotReady(_) => ErrorCode::SetupNotReady,
             Self::VersionMismatch(_) => ErrorCode::VersionMismatch,
+            Self::OutsideWorktree(_) => ErrorCode::OutsideWorktree,
+            Self::Binary(_) => ErrorCode::Binary,
         }
     }
 

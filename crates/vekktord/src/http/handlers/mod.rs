@@ -1,5 +1,6 @@
 pub mod attachments;
 pub mod changes;
+pub mod files;
 pub mod mcp;
 pub mod pair;
 pub mod pr_links;

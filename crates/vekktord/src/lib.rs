@@ -10,6 +10,7 @@ mod console;
 pub mod daemon;
 pub mod diagnostics;
 pub mod errors;
+pub mod files;
 pub mod git;
 pub mod home;
 pub mod http;
