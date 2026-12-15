@@ -12,7 +12,7 @@ use crate::changes;
 use crate::checklist::{self, RootOutcome};
 use crate::commands::{self, WRITE_ATTEMPTS};
 use crate::errors::{ApiError, NOT_FOUND_FALLBACK};
-use crate::jobs::RunTurn;
+use crate::jobs::{RefreshPrLinks, RunTurn};
 use crate::models::{
     self, Attachment, Message, Project, Question, QuestionStatus, QueuedMessage, Role, SetupStatus,
     Task, TaskStatus, Thread, ToolEvent, Turn, TurnStatus, Worktree,
@@ -406,6 +406,11 @@ async fn finish(turn: Turn, end: TurnEnd, writer_id: Option<&str>) -> laravel::R
             })
             .await?;
             changes::record(Entity::Turn((&turn).into())).await?;
+            RefreshPrLinks {
+                thread_id: Some(ThreadId(turn.thread_id)),
+            }
+            .dispatch()
+            .await?;
 
             if let Some(message_id) = turn.assistant_message_id
                 && let Some(mut assistant) = Message::find(message_id).await?

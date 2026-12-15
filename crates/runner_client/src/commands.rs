@@ -6,10 +6,10 @@ use std::collections::BTreeMap;
 
 use http_client::http::Method;
 use protocol::{
-    AnswerSecret, AttachmentId, CommandId, CommandOnly, CreateProject, CreateThread, MessageId,
-    MessagePage, Pair, PairResponse, ProjectId, Provider, ProviderTaskId, QueuedMessageId,
-    RespondProviderTask, SecretId, Snapshot, ThreadAction, ThreadId, UpdateProject, UpdateQueued,
-    UpdateThread, WorktreeChoice, WorktreeId,
+    AddPrLink, AnswerSecret, AttachmentId, CommandId, CommandOnly, CreateProject, CreateThread,
+    MessageId, MessagePage, Pair, PairResponse, PrLinkId, ProjectId, Provider, ProviderTaskId,
+    QueuedMessageId, RespondProviderTask, SecretId, Snapshot, ThreadAction, ThreadId,
+    UpdateProject, UpdateQueued, UpdateThread, WorktreeChoice, WorktreeId,
 };
 use serde::{
     Serialize,
@@ -148,6 +148,38 @@ command_only_route!(RefreshUsage, provider: Provider, POST, |provider| format!(
 command_only_route!(CancelProviderTask, task_id: ProviderTaskId, POST, |id| {
     format!("/provider-tasks/{}/cancel", id.0)
 });
+command_only_route!(RemovePrLink, pr_link_id: PrLinkId, DELETE, |id| format!(
+    "/pr-links/{}",
+    id.0
+));
+
+#[derive(Serialize)]
+pub struct AddPrLinkCmd {
+    #[serde(skip)]
+    pub thread_id: ThreadId,
+    #[serde(flatten)]
+    pub body: AddPrLink,
+}
+
+impl AddPrLinkCmd {
+    pub fn new(thread_id: ThreadId, url: String) -> Self {
+        Self {
+            thread_id,
+            body: AddPrLink {
+                command_id: CommandId::new(),
+                url,
+            },
+        }
+    }
+}
+
+impl Command for AddPrLinkCmd {
+    type Response = IgnoredAny;
+    const METHOD: Method = Method::POST;
+    fn path(&self) -> String {
+        format!("/threads/{}/pr-links", self.thread_id.0)
+    }
+}
 
 #[derive(Serialize)]
 pub struct CreateThreadCmd {
@@ -547,6 +579,13 @@ mod tests {
             },
         );
         check(
+            "add-pr-link.json",
+            &AddPrLinkCmd {
+                thread_id,
+                body: sample("add-pr-link.json"),
+            },
+        );
+        check(
             "pair.json",
             &PairWith {
                 body: sample("pair.json"),
@@ -631,6 +670,13 @@ mod tests {
                 body: only(),
             },
         );
+        check(
+            "command-only.json",
+            &RemovePrLink {
+                pr_link_id: protocol::PrLinkId(id),
+                body: only(),
+            },
+        );
         // GET commands send no body; their path ids are skipped too.
         assert_eq!(
             serde_json::to_value(GetMessages {
@@ -670,5 +716,19 @@ mod tests {
             format!("/projects/{}", ulid::Ulid::nil())
         );
         assert_eq!(<DeleteProject as Command>::METHOD, Method::DELETE);
+    }
+
+    #[test]
+    fn pr_link_paths() {
+        let id = ulid::Ulid::nil();
+        assert_eq!(
+            AddPrLinkCmd::new(protocol::ThreadId(id), String::new()).path(),
+            format!("/threads/{id}/pr-links")
+        );
+        assert_eq!(
+            RemovePrLink::new(protocol::PrLinkId(id)).path(),
+            format!("/pr-links/{id}")
+        );
+        assert_eq!(<RemovePrLink as Command>::METHOD, Method::DELETE);
     }
 }

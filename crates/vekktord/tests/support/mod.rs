@@ -69,6 +69,11 @@ pub fn in_temp_home() -> Application {
         .create()
 }
 
+/// The test app with the real `gh` name, for tests that fake its output with `process::fake()`.
+pub fn with_gh() -> Application {
+    app::testing::configure().with_env("GH_BIN", "gh").create()
+}
+
 /// Runs git for a fixture, isolated from the user's global git config (signing, hooks,
 /// templates), with a fixed identity.
 pub async fn fixture_git(cwd: &Path, args: &[&str]) {
