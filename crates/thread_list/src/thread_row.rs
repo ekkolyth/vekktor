@@ -38,7 +38,7 @@ pub fn status_color(status: ThreadStatus, theme: &Theme) -> Hsla {
     }
 }
 
-fn pr_state_label(state: PrState) -> &'static str {
+pub fn pr_state_label(state: PrState) -> &'static str {
     match state {
         PrState::Open => "open",
         PrState::Merged => "merged",

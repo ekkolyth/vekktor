@@ -1,5 +1,5 @@
 mod attachment_preview;
-mod header;
+mod details_row;
 mod message_row;
 mod secret_card;
 mod subagent_card;
@@ -17,9 +17,9 @@ use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerStat
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{WindowExt as _, v_flex};
 use gpui_kit::{
-    App, AppContext as _, ClickEvent, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, Styled as _, Subscription, Window, div,
-    prelude::FluentBuilder as _,
+    App, AppContext as _, ClickEvent, Context, ElementId, Entity, InteractiveElement as _,
+    IntoElement, ParentElement as _, Pixels, Render, Styled as _, Subscription, Window, div,
+    prelude::FluentBuilder as _, px,
 };
 use protocol::{AttachmentId, MessageId, Role, SecretId, ThreadAction, ThreadId};
 use runner_client::commands::{Interrupt, SendMessage, UpdateThreadCmd};
@@ -29,6 +29,19 @@ use thread_list::status::{ThreadStatus, is_working, pending_input, thread_status
 use crate::attachment_preview::Preview;
 
 pub fn init(_: &mut App) {}
+
+/// Width of the column every stacked element sits in.
+const COLUMN_MAX_WIDTH: Pixels = px(768.);
+
+/// One slot of the thread's centered column.
+fn column(id: &'static str) -> impl gpui_kit::Styled + gpui_kit::ParentElement + IntoElement {
+    v_flex()
+        .id(ElementId::from(id))
+        .test_support()
+        .w_full()
+        .max_w(COLUMN_MAX_WIDTH)
+        .px_4()
+}
 
 pub struct ThreadView {
     runner: Entity<Runner>,
@@ -522,29 +535,39 @@ impl Render for ThreadView {
             .filter(|turn| turn.usage_limited)
             .map(|turn| usage_limit_card::render(&self.runner, thread, turn));
 
+        // Until the question card lands (a later task), the checklist holds its slot.
+        let attention = self.checklist.clone();
+        let setup_alert = details_row::setup_alert(&self.runner, thread, store);
+        let details = details_row::render(&self.runner, thread, store, cx);
+
         v_flex()
             .size_full()
-            .child(header::render(&self.runner, thread, store))
-            .child(messages)
-            .when(!secrets.is_empty() || usage_limit.is_some(), |column| {
-                column.child(
-                    v_flex()
+            .items_center()
+            .child(
+                column("messages-slot")
+                    .flex_1()
+                    .min_h_0()
+                    .relative()
+                    .child(messages),
+            )
+            .when(!secrets.is_empty() || usage_limit.is_some(), |stack| {
+                stack.child(
+                    column("secrets-slot")
                         .gap_2()
-                        .px_4()
-                        .pb_4()
+                        .pb_2()
                         .children(secrets)
                         .children(usage_limit),
                 )
             })
+            .child(column("queue-slot").pb_2().child(self.queue.clone()))
+            .child(column("attention-slot").pb_2().child(attention))
+            .children(setup_alert.map(|alert| column("setup-alert-slot").pb_2().child(alert)))
             .child(
-                v_flex()
-                    .gap_2()
-                    .px_4()
-                    .pb_4()
-                    .child(self.checklist.clone())
-                    .child(self.queue.clone())
+                column("composer-slot")
+                    .pb_2()
                     .children(self.composer.as_ref().map(|(composer, _)| composer.clone())),
             )
+            .child(column("details-slot").pb_2().child(details))
             .into_any_element()
     }
 }
@@ -1085,7 +1108,7 @@ pub(crate) mod tests {
     }
 
     #[gpui_kit::test]
-    fn header_shows_the_branch_and_a_failed_setup_with_retry(cx: &mut TestAppContext) {
+    fn details_row_shows_worktree_branch_and_setup_alert(cx: &mut TestAppContext) {
         let mut worktree = fixture_worktree();
         let key = format!("POST /api/worktrees/{}/setup", worktree.id.0);
         let fixture = open_thread_with(cx, sample_value("message-page.json"), |daemon| {
@@ -1102,8 +1125,14 @@ pub(crate) mod tests {
         cx.update_window(fixture.window, |_, window, cx| {
             window.render_frame(cx);
             let text = painted(window);
-            assert!(text.contains(&worktree.branch), "{text:?}");
+            assert!(text.contains(&worktree.name), "{text:?}");
+            assert!(text.contains(&worktree.branch));
+            assert!(text.iter().any(|t| t == "Worktree setup failed"));
             assert!(text.iter().any(|t| t.contains("npm ci exited 1")));
+            assert!(
+                !text.contains(&fixture_thread().title),
+                "the thread title is not painted"
+            );
             window.click("retry-setup", cx);
         })
         .unwrap();
@@ -1118,20 +1147,116 @@ pub(crate) mod tests {
     }
 
     #[gpui_kit::test]
-    fn header_shows_runner_offline_and_creating_worktree(cx: &mut TestAppContext) {
+    fn details_row_shows_runner_offline_and_creating_worktree(cx: &mut TestAppContext) {
         let fixture = open_thread(cx);
         let mut worktree = fixture_worktree();
-        worktree.setup_status = protocol::SetupStatus::Running;
-        push(&fixture, 90_311, protocol::Entity::Worktree(worktree), cx);
+        worktree.path = None;
+        push(
+            &fixture,
+            90_311,
+            protocol::Entity::Worktree(worktree.clone()),
+            cx,
+        );
+        let mut turn = sample::<protocol::Snapshot>("snapshot.json").turns[0].clone();
+        turn.thread_id = fixture.thread;
+        turn.status = protocol::TurnStatus::Running;
+        push(&fixture, 90_312, protocol::Entity::Turn(turn), cx);
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.render_frame(cx);
+            let text = painted(window);
+            assert!(text.iter().any(|t| t == "Creating worktree"), "{text:?}");
+            assert!(!text.iter().any(|t| t == "Runner offline"));
+            assert!(window.try_find("retry-setup").is_none());
+        })
+        .unwrap();
+
+        worktree.path = Some("/home/ekko/.vktr/worktrees/ready".into());
+        push(&fixture, 90_313, protocol::Entity::Worktree(worktree), cx);
         fixture.runner.update(cx, |r, cx| {
             r.set_state_for_test(ConnectionState::Reconnecting { attempt: 1 }, cx)
         });
         cx.update_window(fixture.window, |_, window, cx| {
             window.render_frame(cx);
             let text = painted(window);
-            assert!(text.iter().any(|t| t == "Runner offline"), "{text:?}");
-            assert!(text.iter().any(|t| t == "Creating worktree"));
-            assert!(window.try_find("retry-setup").is_none());
+            assert!(!text.iter().any(|t| t == "Creating worktree"), "{text:?}");
+            assert!(text.iter().any(|t| t == "Runner offline"));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn pr_badges_open_and_remove(cx: &mut TestAppContext) {
+        let mut link: protocol::PrLink = row("change-pr-link.json");
+        let remove = format!("DELETE /api/pr-links/{}", link.id.0);
+        let fixture = open_thread_with(cx, sample_value("message-page.json"), |daemon| {
+            daemon.respond(&remove, 204, serde_json::Value::Null)
+        });
+        link.thread_id = fixture.thread;
+        push(&fixture, 90_321, protocol::Entity::PrLink(link.clone()), cx);
+        let worktree = fixture_worktree();
+        push(
+            &fixture,
+            90_322,
+            protocol::Entity::Worktree(worktree.clone()),
+            cx,
+        );
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.render_frame(cx);
+            let badge = format!("#{} open", link.number);
+            let snapshots = texts(window);
+            let left_of = |text: &str| {
+                snapshots
+                    .iter()
+                    .find(|snapshot| snapshot.text() == text)
+                    .unwrap_or_else(|| panic!("{text} not painted"))
+                    .bounds()
+                    .left()
+            };
+            assert!(
+                left_of(&badge) < left_of(&worktree.name),
+                "the badge sits on the start side"
+            );
+            window.find(format!("pr-{}", link.id.0));
+            window.click(format!("remove-pr-{}", link.id.0), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let (_, _, body) = fixture
+            .daemon
+            .requests()
+            .into_iter()
+            .find(|r| r.0 == remove)
+            .expect("removal sent");
+        assert!(serde_json::from_slice::<protocol::CommandOnly>(&body).is_ok());
+    }
+
+    #[gpui_kit::test]
+    fn stack_order_follows_the_harness(cx: &mut TestAppContext) {
+        let mut secret = fixture_secret();
+        let fixture = open_with_secret_routes(cx, &secret);
+        secret.thread_id = fixture.thread;
+        push(&fixture, 90_331, protocol::Entity::Secret(secret), cx);
+        let mut queued: protocol::QueuedMessage = row("change-queued-message.json");
+        queued.thread_id = fixture.thread;
+        push(
+            &fixture,
+            90_332,
+            protocol::Entity::QueuedMessage(queued),
+            cx,
+        );
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.render_frame(cx);
+            let tops: Vec<_> = [
+                "secrets-slot",
+                "queue-slot",
+                "attention-slot",
+                "composer-slot",
+                "thread-actions",
+            ]
+            .into_iter()
+            .map(|id| window.find(id).bounds().top())
+            .collect();
+            assert!(tops.windows(2).all(|pair| pair[0] < pair[1]), "{tops:?}");
         })
         .unwrap();
     }
