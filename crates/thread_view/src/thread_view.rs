@@ -24,7 +24,7 @@ use gpui_kit::{
 use protocol::{AttachmentId, MessageId, Role, SecretId, ThreadAction, ThreadId};
 use runner_client::commands::{Interrupt, SendMessage, UpdateThreadCmd};
 use runner_client::{ConnectionState, Runner, RunnerStore, StoreEvent, Transcript, send};
-use thread_list::status::{ThreadStatus, is_working, thread_status};
+use thread_list::status::{ThreadStatus, is_working, pending_input, thread_status};
 
 use crate::attachment_preview::Preview;
 
@@ -379,7 +379,8 @@ impl ThreadView {
         if self.marked_read_at == Some(thread.last_message_at) {
             return;
         }
-        let unread = thread_status(thread, store.latest_turn(self.thread_id))
+        let pending = pending_input(store, self.thread_id);
+        let unread = thread_status(thread, store.latest_turn(self.thread_id), pending)
             == ThreadStatus::Unread
             || thread.read_at < Some(thread.last_message_at);
         self.marked_read_at = Some(thread.last_message_at);

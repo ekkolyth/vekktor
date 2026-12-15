@@ -1,26 +1,30 @@
+pub mod sections;
 pub mod status;
 pub mod thread_menu;
+pub mod thread_row;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::base::TestTextExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::label::Label;
-use gpui_kit::component::menu::DropdownMenu as _;
-use gpui_kit::component::sidebar::{SidebarGroup, SidebarMenu, SidebarMenuItem};
-use gpui_kit::component::tag::Tag;
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex};
+use gpui_kit::component::collapsible::Collapsible;
+use gpui_kit::component::sidebar::SidebarGroup;
+use gpui_kit::component::{Icon, v_flex};
 use gpui_kit::{
-    AnyElement, App, Context, Entity, IntoElement as _, ParentElement as _, SharedString,
-    Styled as _, Subscription, Task, WeakEntity, prelude::FluentBuilder as _,
+    AnyElement, App, Context, ElementId, Entity, FocusHandle, IntoElement, ParentElement as _,
+    RenderOnce, SharedString, Styled as _, Subscription, Task, WeakEntity, Window, percentage,
+    prelude::FluentBuilder as _,
 };
-use protocol::{ProjectId, Thread, ThreadId, Turn};
+use protocol::{Thread, ThreadId};
+use runner_client::runner_list::RunnerList;
 use runner_client::{Runner, RunnerStore, StoreEvent};
 use serde::Deserialize;
 
-use crate::status::{ThreadStatus, elapsed, is_working, thread_status};
+use crate::sections::split;
+use crate::status::{pending_input, thread_status};
+use crate::thread_row::{ShowMore, ThreadRow, ThreadRows};
 
 /// How many archived threads the list shows at first, and how many more each "Show more" adds.
 pub const ARCHIVED_THREADS_STEP: usize = 10;
@@ -37,6 +41,9 @@ pub struct ThreadList {
     runner: Option<Entity<Runner>>,
     selected: Option<ThreadId>,
     archived_shown: usize,
+    /// One per thread the store holds, so a row keeps its focus across frames.
+    row_focus: HashMap<ThreadId, FocusHandle>,
+    menu_open: Option<ThreadId>,
     this: WeakEntity<ThreadList>,
     _store: Option<Subscription>,
     _tick: Task<()>,
@@ -59,6 +66,8 @@ impl ThreadList {
             runner: None,
             selected: None,
             archived_shown: ARCHIVED_THREADS_STEP,
+            row_focus: HashMap::new(),
+            menu_open: None,
             this: cx.weak_entity(),
             _store: None,
             _tick: tick,
@@ -68,8 +77,9 @@ impl ThreadList {
     pub fn set_runner(&mut self, runner: Option<Entity<Runner>>, cx: &mut Context<Self>) {
         self._store = runner.as_ref().map(|runner| {
             let store = runner.read(cx).store();
-            cx.subscribe(&store, |_, _, event: &StoreEvent, cx| {
+            cx.subscribe(&store, |list, _, event: &StoreEvent, cx| {
                 if matches!(event, StoreEvent::ThreadUpdated(_)) {
+                    list.sync_row_focus(cx);
                     cx.notify();
                 }
             })
@@ -77,6 +87,9 @@ impl ThreadList {
         self.runner = runner;
         self.selected = None;
         self.archived_shown = ARCHIVED_THREADS_STEP;
+        self.menu_open = None;
+        self.row_focus.clear();
+        self.sync_row_focus(cx);
         cx.notify();
     }
 
@@ -85,179 +98,185 @@ impl ThreadList {
         cx.notify();
     }
 
-    /// Chats, one group per project, Working, Snoozed, Archived; empty groups are left out.
-    pub fn groups(&self, cx: &App) -> Vec<SidebarGroup<SidebarMenu>> {
+    pub(crate) fn set_menu_open(&mut self, thread: ThreadId, open: bool, cx: &mut Context<Self>) {
+        if open {
+            self.menu_open = Some(thread);
+        } else if self.menu_open == Some(thread) {
+            self.menu_open = None;
+        }
+        cx.notify();
+    }
+
+    fn sync_row_focus(&mut self, cx: &mut Context<Self>) {
+        let held: HashSet<ThreadId> = match &self.runner {
+            Some(runner) => runner
+                .read(cx)
+                .store()
+                .read(cx)
+                .threads()
+                .map(|thread| thread.id)
+                .collect(),
+            None => HashSet::new(),
+        };
+        self.row_focus.retain(|id, _| held.contains(id));
+        for id in held {
+            self.row_focus
+                .entry(id)
+                .or_insert_with(|| cx.focus_handle());
+        }
+    }
+
+    /// Chats, then one group per project; empty groups are left out.
+    pub fn groups(&self, cx: &App) -> Vec<SidebarGroup<ThreadRows>> {
         let Some(runner) = &self.runner else {
             return Vec::new();
         };
         let store = runner.read(cx).store().read(cx);
-        sections(store)
-            .into_iter()
-            .map(|section| {
-                let mut rows: Vec<SidebarMenuItem> = section
-                    .threads
-                    .iter()
-                    .take(if section.archived {
-                        self.archived_shown
-                    } else {
-                        usize::MAX
-                    })
-                    .map(|thread| self.row(runner, thread, store.latest_turn(thread.id)))
-                    .collect();
-                if section.archived && section.threads.len() > self.archived_shown {
-                    let this = self.this.clone();
-                    rows.push(SidebarMenuItem::new("Show more").on_click(move |_, _, cx| {
-                        this.update(cx, |list, cx| {
-                            list.archived_shown += ARCHIVED_THREADS_STEP;
-                            cx.notify();
-                        })
-                        .ok();
-                    }));
-                }
-                SidebarGroup::new(section.label).child(SidebarMenu::new().children(rows))
+        let sections = split(store);
+        std::iter::once((SharedString::from("Chats"), sections.chats))
+            .chain(
+                sections
+                    .projects
+                    .into_iter()
+                    .map(|(name, _, threads)| (name, threads)),
+            )
+            .filter(|(_, threads)| !threads.is_empty())
+            .map(|(label, threads)| {
+                let rows = self.rows(runner, store, &threads, None);
+                SidebarGroup::new(label).child(rows)
             })
             .collect()
+    }
+
+    /// Working, Snoozed and Archived as collapsible sections, for below the sidebar's
+    /// scrolling content; `None` when all three are empty.
+    pub fn sections_block(&self, cx: &App) -> Option<AnyElement> {
+        let runner = self.runner.as_ref()?;
+        let store = runner.read(cx).store().read(cx);
+        let sections = split(store);
+        let archived_more = (sections.archived.len() > self.archived_shown).then(|| {
+            let this = self.this.clone();
+            ShowMore(Rc::new(move |cx| {
+                this.update(cx, |list, cx| {
+                    list.archived_shown += ARCHIVED_THREADS_STEP;
+                    cx.notify();
+                })
+                .ok();
+            }))
+        });
+        let shown_archived: Vec<&Thread> = sections
+            .archived
+            .iter()
+            .copied()
+            .take(self.archived_shown)
+            .collect();
+        let blocks = [
+            ("Working", sections.working, None),
+            ("Snoozed", sections.snoozed, None),
+            ("Archived", shown_archived, archived_more),
+        ];
+        let runners = RunnerList::global(cx).read(cx);
+        let blocks: Vec<AnyElement> = blocks
+            .into_iter()
+            .filter(|(_, threads, _)| !threads.is_empty())
+            .map(|(label, threads, show_more)| {
+                let open = runners.is_section_open(label);
+                let rows = self.rows(runner, store, &threads, show_more);
+                self.section(label, open, rows)
+            })
+            .collect();
+        (!blocks.is_empty()).then(|| v_flex().w_full().children(blocks).into_any_element())
+    }
+
+    fn section(&self, label: &'static str, open: bool, rows: ThreadRows) -> AnyElement {
+        let this = self.this.clone();
+        v_flex()
+            .child(
+                Button::new(SharedString::from(format!("section-{label}")))
+                    .ghost()
+                    .w_full()
+                    .px_2()
+                    .icon(
+                        Icon::new(IconName::ChevronRight)
+                            .size_4()
+                            .when(open, |icon| icon.rotate(percentage(0.25))),
+                    )
+                    .label(label)
+                    .on_click(move |_, _, cx| {
+                        RunnerList::global(cx)
+                            .update(cx, |list, cx| list.set_section_open(label, !open, cx));
+                        this.update(cx, |_, cx| cx.notify()).ok();
+                    }),
+            )
+            .child(Collapsible::new().open(open).content(SectionRows {
+                id: SharedString::from(format!("section-rows-{label}")).into(),
+                rows,
+            }))
+            .into_any_element()
+    }
+
+    fn rows(
+        &self,
+        runner: &Entity<Runner>,
+        store: &RunnerStore,
+        threads: &[&Thread],
+        show_more: Option<ShowMore>,
+    ) -> ThreadRows {
+        let rows = threads
+            .iter()
+            .filter_map(|thread| self.row(runner, store, thread))
+            .collect();
+        ThreadRows::new(rows, show_more)
     }
 
     fn row(
         &self,
         runner: &Entity<Runner>,
+        store: &RunnerStore,
         thread: &Thread,
-        turn: Option<&Turn>,
-    ) -> SidebarMenuItem {
-        let thread_id = thread.id;
-        let status = thread_status(thread, turn);
-        let started = turn.map(|turn| turn.started_at.unwrap_or(turn.created_at));
-        let runner = runner.clone();
-        let menu_thread = thread.clone();
-        SidebarMenuItem::new(thread.title.clone())
-            .active(self.selected == Some(thread_id))
-            .on_click(move |_, window, cx| {
-                window.dispatch_action(Box::new(OpenThread { thread_id }), cx)
-            })
-            .suffix(move |_, cx| {
-                let runner = runner.clone();
-                let menu_thread = menu_thread.clone();
-                h_flex()
-                    .gap_1()
-                    .when_some(status_tag(status), |row, tag| row.child(tag))
-                    .when_some(
-                        started.filter(|_| status == ThreadStatus::Working),
-                        |row, started| {
-                            row.child(
-                                Label::new(elapsed(started, jiff::Timestamp::now()))
-                                    .text_color(cx.theme().muted_foreground),
-                            )
-                        },
-                    )
-                    .child(
-                        Button::new(SharedString::from(format!(
-                            "thread-actions-{}",
-                            thread_id.0
-                        )))
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::Ellipsis)
-                        .tooltip("Thread actions")
-                        .accessibility_label("Thread actions")
-                        .dropdown_menu(move |menu, window, cx| {
-                            thread_menu::build(menu, runner.clone(), &menu_thread, window, cx)
-                        }),
-                    )
-            })
+    ) -> Option<ThreadRow> {
+        let turn = store.latest_turn(thread.id);
+        Some(ThreadRow {
+            thread: thread.clone(),
+            status: thread_status(thread, turn, pending_input(store, thread.id)),
+            branch: thread
+                .worktree_id
+                .and_then(|id| store.worktree(id))
+                .map(|worktree| SharedString::from(worktree.branch.clone())),
+            pr: store
+                .pr_links(thread.id)
+                .first()
+                .map(|link| (link.number, link.state)),
+            started: turn.map(|turn| turn.started_at.unwrap_or(turn.created_at)),
+            selected: self.selected == Some(thread.id),
+            menu_open: self.menu_open == Some(thread.id),
+            focus: self.row_focus.get(&thread.id)?.clone(),
+            runner: runner.clone(),
+            list: self.this.clone(),
+        })
     }
 }
 
-struct Section<'a> {
-    label: SharedString,
-    /// Newest message first.
-    threads: Vec<&'a Thread>,
-    archived: bool,
+#[derive(IntoElement)]
+struct SectionRows {
+    id: ElementId,
+    rows: ThreadRows,
 }
 
-/// Non-empty sections in sidebar order. Project groups sort by name, then by id, since
-/// two projects can share a name.
-fn sections(store: &RunnerStore) -> Vec<Section<'_>> {
-    let mut threads: Vec<&Thread> = store.threads().collect();
-    threads.sort_by_key(|thread| std::cmp::Reverse(thread.last_message_at));
-
-    let mut chats = Vec::new();
-    let mut by_project: HashMap<ProjectId, Vec<&Thread>> = HashMap::new();
-    let mut working = Vec::new();
-    let mut snoozed = Vec::new();
-    let mut archived = Vec::new();
-    for thread in threads {
-        if thread.archived_at.is_some() {
-            archived.push(thread);
-        } else if is_working(store.latest_turn(thread.id)) {
-            working.push(thread);
-        } else if thread.snoozed_until.is_some() {
-            snoozed.push(thread);
-        } else {
-            match thread.project_id.filter(|id| store.project(*id).is_some()) {
-                Some(project) => by_project.entry(project).or_default().push(thread),
-                None => chats.push(thread),
-            }
-        }
+impl RenderOnce for SectionRows {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        self.rows.build(self.id, window, cx)
     }
-
-    let mut projects: Vec<(SharedString, ProjectId, Vec<&Thread>)> = by_project
-        .into_iter()
-        .map(|(id, threads)| (project_name(store, id), id, threads))
-        .collect();
-    projects.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.0.cmp(&b.1.0)));
-
-    let section = |label: SharedString, threads, archived| Section {
-        label,
-        threads,
-        archived,
-    };
-    std::iter::once(section("Chats".into(), chats, false))
-        .chain(
-            projects
-                .into_iter()
-                .map(|(label, _, threads)| section(label, threads, false)),
-        )
-        .chain([
-            section("Working".into(), working, false),
-            section("Snoozed".into(), snoozed, false),
-            section("Archived".into(), archived, true),
-        ])
-        .filter(|section| !section.threads.is_empty())
-        .collect()
-}
-
-fn project_name(store: &RunnerStore, id: ProjectId) -> SharedString {
-    store
-        .project(id)
-        .map(|project| SharedString::from(project.name.clone()))
-        .unwrap_or_default()
-}
-
-// Tag paints its text as a plain string, which UI tests can't read, so the label is also
-// recorded for them; outside tests `test_text` changes nothing.
-fn status_tag(status: ThreadStatus) -> Option<AnyElement> {
-    let tag = match status {
-        ThreadStatus::Idle => return None,
-        ThreadStatus::Working => Tag::info(),
-        ThreadStatus::Waiting => Tag::primary(),
-        ThreadStatus::Failed => Tag::danger(),
-        ThreadStatus::Interrupted => Tag::warning(),
-        ThreadStatus::Unread => Tag::success(),
-        ThreadStatus::Archived | ThreadStatus::Snoozed => Tag::secondary(),
-    };
-    Some(
-        tag.small()
-            .child(status.label())
-            .test_text(status.label())
-            .into_any_element(),
-    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::status::{ThreadStatus, elapsed};
+    use crate::thread_row::status_color;
     use gpui_kit::base::test_support::texts;
+    use gpui_kit::component::ActiveTheme as _;
+    use gpui_kit::component::WindowExt as _;
     use gpui_kit::component::sidebar::Sidebar;
     use gpui_kit::component::theme::{Theme, ThemeMode};
     use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
@@ -275,11 +294,17 @@ mod tests {
 
     impl Render for Host {
         fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            Sidebar::new("sidebar").children(self.list.read(cx).groups(cx))
+            let list = self.list.read(cx);
+            Sidebar::<SidebarGroup<ThreadRows>>::new("sidebar")
+                .children(list.groups(cx))
+                .when_some(list.sections_block(cx), |sidebar, block| {
+                    sidebar.footer(block)
+                })
         }
     }
 
-    /// snapshot.json with five threads (one per section) and a running turn for "Working thread".
+    /// snapshot.json with five threads (one per section), a running turn and a pull request for
+    /// "Working thread", and a worktree for "Idle project thread".
     fn fixture_snapshot() -> Value {
         let mut snapshot = sample_value("snapshot.json");
         let base = snapshot["threads"][0].clone();
@@ -294,14 +319,16 @@ mod tests {
             t["snoozed_until"] = snoozed_until;
             t
         };
+        let mut idle = thread(
+            "Idle project thread",
+            project.clone(),
+            Value::Null,
+            Value::Null,
+        );
+        idle["worktree_id"] = snapshot["worktrees"][0]["id"].clone();
         let threads = vec![
             thread("Chat thread", Value::Null, Value::Null, Value::Null),
-            thread(
-                "Idle project thread",
-                project.clone(),
-                Value::Null,
-                Value::Null,
-            ),
+            idle,
             thread("Working thread", project.clone(), Value::Null, Value::Null),
             thread(
                 "Snoozed thread",
@@ -321,6 +348,7 @@ mod tests {
         turn["thread_id"] = threads[2]["id"].clone();
         turn["status"] = json!("running");
         turn["started_at"] = json!("2026-12-04T10:00:00Z");
+        snapshot["pr_links"][0]["thread_id"] = threads[2]["id"].clone();
         snapshot["threads"] = json!(threads);
         snapshot["turns"] = json!([turn]);
         snapshot
@@ -332,6 +360,7 @@ mod tests {
         runner: Entity<Runner>,
         opened: Rc<RefCell<Vec<ThreadId>>>,
         _stream: futures::channel::mpsc::UnboundedSender<String>,
+        _client_file: tempfile::TempDir,
     }
 
     fn open_list(cx: &mut TestAppContext) -> Fixture {
@@ -339,9 +368,15 @@ mod tests {
     }
 
     fn open_list_with(snapshot: Value, cx: &mut TestAppContext) -> Fixture {
+        let client_file = tempfile::tempdir().unwrap();
         cx.update(|cx| {
             gpui_kit::init(cx);
             crate::init(cx);
+            RunnerList::init(
+                client_file.path().join("client.json"),
+                Arc::new(|_| FakeConnector::never()),
+                cx,
+            );
         });
         let daemon = FakeDaemon::paired_with(snapshot);
         let stream = daemon.open_stream();
@@ -373,6 +408,7 @@ mod tests {
             runner,
             opened,
             _stream: stream,
+            _client_file: client_file,
         }
     }
 
@@ -393,6 +429,25 @@ mod tests {
         window.pointer_up(position, MouseButton::Left, cx);
     }
 
+    /// Every row has an Archive button, so the menu's item is the match inside the popup.
+    fn click_menu_item(window: &mut Window, label: &str, cx: &mut gpui_kit::App) {
+        let item = window
+            .find_all_by_label(label)
+            .into_iter()
+            .find(|element| format!("{:?}", element.path()).contains("popup-menu"))
+            .unwrap_or_else(|| panic!("{label} isn't in the open menu"));
+        let position = item.bounds().center();
+        window.pointer_down(position, MouseButton::Left, cx);
+        window.pointer_up(position, MouseButton::Left, cx);
+    }
+
+    /// The row's buttons show while the pointer is over the row.
+    fn hover_row(window: &mut Window, title: &str, cx: &mut gpui_kit::App) {
+        let position = window.find_by_label(title).bounds().center();
+        window.pointer_move(position, None, cx);
+        window.render_frame(cx);
+    }
+
     fn patch_body(fixture: &Fixture, thread: ThreadId) -> protocol::UpdateThread {
         let key = format!("PATCH /api/threads/{}", thread.0);
         let (_, _, body) = fixture
@@ -404,10 +459,24 @@ mod tests {
         serde_json::from_slice(&body).unwrap()
     }
 
+    fn open_section(label: &str, cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            RunnerList::global(cx).update(cx, |list, cx| list.set_section_open(label, true, cx))
+        });
+    }
+
+    fn painted(window: &Window) -> Vec<String> {
+        texts(window).iter().map(|t| t.text().to_string()).collect()
+    }
+
     #[gpui_kit::test]
-    fn sections_render_and_a_row_click_opens_the_thread(cx: &mut TestAppContext) {
+    fn groups_render_and_a_row_click_opens_the_thread(cx: &mut TestAppContext) {
         let fixture = open_list(cx);
         let idle = thread_id(&fixture, "Idle project thread", cx);
+        let project = fixture.runner.read_with(cx, |runner, cx| {
+            let store = runner.store().read(cx);
+            store.projects().next().unwrap().name.clone()
+        });
         for mode in [ThemeMode::Dark, ThemeMode::Light] {
             cx.update(|cx| Theme::change(mode, None, cx));
             cx.update_window(fixture.window, |_, window, cx| {
@@ -415,18 +484,11 @@ mod tests {
                 // group headers and rows carry their label as their accessible name
                 for label in [
                     "Chats",
-                    "Working",
-                    "Snoozed",
-                    "Archived",
-                    "Working thread",
-                    "Archived thread",
+                    project.as_str(),
+                    "Chat thread",
+                    "Idle project thread",
                 ] {
                     assert!(window.try_find_by_label(label).is_some(), "{label}");
-                }
-                let painted: Vec<String> =
-                    texts(window).iter().map(|t| t.text().to_string()).collect();
-                for tag in ["Working", "Snoozed", "Archived"] {
-                    assert!(painted.iter().any(|t| t == tag), "{tag} tag: {painted:?}");
                 }
             })
             .unwrap();
@@ -436,6 +498,254 @@ mod tests {
         })
         .unwrap();
         assert_eq!(*fixture.opened.borrow(), vec![idle]);
+    }
+
+    #[gpui_kit::test]
+    fn rows_show_status_title_and_details(cx: &mut TestAppContext) {
+        let fixture = open_list(cx);
+        open_section("Working", cx);
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.render_frame(cx);
+            let text = painted(window);
+            for expected in ["Idle", "Working", "EKK-T/01jf0000", "#240 open"] {
+                assert!(text.iter().any(|t| t == expected), "{expected}: {text:?}");
+            }
+            assert_eq!(
+                text.iter().filter(|t| *t == "EKK-T/01jf0000").count(),
+                1,
+                "the working thread shows its pull request, not a branch"
+            );
+            let started = "2026-12-04T10:00:00Z".parse().unwrap();
+            let timer = elapsed(started, jiff::Timestamp::now());
+            assert!(text.contains(&timer), "{timer}: {text:?}");
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn status_colours_follow_the_harness(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            let theme = cx.theme();
+            for status in [
+                ThreadStatus::Question,
+                ThreadStatus::Secret,
+                ThreadStatus::Unread,
+            ] {
+                assert_eq!(status_color(status, theme), theme.success);
+            }
+            assert_eq!(status_color(ThreadStatus::Working, theme), theme.info);
+            assert_eq!(
+                status_color(ThreadStatus::Waiting, theme),
+                theme.sidebar_primary
+            );
+            assert_eq!(status_color(ThreadStatus::Failed, theme), theme.danger);
+            assert_eq!(
+                status_color(ThreadStatus::Interrupted, theme),
+                theme.warning
+            );
+            for status in [
+                ThreadStatus::Archived,
+                ThreadStatus::Snoozed,
+                ThreadStatus::Idle,
+            ] {
+                assert_eq!(status_color(status, theme), theme.muted_foreground);
+            }
+        });
+    }
+
+    #[gpui_kit::test]
+    fn sections_open_and_close_and_persist(cx: &mut TestAppContext) {
+        let fixture = open_list(cx);
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.render_frame(cx);
+            for header in ["section-Working", "section-Snoozed", "section-Archived"] {
+                assert!(window.try_find(header).is_some(), "{header}");
+            }
+            for row in ["Working thread", "Snoozed thread", "Archived thread"] {
+                assert!(
+                    window.try_find_by_label(row).is_none(),
+                    "{row} starts closed"
+                );
+            }
+            window.click("section-Working", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find_by_label("Working thread").is_some());
+            assert!(window.try_find_by_label("Snoozed thread").is_none());
+        })
+        .unwrap();
+        assert!(cx.update(|cx| RunnerList::global(cx).read(cx).is_section_open("Working")));
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.click("section-Working", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find_by_label("Working thread").is_none());
+        })
+        .unwrap();
+        assert!(!cx.update(|cx| RunnerList::global(cx).read(cx).is_section_open("Working")));
+    }
+
+    #[gpui_kit::test]
+    fn sections_block_is_absent_without_working_snoozed_or_archived_threads(
+        cx: &mut TestAppContext,
+    ) {
+        let mut snapshot = fixture_snapshot();
+        let threads = snapshot["threads"].as_array_mut().unwrap();
+        threads.truncate(2);
+        snapshot["turns"] = json!([]);
+        let fixture = open_list_with(snapshot, cx);
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("section-Working").is_none());
+            assert!(window.try_find("section-Archived").is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn archive_button_and_context_menu(cx: &mut TestAppContext) {
+        let fixture = open_list(cx);
+        let idle = thread_id(&fixture, "Idle project thread", cx);
+        fixture.daemon.respond(
+            &format!("PATCH /api/threads/{}", idle.0),
+            204,
+            serde_json::Value::Null,
+        );
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.render_frame(cx);
+            hover_row(window, "Idle project thread", cx);
+            window.click(SharedString::from(format!("thread-archive-{}", idle.0)), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(patch_body(&fixture, idle).action, ThreadAction::Archive);
+        assert!(fixture.opened.borrow().is_empty());
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.render_frame(cx);
+            let position = window
+                .find_by_label("Idle project thread")
+                .bounds()
+                .center();
+            window.pointer_down(position, MouseButton::Right, cx);
+            window.pointer_up(position, MouseButton::Right, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.render_frame(cx);
+            for item in ["Snooze", "Rename…", "Add pull request…"] {
+                assert!(window.try_find_by_label(item).is_some(), "{item}");
+            }
+        })
+        .unwrap();
+    }
+
+    fn open_add_pull_request_dialog(
+        fixture: &Fixture,
+        thread: ThreadId,
+        title: &str,
+        cx: &mut TestAppContext,
+    ) {
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.render_frame(cx);
+            hover_row(window, title, cx);
+            window.click(
+                SharedString::from(format!("thread-actions-{}", thread.0)),
+                cx,
+            );
+            click_label(window, "Add pull request…", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+
+    fn type_into(id: &'static str, text: &str, fixture: &Fixture, cx: &mut TestAppContext) {
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(id, cx);
+            window.input(text, cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn add_pull_request_dialog_sends_the_url(cx: &mut TestAppContext) {
+        let fixture = open_list(cx);
+        let idle = thread_id(&fixture, "Idle project thread", cx);
+        let key = format!("POST /api/threads/{}/pr-links", idle.0);
+        fixture.daemon.respond(&key, 204, serde_json::Value::Null);
+        open_add_pull_request_dialog(&fixture, idle, "Idle project thread", cx);
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.render_frame(cx);
+            let text = painted(window);
+            assert!(text.iter().any(|t| t == "Pull request URL"), "{text:?}");
+            assert!(window.try_find_by_label("Add pull request").is_some());
+            assert!(
+                window.find("add-pr").disabled() == Some(true),
+                "empty until a URL is typed"
+            );
+        })
+        .unwrap();
+        type_into(
+            "pr-url",
+            "https://github.com/owner/repo/pull/123",
+            &fixture,
+            cx,
+        );
+        cx.update_window(fixture.window, |_, window, cx| {
+            assert_ne!(window.find("add-pr").disabled(), Some(true));
+            window.click("add-pr", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let (_, _, body) = fixture
+            .daemon
+            .requests()
+            .into_iter()
+            .find(|r| r.0 == key)
+            .unwrap();
+        let sent: protocol::AddPrLink = serde_json::from_slice(&body).unwrap();
+        assert_eq!(sent.url, "https://github.com/owner/repo/pull/123");
+        cx.update_window(fixture.window, |_, window, cx| {
+            assert!(!window.has_active_dialog(cx), "the dialog closes");
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_refused_pull_request_keeps_the_dialog_open(cx: &mut TestAppContext) {
+        let fixture = open_list(cx);
+        let idle = thread_id(&fixture, "Idle project thread", cx);
+        fixture.daemon.respond(
+            &format!("POST /api/threads/{}/pr-links", idle.0),
+            422,
+            sample_value("command-error.json"),
+        );
+        open_add_pull_request_dialog(&fixture, idle, "Idle project thread", cx);
+        type_into(
+            "pr-url",
+            "https://example.com/not-a-pull-request",
+            &fixture,
+            cx,
+        );
+        cx.update_window(fixture.window, |_, window, cx| window.click("add-pr", cx))
+            .unwrap();
+        cx.run_until_parked();
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.render_frame(cx);
+            // a notification paints its message as plain text, which UI tests can't read
+            assert_eq!(window.notifications(cx).len(), 1);
+            assert!(window.has_active_dialog(cx), "the dialog stays open");
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]
@@ -449,8 +759,9 @@ mod tests {
         );
         cx.update_window(fixture.window, |_, window, cx| {
             window.render_frame(cx);
+            hover_row(window, "Idle project thread", cx);
             window.click(SharedString::from(format!("thread-actions-{}", idle.0)), cx);
-            click_label(window, "Archive", cx);
+            click_menu_item(window, "Archive", cx);
         })
         .unwrap();
         cx.run_until_parked();
@@ -472,6 +783,7 @@ mod tests {
         );
         cx.update_window(fixture.window, |_, window, cx| {
             window.render_frame(cx);
+            hover_row(window, "Idle project thread", cx);
             window.click(SharedString::from(format!("thread-actions-{}", idle.0)), cx);
             click_label(window, "Rename…", cx);
         })
@@ -498,70 +810,6 @@ mod tests {
         );
     }
 
-    fn section_titles(snapshot: Value, cx: &mut TestAppContext) -> Vec<(String, Vec<String>)> {
-        let store = cx.new(|_| RunnerStore::default());
-        store.update(cx, |store, cx| {
-            store.apply_snapshot(serde_json::from_value(snapshot).unwrap(), cx)
-        });
-        store.read_with(cx, |store, _| {
-            sections(store)
-                .iter()
-                .map(|section| {
-                    let titles = section.threads.iter().map(|t| t.title.clone()).collect();
-                    (section.label.to_string(), titles)
-                })
-                .collect()
-        })
-    }
-
-    #[gpui_kit::test]
-    fn each_thread_lands_in_its_own_section(cx: &mut TestAppContext) {
-        let snapshot = fixture_snapshot();
-        let project = snapshot["projects"][0]["name"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        let strings = |items: &[&str]| items.iter().map(|item| item.to_string()).collect();
-        assert_eq!(
-            section_titles(snapshot, cx),
-            vec![
-                ("Chats".to_string(), strings(&["Chat thread"])),
-                (project, strings(&["Idle project thread"])),
-                ("Working".to_string(), strings(&["Working thread"])),
-                ("Snoozed".to_string(), strings(&["Snoozed thread"])),
-                ("Archived".to_string(), strings(&["Archived thread"])),
-            ]
-        );
-    }
-
-    #[gpui_kit::test]
-    fn projects_with_the_same_name_keep_their_order(cx: &mut TestAppContext) {
-        let mut snapshot = fixture_snapshot();
-        let mut second = snapshot["projects"][0].clone();
-        // ids sort by creation time, so this one sorts after the sample's project
-        second["id"] = json!(ulid::Ulid::new().to_string());
-        second["key"] = json!("second-key");
-        let mut thread = snapshot["threads"][1].clone();
-        thread["id"] = json!(ulid::Ulid::new().to_string());
-        thread["title"] = json!("Second project thread");
-        thread["project_id"] = second["id"].clone();
-        snapshot["projects"].as_array_mut().unwrap().push(second);
-        snapshot["threads"].as_array_mut().unwrap().push(thread);
-        for _ in 0..5 {
-            let titles: Vec<Vec<String>> = section_titles(snapshot.clone(), cx)
-                .into_iter()
-                .map(|(_, titles)| titles)
-                .collect();
-            assert_eq!(
-                titles[1..3],
-                [
-                    vec!["Idle project thread".to_string()],
-                    vec!["Second project thread".to_string()]
-                ]
-            );
-        }
-    }
-
     #[gpui_kit::test]
     fn show_more_adds_the_next_archived_threads(cx: &mut TestAppContext) {
         let mut snapshot = fixture_snapshot();
@@ -573,6 +821,7 @@ mod tests {
             snapshot["threads"].as_array_mut().unwrap().push(thread);
         }
         let fixture = open_list_with(snapshot, cx);
+        open_section("Archived", cx);
         let shown = |window: &mut Window| {
             std::iter::once("Archived thread".to_string())
                 .chain((1..=ARCHIVED_THREADS_STEP).map(|n| format!("Archived {n}")))
@@ -598,10 +847,12 @@ mod tests {
     fn deleting_an_archived_thread_sends_the_command(cx: &mut TestAppContext) {
         let fixture = open_list(cx);
         let archived = thread_id(&fixture, "Archived thread", cx);
+        open_section("Archived", cx);
         let key = format!("DELETE /api/threads/{}", archived.0);
         fixture.daemon.respond(&key, 204, serde_json::Value::Null);
         cx.update_window(fixture.window, |_, window, cx| {
             window.render_frame(cx);
+            hover_row(window, "Archived thread", cx);
             window.click(
                 SharedString::from(format!("thread-actions-{}", archived.0)),
                 cx,
@@ -630,6 +881,7 @@ mod tests {
         );
         cx.update_window(fixture.window, |_, window, cx| {
             window.render_frame(cx);
+            hover_row(window, "Idle project thread", cx);
             window.click(SharedString::from(format!("thread-actions-{}", idle.0)), cx);
             click_label(window, "Rename…", cx);
         })

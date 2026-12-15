@@ -3,19 +3,20 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::empty::{Empty, EmptyContent, EmptyHeader, EmptyTitle};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::sidebar::{
-    Sidebar, SidebarCollapsible, SidebarGroup, SidebarHeader, SidebarMenu, SidebarToggleButton,
+    Sidebar, SidebarCollapsible, SidebarGroup, SidebarHeader, SidebarToggleButton,
 };
 use gpui_kit::component::theme::Theme;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     AnyView, App, AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, Styled as _, Subscription, TestSupportExt as _,
-    Window, div, prelude::FluentBuilder as _, px,
+    IntoElement, ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _,
+    Subscription, TestSupportExt as _, Window, div, prelude::FluentBuilder as _, px, relative,
 };
 use protocol::Provider;
 use runner_client::runner_list::RunnerList;
 use runner_client::{ConnectionState, Runner};
 use settings_views::{OpenProjects, OpenProviders, project_settings, providers_settings};
+use thread_list::thread_row::ThreadRows;
 use thread_list::{OpenThread, ThreadList};
 use thread_view::ThreadView;
 use ulid::Ulid;
@@ -259,6 +260,8 @@ impl Render for Workspace {
                     .child(new_thread),
             );
 
+        let sections_block = self.thread_list.read(cx).sections_block(cx);
+
         h_flex()
             .size_full()
             .track_focus(&self.focus_handle)
@@ -269,12 +272,25 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::open_providers))
             .on_action(cx.listener(Self::open_thread))
             .child(
-                Sidebar::<SidebarGroup<SidebarMenu>>::new("sidebar")
+                Sidebar::<SidebarGroup<ThreadRows>>::new("sidebar")
                     .w(px(272.))
                     .collapsible(SidebarCollapsible::Icon)
                     .collapsed(self.sidebar_collapsed)
                     .header(header)
-                    .children(self.thread_list.read(cx).groups(cx)),
+                    .children(self.thread_list.read(cx).groups(cx))
+                    .when_some(
+                        sections_block.filter(|_| !self.sidebar_collapsed),
+                        |sidebar, block| {
+                            sidebar.footer(
+                                v_flex()
+                                    .id("sections-block")
+                                    .w_full()
+                                    .max_h(relative(0.5))
+                                    .overflow_y_scroll()
+                                    .child(block),
+                            )
+                        },
+                    ),
             )
             .child(
                 v_flex()
@@ -536,6 +552,10 @@ pub(crate) mod tests {
         let mut snapshot: protocol::Snapshot = runner_client::test_support::sample("snapshot.json");
         snapshot.providers[0].signed_in = claude_signed_in;
         snapshot.providers[1].signed_in = false;
+        seed_snapshot(cx, snapshot);
+    }
+
+    fn seed_snapshot(cx: &mut TestAppContext, snapshot: protocol::Snapshot) {
         cx.update(|cx| {
             let runner = runner_client::runner_list::RunnerList::global(cx)
                 .read(cx)
@@ -547,6 +567,32 @@ pub(crate) mod tests {
             let store = runner.read(cx).store();
             store.update(cx, |store, cx| store.apply_snapshot(snapshot, cx));
         });
+    }
+
+    #[gpui_kit::test]
+    fn sections_block_sits_in_the_sidebar_footer(cx: &mut TestAppContext) {
+        let (window, _dir) = open(cx, &["lab"]);
+        let mut snapshot: protocol::Snapshot = runner_client::test_support::sample("snapshot.json");
+        // the sample thread runs a turn, and waits on an open question and a secret
+        snapshot.open_questions.clear();
+        snapshot.pending_secrets.clear();
+        let mut idle = snapshot.threads[0].clone();
+        idle.id = protocol::ThreadId(ulid::Ulid::new());
+        idle.title = "Idle thread".into();
+        idle.project_id = None;
+        idle.worktree_id = None;
+        snapshot.threads.push(idle);
+        seed_snapshot(cx, snapshot);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let idle = window.find_by_label("Idle thread").bounds();
+            let header = window.find("section-Working").bounds();
+            assert!(
+                header.top() >= idle.bottom(),
+                "{header:?} should sit below {idle:?}"
+            );
+        })
+        .unwrap();
     }
 
     fn render_in_both_themes(cx: &mut TestAppContext, window: gpui_kit::AnyWindowHandle) {
