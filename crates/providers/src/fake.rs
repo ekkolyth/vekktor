@@ -28,6 +28,10 @@ enum Script {
         request: AskRequest,
         after: Vec<ProviderEvent>,
     },
+    AskAfterInterrupt {
+        request: AskRequest,
+        after: Vec<ProviderEvent>,
+    },
     FromPrompt(Box<dyn FnOnce(&Prompt) -> Vec<ProviderEvent> + Send>),
 }
 
@@ -95,6 +99,14 @@ impl FakeProvider {
             request,
             after,
         });
+    }
+
+    /// Holds the stream open until `interrupt()`, then asks the prompt's handler `request`
+    /// (`Expired` when it has none), records the reply, and emits `after`.
+    pub fn script_ask_after_interrupt(&self, request: AskRequest, after: Vec<ProviderEvent>) {
+        self.state()
+            .scripts
+            .push_back(Script::AskAfterInterrupt { request, after });
     }
 
     /// The replies to the questions the scripts asked, oldest first.
@@ -229,6 +241,23 @@ impl Session for FakeSession {
                 })
                 .flatten();
                 stream::iter(before).chain(asked).boxed()
+            }
+            Some(Script::AskAfterInterrupt { request, after }) => {
+                let notify = Arc::new(Notify::new());
+                self.interrupt = Some(Arc::clone(&notify));
+                let handler = prompt.questions.clone();
+                let state = Arc::clone(&self.state);
+                stream::once(async move {
+                    notify.notified().await;
+                    let reply = match handler {
+                        Some(handler) => handler.ask(request).await,
+                        None => AskReply::Expired,
+                    };
+                    state.lock().expect("fake provider lock").asks.push(reply);
+                    stream::iter(after)
+                })
+                .flatten()
+                .boxed()
             }
             Some(Script::FromPrompt(events)) => stream::iter(events(&prompt)).boxed(),
             Some(Script::UntilInterrupt { before, after }) => {

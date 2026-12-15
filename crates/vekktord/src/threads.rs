@@ -469,13 +469,16 @@ async fn finish(turn: Turn, end: TurnEnd, writer_id: Option<&str>) -> laravel::R
             if thread.deleted_at.is_some() {
                 return Ok(());
             }
-            // an answer or Resume the user gave after this reply stopped goes ahead of the queue
-            if thread.archived_at.is_none() && questions::deliver_owed(&mut thread).await? {
+            let stopped = status == TurnStatus::Interrupted || usage_limited;
+            // an answer or Resume the user gave after this reply stopped goes ahead of the queue;
+            // after a stop or usage limit it stays owed until a later turn ends unstopped
+            if !stopped
+                && thread.archived_at.is_none()
+                && questions::deliver_owed(&mut thread).await?
+            {
                 return Ok(());
             }
-            if promote_unless_archived(&thread, status == TurnStatus::Interrupted || usage_limited)
-                .await?
-            {
+            if promote_unless_archived(&thread, stopped).await? {
                 return Ok(());
             }
             update!(thread {

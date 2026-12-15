@@ -450,8 +450,85 @@ async fn an_answer_during_a_later_turn_is_delivered_when_that_turn_ends(
     Ok(())
 }
 
+/// Turn 1 asked and ended with its question Open; turn 2 runs when the answer arrives, and ends
+/// later ends. Returns the thread, the question, and turn 2.
+async fn answered_during_a_later_turn(
+    app: &Application,
+    token: &str,
+) -> laravel::Result<(ThreadId, Question, Turn)> {
+    let (id, turn, question) = asking(app, token, &framework()).await?;
+    finish(&turn, TurnEnd::Completed).await?;
+    send(app, token, id, "second").await;
+    let second = turns(id).await?.remove(1);
+    set_status(&second, TurnStatus::Running).await?;
+    answer_with(app, token, &question, vec![reply("framework", &["React"])])
+        .await
+        .assert_no_content();
+    Ok((id, question, second))
+}
+
+fn usage_limit() -> TurnEnd {
+    TurnEnd::Failed {
+        error: "usage limit".into(),
+        usage_resets_at: None,
+        usage_limited: true,
+    }
+}
+
 #[laravel::test(app = support::in_temp_home)]
-async fn resume_starts_a_hidden_continue_turn(app: Application) -> laravel::Result<()> {
+async fn a_stopped_or_usage_limited_turn_leaves_an_owed_answer_undelivered(
+    app: Application,
+) -> laravel::Result<()> {
+    let _queue = queue::fake();
+    let token = support::token().await;
+    for end in [TurnEnd::Interrupted, usage_limit()] {
+        let (id, question, second) = answered_during_a_later_turn(&app, &token).await?;
+
+        finish(&second, end).await?;
+
+        assert_eq!(turns(id).await?.len(), 2);
+        assert!(
+            Question::find(question.id)
+                .await?
+                .unwrap()
+                .delivered_at
+                .is_none()
+        );
+    }
+    Ok(())
+}
+
+#[laravel::test(app = support::in_temp_home)]
+async fn an_answer_left_owed_by_a_stop_is_delivered_when_a_later_turn_ends_unstopped(
+    app: Application,
+) -> laravel::Result<()> {
+    let _queue = queue::fake();
+    let token = support::token().await;
+    let (id, question, second) = answered_during_a_later_turn(&app, &token).await?;
+    finish(&second, TurnEnd::Interrupted).await?;
+    send(&app, &token, id, "third").await;
+    let third = turns(id).await?.remove(2);
+    set_status(&third, TurnStatus::Running).await?;
+
+    finish(&third, TurnEnd::Completed).await?;
+
+    let all = turns(id).await?;
+    assert_eq!(all.len(), 4);
+    let message = content_of(&all[3]).await?;
+    assert!(message.hidden);
+    assert_eq!(message.content, "Which framework?: React");
+    assert!(
+        Question::find(question.id)
+            .await?
+            .unwrap()
+            .delivered_at
+            .is_some()
+    );
+    Ok(())
+}
+
+#[laravel::test(app = support::in_temp_home)]
+async fn resume_starts(app: Application) -> laravel::Result<()> {
     let _queue = queue::fake();
     let token = support::token().await;
     let (id, _, question) = stopped_with_a_queue(&app, &token, &framework()).await?;
@@ -697,6 +774,43 @@ async fn an_interrupt_releases_the_ask_but_keeps_the_question_open(
         Turn::find(turn.id).await?.unwrap().status,
         TurnStatus::Interrupted
     );
+    let row = open_question(thread.id).await?;
+    assert_eq!(row.status, QuestionStatus::Open);
+    assert!(row.delivered_at.is_none());
+    Ok(())
+}
+
+#[laravel::test(app = support::in_temp_home)]
+async fn an_ask_after_the_interrupt_opens_a_row_and_expires_at_once(
+    app: Application,
+) -> laravel::Result<()> {
+    let _queue = queue::fake();
+    let fake = FakeProvider::new(Provider::Claude);
+    fake.script_ask_after_interrupt(framework(), vec![ProviderEvent::Interrupted]);
+    with_fake(&app, &fake);
+    let (thread, turn) = pending_chat("go").await?;
+    let turn_id = turn.id;
+    let side = laravel::task::spawn(async move {
+        until(
+            || async move { Ok(Turn::find(turn_id).await?.unwrap().status == TurnStatus::Running) },
+        )
+        .await?;
+        let mut turn = Turn::find(turn_id).await?.unwrap();
+        laravel::model::update!(turn {
+            interrupt_requested: true
+        })
+        .await?;
+        Ok::<_, laravel::Error>(())
+    });
+
+    app.job(RunTurn {
+        turn_id: TurnId(turn.id),
+    })
+    .await
+    .assert_succeeded();
+    side.await??;
+
+    assert_eq!(fake.asks(), vec![AskReply::Expired]);
     let row = open_question(thread.id).await?;
     assert_eq!(row.status, QuestionStatus::Open);
     assert!(row.delivered_at.is_none());
