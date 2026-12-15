@@ -1,9 +1,9 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui_kit::{App, AppContext as _, Context, Entity, Global, Task};
-use protocol::ProjectId;
+use protocol::{ProjectId, ThreadId};
 use serde::{Deserialize, Serialize};
 use ulid::Ulid;
 
@@ -25,6 +25,9 @@ pub struct ClientFile {
     pub runners: Vec<RunnerConfig>,
     pub active: Option<Ulid>,
     pub last_project: BTreeMap<Ulid, ProjectId>,
+    /// the harness stores only open sections, so a section absent here is closed
+    pub open_sections: BTreeSet<String>,
+    pub closed_checklists: BTreeSet<ThreadId>,
 }
 
 pub struct RunnerList {
@@ -136,6 +139,38 @@ impl RunnerList {
         let changed = match project {
             Some(project) => self.file.last_project.insert(runner, project) != Some(project),
             None => self.file.last_project.remove(&runner).is_some(),
+        };
+        if changed {
+            self.save(cx);
+            cx.notify();
+        }
+    }
+
+    pub fn is_section_open(&self, section: &str) -> bool {
+        self.file.open_sections.contains(section)
+    }
+
+    pub fn set_section_open(&mut self, section: &str, open: bool, cx: &mut Context<Self>) {
+        let changed = if open {
+            self.file.open_sections.insert(section.to_owned())
+        } else {
+            self.file.open_sections.remove(section)
+        };
+        if changed {
+            self.save(cx);
+            cx.notify();
+        }
+    }
+
+    pub fn is_checklist_closed(&self, thread: ThreadId) -> bool {
+        self.file.closed_checklists.contains(&thread)
+    }
+
+    pub fn set_checklist_closed(&mut self, thread: ThreadId, closed: bool, cx: &mut Context<Self>) {
+        let changed = if closed {
+            self.file.closed_checklists.insert(thread)
+        } else {
+            self.file.closed_checklists.remove(&thread)
         };
         if changed {
             self.save(cx);
@@ -313,7 +348,125 @@ mod tests {
             let list = RunnerList::global(cx).read(cx);
             assert_eq!(list.runners().len(), 1);
             assert_eq!(list.active().unwrap().read(cx).config().id, id);
+            assert!(!list.is_section_open("Working"));
+            assert!(!list.is_checklist_closed(protocol::ThreadId(Ulid::new())));
         });
+        let file: ClientFile = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(file.open_sections.is_empty());
+        assert!(file.closed_checklists.is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn open_sections_and_closed_checklists_survive_a_reload(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("client.json");
+        let factory: ConnectorFactory = Arc::new(|_| FakeConnector::never());
+        let thread = protocol::ThreadId(Ulid::new());
+        cx.update(|cx| RunnerList::init(path.clone(), factory.clone(), cx));
+        cx.update(|cx| {
+            RunnerList::global(cx).update(cx, |list, cx| {
+                list.set_section_open("Working", true, cx);
+                list.set_checklist_closed(thread, true, cx);
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|cx| RunnerList::init(path.clone(), factory.clone(), cx));
+        cx.update(|cx| {
+            let list = RunnerList::global(cx).read(cx);
+            assert!(list.is_section_open("Working"));
+            assert!(!list.is_section_open("Archived"));
+            assert!(list.is_checklist_closed(thread));
+        });
+        cx.update(|cx| {
+            RunnerList::global(cx).update(cx, |list, cx| {
+                list.set_checklist_closed(thread, false, cx);
+                list.set_section_open("Working", false, cx);
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|cx| RunnerList::init(path, factory, cx));
+        cx.update(|cx| {
+            let list = RunnerList::global(cx).read(cx);
+            assert!(!list.is_checklist_closed(thread));
+            assert!(!list.is_section_open("Working"));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn closed_checklists_follow_the_harness_rules(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("client.json");
+        cx.update(|cx| RunnerList::init(path.clone(), Arc::new(|_| FakeConnector::never()), cx));
+        let (a, b) = (
+            protocol::ThreadId(Ulid::new()),
+            protocol::ThreadId(Ulid::new()),
+        );
+        let list = cx.update(|cx| RunnerList::global(cx));
+        let closed = |cx: &mut TestAppContext, thread| {
+            cx.update(|cx| list.read(cx).is_checklist_closed(thread))
+        };
+        assert!(!closed(cx, a), "with nothing closed, a is not closed");
+
+        cx.update(|cx| list.update(cx, |list, cx| list.set_checklist_closed(a, true, cx)));
+        assert!(closed(cx, a));
+        assert!(!closed(cx, b), "only listed threads are closed");
+
+        cx.update(|cx| list.update(cx, |list, cx| list.set_checklist_closed(b, true, cx)));
+        cx.run_until_parked();
+        assert!(closed(cx, a) && closed(cx, b));
+
+        // closing again changes nothing, so nothing is saved
+        std::fs::remove_file(&path).unwrap();
+        cx.update(|cx| list.update(cx, |list, cx| list.set_checklist_closed(a, true, cx)));
+        cx.run_until_parked();
+        assert!(!path.exists(), "an unchanged set is not saved");
+
+        cx.update(|cx| list.update(cx, |list, cx| list.set_checklist_closed(a, false, cx)));
+        cx.update(|cx| list.update(cx, |list, cx| list.set_checklist_closed(a, false, cx)));
+        cx.run_until_parked();
+        assert!(!closed(cx, a));
+        assert!(closed(cx, b), "opening removes only that thread");
+
+        cx.update(|cx| list.update(cx, |list, cx| list.set_checklist_closed(a, true, cx)));
+        cx.run_until_parked();
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let mut expected = [a.to_string(), b.to_string()];
+        expected.sort();
+        assert_eq!(raw["closed_checklists"], serde_json::json!(expected));
+    }
+
+    #[gpui_kit::test]
+    fn a_closed_checklists_field_of_the_wrong_shape_moves_the_file_aside(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("client.json");
+        let id = Ulid::new();
+        for (round, closed_checklists) in [
+            serde_json::json!(["not-an-id"]),
+            serde_json::json!({ id.to_string(): true }),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let contents = serde_json::to_vec(&serde_json::json!({
+                "runners": [{ "id": id, "name": "lab", "kind": "local" }],
+                "closed_checklists": closed_checklists,
+            }))
+            .unwrap();
+            std::fs::write(&path, &contents).unwrap();
+            cx.update(|cx| {
+                RunnerList::init(path.clone(), Arc::new(|_| FakeConnector::never()), cx)
+            });
+            cx.update(|cx| {
+                assert!(RunnerList::global(cx).read(cx).runners().is_empty());
+            });
+            let bad = if round == 0 {
+                "client.json.bad"
+            } else {
+                "client.json.bad.2"
+            };
+            assert_eq!(std::fs::read(dir.path().join(bad)).unwrap(), contents);
+        }
     }
 
     #[gpui_kit::test]

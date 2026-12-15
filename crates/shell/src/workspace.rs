@@ -1,18 +1,20 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::empty::{Empty, EmptyContent, EmptyHeader, EmptyTitle};
+use gpui_kit::component::label::Label;
 use gpui_kit::component::sidebar::{
-    Sidebar, SidebarCollapsible, SidebarGroup, SidebarHeader, SidebarMenu,
+    Sidebar, SidebarCollapsible, SidebarGroup, SidebarHeader, SidebarMenu, SidebarToggleButton,
 };
 use gpui_kit::component::theme::Theme;
-use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyView, AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, Styled as _, Subscription, Window, div,
-    prelude::FluentBuilder as _,
+    AnyView, App, AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _,
+    IntoElement, ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _,
+    Subscription, TestSupportExt as _, Window, div, prelude::FluentBuilder as _, px,
 };
-use runner_client::StoreEvent;
+use protocol::Provider;
 use runner_client::runner_list::RunnerList;
+use runner_client::{ConnectionState, Runner};
 use settings_views::{OpenProjects, OpenProviders, project_settings, providers_settings};
 use thread_list::{OpenThread, ThreadList};
 use thread_view::ThreadView;
@@ -36,6 +38,7 @@ pub struct Workspace {
     focus_handle: FocusHandle,
     watched_runner: Option<Ulid>,
     connection_subscription: Option<Subscription>,
+    sidebar_collapsed: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -63,6 +66,7 @@ impl Workspace {
             focus_handle,
             watched_runner: None,
             connection_subscription: None,
+            sidebar_collapsed: false,
             _subscriptions: subscriptions,
         };
         workspace.watch_active_runner(cx);
@@ -83,11 +87,8 @@ impl Workspace {
             .update(cx, |list, cx| list.set_runner(active.clone(), cx));
         self.connection_subscription = active.map(|runner| {
             let store = runner.read(cx).store();
-            cx.subscribe(&store, |_, _, event: &StoreEvent, cx| {
-                if matches!(event, StoreEvent::ConnectionChanged) {
-                    cx.notify();
-                }
-            })
+            // the banner follows the connection, the header the providers' sign-in state
+            cx.observe(&store, |_, _, cx| cx.notify())
         });
     }
 
@@ -162,6 +163,54 @@ impl Workspace {
     }
 }
 
+/// Claude then Codex; `None` is "Checking status", for a runner that isn't connected or
+/// hasn't sent the provider yet.
+fn provider_states(runner: &Entity<Runner>, cx: &App) -> [(&'static str, Option<bool>); 2] {
+    let runner = runner.read(cx);
+    let connected = runner.state() == ConnectionState::Connected;
+    let store = runner.store().read(cx);
+    [(Provider::Claude, "Claude"), (Provider::Codex, "Codex")].map(|(provider, name)| {
+        let signed_in = store.provider(provider).map(|status| status.signed_in);
+        (name, signed_in.filter(|_| connected))
+    })
+}
+
+fn providers_button(runner: &Entity<Runner>, workspace: FocusHandle, cx: &App) -> Button {
+    let states = provider_states(runner, cx);
+    let summary = states
+        .iter()
+        .map(|(name, signed_in)| {
+            let status = match signed_in {
+                None => "Checking status",
+                Some(true) => "Signed in",
+                Some(false) => "Signed out",
+            };
+            format!("{name}: {status}")
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut button = Button::new("providers")
+        .ghost()
+        .small()
+        .tooltip(summary.clone())
+        .accessibility_label(format!("Providers. {summary}"))
+        .on_click(move |_, window, cx| workspace.dispatch_action(&OpenProviders, window, cx));
+    for (name, signed_in) in states {
+        let icon = if signed_in == Some(true) {
+            IconName::CircleCheck
+        } else {
+            IconName::CircleMinus
+        };
+        button = button.child(
+            h_flex()
+                .gap_1()
+                .child(Label::new(name))
+                .child(Icon::new(icon).size_4()),
+        );
+    }
+    button
+}
+
 impl Render for Workspace {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let active = self.runners.read(cx).active();
@@ -169,22 +218,48 @@ impl Render for Workspace {
         let banner = active
             .as_ref()
             .and_then(|runner| connection_banner::render(&runner.read(cx).state(), runner.clone()));
-        let workspace = self.focus_handle.clone();
-        let new_thread = Button::new("new-thread")
-            .ghost()
-            .icon(IconName::Plus)
-            .tooltip("New thread")
-            .accessibility_label("New thread")
-            .on_click(move |_, window, cx| workspace.dispatch_action(&NewThread, window, cx));
-        let header = SidebarHeader::new()
-            .when_some(active.as_ref(), |header, runner| {
-                header.child(runner_switcher::render(
-                    runner,
-                    self.focus_handle.clone(),
-                    cx,
-                ))
-            })
-            .child(new_thread);
+        let new_thread = {
+            let workspace = self.focus_handle.clone();
+            Button::new("new-thread")
+                .ghost()
+                .icon(IconName::Plus)
+                .tooltip("New thread")
+                .accessibility_label("New thread")
+                .on_click(move |_, window, cx| workspace.dispatch_action(&NewThread, window, cx))
+        };
+        let header = SidebarHeader::new().when_some(active.as_ref(), |header, runner| {
+            header.child(runner_switcher::render(
+                runner,
+                self.focus_handle.clone(),
+                cx,
+            ))
+        });
+        let main_header = h_flex()
+            .justify_between()
+            .px_2()
+            .py_1()
+            .child(
+                div()
+                    .id("sidebar-toggle")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.sidebar_collapsed = !this.sidebar_collapsed;
+                        cx.notify();
+                    }))
+                    .test_support()
+                    .child(
+                        SidebarToggleButton::new()
+                            .collapsed(self.sidebar_collapsed)
+                            .accessibility_label("Toggle sidebar"),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_1()
+                    .when_some(active.as_ref(), |actions, runner| {
+                        actions.child(providers_button(runner, self.focus_handle.clone(), cx))
+                    })
+                    .child(new_thread),
+            );
 
         h_flex()
             .size_full()
@@ -197,7 +272,9 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::open_thread))
             .child(
                 Sidebar::<SidebarGroup<SidebarMenu>>::new("sidebar")
-                    .collapsible(SidebarCollapsible::None)
+                    .w(px(272.))
+                    .collapsible(SidebarCollapsible::Icon)
+                    .collapsed(self.sidebar_collapsed)
                     .header(header)
                     .children(self.thread_list.read(cx).groups(cx)),
             )
@@ -206,6 +283,7 @@ impl Render for Workspace {
                     .flex_1()
                     .min_w_0()
                     .h_full()
+                    .child(main_header)
                     .when_some(banner, |center, banner| {
                         center.child(div().px_4().pt_4().child(banner))
                     })
@@ -454,6 +532,124 @@ pub(crate) mod tests {
             assert!(window.try_find("new-thread-project").is_some());
         })
         .unwrap();
+    }
+
+    fn seed_store(cx: &mut TestAppContext, claude_signed_in: bool) {
+        let mut snapshot: protocol::Snapshot = runner_client::test_support::sample("snapshot.json");
+        snapshot.providers[0].signed_in = claude_signed_in;
+        snapshot.providers[1].signed_in = false;
+        cx.update(|cx| {
+            let runner = runner_client::runner_list::RunnerList::global(cx)
+                .read(cx)
+                .active()
+                .unwrap();
+            runner.update(cx, |runner, cx| {
+                runner.set_state_for_test(ConnectionState::Connected, cx)
+            });
+            let store = runner.read(cx).store();
+            store.update(cx, |store, cx| store.apply_snapshot(snapshot, cx));
+        });
+    }
+
+    fn render_in_both_themes(cx: &mut TestAppContext, window: gpui_kit::AnyWindowHandle) {
+        for mode in [
+            gpui_kit::component::theme::ThemeMode::Dark,
+            gpui_kit::component::theme::ThemeMode::Light,
+        ] {
+            cx.update(|cx| gpui_kit::component::theme::Theme::change(mode, None, cx));
+            cx.update_window(window, |_, window, cx| window.render_frame(cx))
+                .unwrap();
+        }
+    }
+
+    #[gpui_kit::test]
+    fn header_shows_providers_and_new_thread(cx: &mut TestAppContext) {
+        let (window, _dir) = open(cx, &["lab"]);
+        seed_store(cx, true);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let text = painted(window);
+            assert!(text.iter().any(|t| t == "Claude"), "{text:?}");
+            assert!(text.iter().any(|t| t == "Codex"), "{text:?}");
+            assert!(window.try_find("providers").is_some());
+            assert!(window.try_find("new-thread").is_some());
+            assert!(
+                window
+                    .try_find_by_label("Providers. Claude: Signed in, Codex: Signed out")
+                    .is_some()
+            );
+        })
+        .unwrap();
+        render_in_both_themes(cx, window);
+        cx.update_window(window, |_, window, cx| {
+            window.click("providers", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find_by_label("Providers").is_some());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn providers_summary_reads_checking_status_until_the_runner_connects(cx: &mut TestAppContext) {
+        let (window, _dir) = open(cx, &["lab"]);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window
+                    .try_find_by_label("Providers. Claude: Checking status, Codex: Checking status")
+                    .is_some()
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn runner_menu_has_no_providers_item(cx: &mut TestAppContext) {
+        let (window, _dir) = open(cx, &["lab"]);
+        cx.update_window(window, |_, window, cx| {
+            window.click("runner-switcher", cx);
+            assert!(window.try_find_by_label("Providers").is_none());
+            assert!(window.try_find_by_label("Projects…").is_some());
+            assert!(window.try_find_by_label("Runners…").is_some());
+        })
+        .unwrap();
+    }
+
+    /// The toggle is the first thing in the column right of the sidebar, so its left edge
+    /// is the sidebar's width plus the header padding.
+    fn toggle_x(cx: &mut TestAppContext, window: gpui_kit::AnyWindowHandle) -> f32 {
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.find("sidebar-toggle").bounds().origin.x.as_f32()
+        })
+        .unwrap()
+    }
+
+    #[gpui_kit::test]
+    fn sidebar_collapses_to_the_icon_rail(cx: &mut TestAppContext) {
+        let (window, workspace, _dir) = open_workspace(cx, &["lab"]);
+        seed_store(cx, true);
+        let expanded = toggle_x(cx, window);
+        assert!(expanded > 272., "expanded sidebar is 272px: {expanded}");
+        cx.update_window(window, |_, window, cx| window.click("sidebar-toggle", cx))
+            .unwrap();
+        let collapsed = toggle_x(cx, window);
+        cx.update(|cx| assert!(workspace.read(cx).sidebar_collapsed));
+        assert!(
+            (48. ..80.).contains(&collapsed),
+            "collapsed sidebar is the 48px rail: {collapsed}"
+        );
+        cx.update_window(window, |_, window, cx| window.click("sidebar-toggle", cx))
+            .unwrap();
+        assert_eq!(toggle_x(cx, window), expanded);
+        cx.update(|cx| assert!(!workspace.read(cx).sidebar_collapsed));
     }
 
     #[gpui_kit::test]
