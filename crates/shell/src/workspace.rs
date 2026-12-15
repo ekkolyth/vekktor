@@ -9,8 +9,8 @@ use gpui_kit::component::theme::Theme;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     AnyView, App, AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _,
-    Subscription, TestSupportExt as _, Window, div, prelude::FluentBuilder as _, px,
+    IntoElement, ParentElement as _, Render, Styled as _, Subscription, TestSupportExt as _,
+    Window, div, prelude::FluentBuilder as _, px,
 };
 use protocol::Provider;
 use runner_client::runner_list::RunnerList;
@@ -231,6 +231,7 @@ impl Render for Workspace {
             header.child(runner_switcher::render(
                 runner,
                 self.focus_handle.clone(),
+                self.sidebar_collapsed,
                 cx,
             ))
         });
@@ -239,18 +240,15 @@ impl Render for Workspace {
             .px_2()
             .py_1()
             .child(
-                div()
-                    .id("sidebar-toggle")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.sidebar_collapsed = !this.sidebar_collapsed;
-                        cx.notify();
-                    }))
-                    .test_support()
-                    .child(
-                        SidebarToggleButton::new()
-                            .collapsed(self.sidebar_collapsed)
-                            .accessibility_label("Toggle sidebar"),
-                    ),
+                div().id("sidebar-toggle").test_support().child(
+                    SidebarToggleButton::new()
+                        .collapsed(self.sidebar_collapsed)
+                        .accessibility_label("Toggle sidebar")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.sidebar_collapsed = !this.sidebar_collapsed;
+                            cx.notify();
+                        })),
+                ),
             )
             .child(
                 h_flex()
@@ -650,6 +648,50 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(toggle_x(cx, window), expanded);
         cx.update(|cx| assert!(!workspace.read(cx).sidebar_collapsed));
+    }
+
+    #[gpui_kit::test]
+    fn clicking_the_labeled_toggle_button_collapses_the_sidebar(cx: &mut TestAppContext) {
+        use gpui_kit::{MouseButton, test::TestEventExt as _};
+        let (window, workspace, _dir) = open_workspace(cx, &["lab"]);
+        seed_store(cx, true);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let center = window.find_by_label("Toggle sidebar").bounds().center();
+            window.pointer_down(center, MouseButton::Left, cx);
+            window.pointer_up(center, MouseButton::Left, cx);
+        })
+        .unwrap();
+        cx.update(|cx| assert!(workspace.read(cx).sidebar_collapsed));
+    }
+
+    #[gpui_kit::test]
+    fn the_rail_shows_the_runner_switcher_as_an_icon_that_fits(cx: &mut TestAppContext) {
+        let (window, _, _dir) = open_workspace(cx, &["lab"]);
+        seed_store(cx, true);
+        let switcher_right = |cx: &mut TestAppContext| {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_secs(1));
+            cx.run_until_parked();
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                let bounds = window.find("runner-switcher").bounds();
+                (bounds.origin.x + bounds.size.width).as_f32()
+            })
+            .unwrap()
+        };
+        let expanded = switcher_right(cx);
+        cx.update_window(window, |_, window, cx| window.click("sidebar-toggle", cx))
+            .unwrap();
+        let collapsed = switcher_right(cx);
+        assert!(
+            expanded > 48.,
+            "the named switcher reaches past the rail: {expanded}"
+        );
+        assert!(
+            collapsed <= 48.,
+            "the icon-only switcher fits the rail: {collapsed}"
+        );
     }
 
     #[gpui_kit::test]

@@ -348,12 +348,9 @@ mod tests {
             let list = RunnerList::global(cx).read(cx);
             assert_eq!(list.runners().len(), 1);
             assert_eq!(list.active().unwrap().read(cx).config().id, id);
-            assert!(!list.is_section_open("Working"));
-            assert!(!list.is_checklist_closed(protocol::ThreadId(Ulid::new())));
+            assert!(list.file.open_sections.is_empty());
+            assert!(list.file.closed_checklists.is_empty());
         });
-        let file: ClientFile = serde_json::from_value(serde_json::json!({})).unwrap();
-        assert!(file.open_sections.is_empty());
-        assert!(file.closed_checklists.is_empty());
     }
 
     #[gpui_kit::test]
