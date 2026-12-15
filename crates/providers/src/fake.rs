@@ -1,4 +1,7 @@
-use crate::{ProcessIdentity, Prompt, Provider, ProviderEvent, Session, SessionConfig};
+use crate::{
+    ProcessIdentity, Prompt, Provider, ProviderEvent, Session, SessionConfig,
+    questions::{AskReply, AskRequest},
+};
 use futures::{
     FutureExt as _, StreamExt as _,
     future::{self, BoxFuture},
@@ -20,6 +23,11 @@ enum Script {
         before: Vec<ProviderEvent>,
         after: Vec<ProviderEvent>,
     },
+    Ask {
+        before: Vec<ProviderEvent>,
+        request: AskRequest,
+        after: Vec<ProviderEvent>,
+    },
     FromPrompt(Box<dyn FnOnce(&Prompt) -> Vec<ProviderEvent> + Send>),
 }
 
@@ -31,6 +39,7 @@ struct State {
     process_group_id: Option<ProcessIdentity>,
     sends: Vec<Prompt>,
     steers: Vec<Prompt>,
+    asks: Vec<AskReply>,
     opened: Vec<SessionConfig>,
     interrupts: usize,
     closed: usize,
@@ -71,6 +80,26 @@ impl FakeProvider {
         self.state()
             .scripts
             .push_back(Script::UntilSteer { before, after });
+    }
+
+    /// Emits `before`, asks the prompt's handler `request` (`Expired` when it has none), records
+    /// the reply, then emits `after`.
+    pub fn script_ask(
+        &self,
+        before: Vec<ProviderEvent>,
+        request: AskRequest,
+        after: Vec<ProviderEvent>,
+    ) {
+        self.state().scripts.push_back(Script::Ask {
+            before,
+            request,
+            after,
+        });
+    }
+
+    /// The replies to the questions the scripts asked, oldest first.
+    pub fn asks(&self) -> Vec<AskReply> {
+        self.state().asks.clone()
     }
 
     /// The prompts written into a running turn, oldest first.
@@ -182,6 +211,24 @@ impl Session for FakeSession {
                 })
                 .flatten();
                 stream::iter(before).chain(held).boxed()
+            }
+            Some(Script::Ask {
+                before,
+                request,
+                after,
+            }) => {
+                let handler = prompt.questions.clone();
+                let state = Arc::clone(&self.state);
+                let asked = stream::once(async move {
+                    let reply = match handler {
+                        Some(handler) => handler.ask(request).await,
+                        None => AskReply::Expired,
+                    };
+                    state.lock().expect("fake provider lock").asks.push(reply);
+                    stream::iter(after)
+                })
+                .flatten();
+                stream::iter(before).chain(asked).boxed()
             }
             Some(Script::FromPrompt(events)) => stream::iter(events(&prompt)).boxed(),
             Some(Script::UntilInterrupt { before, after }) => {

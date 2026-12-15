@@ -1,6 +1,8 @@
 use futures::StreamExt;
 use providers::{
-    McpConfig, Prompt, Provider, ProviderEvent, SessionConfig, claude::ClaudeProvider,
+    McpConfig, Prompt, Provider, ProviderEvent, SessionConfig,
+    claude::ClaudeProvider,
+    questions::{AskHandler, AskReply},
 };
 use std::{
     ffi::OsString,
@@ -8,6 +10,9 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+#[path = "support/ask.rs"]
+mod ask;
+use ask::Reply;
 
 struct Prefix(Vec<OsString>);
 impl sandbox::Sandbox for Prefix {
@@ -512,4 +517,158 @@ async fn a_steer_writes_another_user_message_mid_turn() {
     assert_eq!(users[0]["message"]["content"], "first");
     assert_eq!(users[1]["message"]["content"], "second");
     session.close().await;
+}
+
+const SYNTHETIC: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../claude_agent_sdk/testdata/synthetic"
+);
+
+fn asking(fixture: &str, handler: Option<Arc<Reply>>) -> (PathBuf, Prompt) {
+    let prompt = Prompt {
+        text: "ask".into(),
+        questions: handler.map(|handler| handler as Arc<dyn AskHandler>),
+        ..Default::default()
+    };
+    (PathBuf::from(format!("{SYNTHETIC}/{fixture}")), prompt)
+}
+
+/// Runs one turn against `turn` and returns its last event and the `control_response` bodies the
+/// stub received, in order.
+async fn ask_turn(
+    stall: Duration,
+    turn: &Path,
+    prompt: Prompt,
+) -> (ProviderEvent, Vec<serde_json::Value>) {
+    let report = tempfile::NamedTempFile::new().unwrap();
+    let mut session = provider(stall)
+        .open(config(files(
+            &turn.display().to_string(),
+            &format!("{DIR}/interrupt.jsonl"),
+            report.path(),
+            &[],
+        )))
+        .await
+        .unwrap();
+    let events: Vec<ProviderEvent> = session.send(prompt).await.unwrap().collect().await;
+    session.close().await;
+    let replies = std::fs::read_to_string(report.path())
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|frame| frame["type"] == "control_response")
+        .map(|frame| frame["response"]["response"].clone())
+        .filter(|body| body.get("behavior").is_some())
+        .collect();
+    (events.last().cloned().unwrap(), replies)
+}
+
+fn one_answer() -> AskReply {
+    AskReply::Answered(vec![protocol::QuestionAnswer {
+        question_id: "Which framework?".into(),
+        values: vec!["React".into()],
+    }])
+}
+
+fn ask_input() -> serde_json::Value {
+    serde_json::from_str::<serde_json::Value>(
+        std::fs::read_to_string(format!("{SYNTHETIC}/ask-user-question.jsonl"))
+            .unwrap()
+            .lines()
+            .nth(1)
+            .unwrap(),
+    )
+    .unwrap()["request"]["input"]
+        .clone()
+}
+
+#[tokio::test]
+async fn an_answered_question_goes_back_as_updated_input() {
+    let handler = Reply::new(one_answer());
+    let (turn, prompt) = asking("ask-user-question.jsonl", Some(Arc::clone(&handler)));
+    let (end, replies) = ask_turn(Duration::from_secs(900), &turn, prompt).await;
+    assert_eq!(end, ProviderEvent::Completed);
+    let mut updated = ask_input();
+    updated["answers"] = serde_json::json!({"Which framework?": "React"});
+    assert_eq!(
+        replies,
+        [serde_json::json!({"behavior": "allow", "updatedInput": updated})]
+    );
+    let seen = handler.seen.lock().unwrap();
+    assert_eq!(seen[0].tool_use_id, "toolu_q");
+    assert_eq!(seen[0].questions[0].id, "Which framework?");
+}
+
+#[tokio::test]
+async fn a_dismissed_question_is_denied() {
+    let (turn, prompt) = asking(
+        "ask-user-question.jsonl",
+        Some(Reply::new(AskReply::Dismissed)),
+    );
+    let (end, replies) = ask_turn(Duration::from_secs(900), &turn, prompt).await;
+    assert_eq!(end, ProviderEvent::Completed);
+    assert_eq!(
+        replies,
+        [serde_json::json!({"behavior": "deny", "message": "The user dismissed the question."})]
+    );
+}
+
+#[tokio::test]
+async fn a_dismissal_with_the_unanswered_capability_is_an_annotated_allow() {
+    let directory = tempfile::tempdir().unwrap();
+    let fixture = std::fs::read_to_string(format!("{SYNTHETIC}/ask-user-question.jsonl"))
+        .unwrap()
+        .replace(
+            r#""capabilities":[]"#,
+            r#""capabilities":["ask_user_question_unanswered_v1"]"#,
+        );
+    let turn = directory.path().join("turn.jsonl");
+    std::fs::write(&turn, fixture).unwrap();
+    let (_, prompt) = asking(
+        "ask-user-question.jsonl",
+        Some(Reply::new(AskReply::Dismissed)),
+    );
+    let (end, replies) = ask_turn(Duration::from_secs(900), &turn, prompt).await;
+    assert_eq!(end, ProviderEvent::Completed);
+    let mut updated = ask_input();
+    updated["answers"] =
+        serde_json::json!({"Which framework?": "The user dismissed the question."});
+    updated["annotations"] = serde_json::json!({"Which framework?": {"unanswered": "dismissed"}});
+    assert_eq!(
+        replies,
+        [serde_json::json!({"behavior": "allow", "updatedInput": updated})]
+    );
+}
+
+#[tokio::test]
+async fn without_a_handler_the_question_is_refused() {
+    let (turn, prompt) = asking("ask-user-question.jsonl", None);
+    let (end, replies) = ask_turn(Duration::from_secs(900), &turn, prompt).await;
+    assert_eq!(end, ProviderEvent::Completed);
+    assert_eq!(
+        replies,
+        [serde_json::json!({"behavior": "deny", "message": "Questions are not available."})]
+    );
+}
+
+#[tokio::test]
+async fn an_open_question_pauses_the_stall() {
+    let handler = Reply::after(one_answer(), Duration::from_millis(600));
+    let (turn, prompt) = asking("ask-user-question.jsonl", Some(handler));
+    let (end, _) = ask_turn(Duration::from_millis(200), &turn, prompt).await;
+    assert_eq!(end, ProviderEvent::Completed);
+}
+
+#[tokio::test]
+async fn other_tools_are_allowed_unchanged() {
+    let (turn, prompt) = asking("can-use-tool.jsonl", None);
+    let (end, replies) = ask_turn(Duration::from_secs(900), &turn, prompt).await;
+    assert_eq!(end, ProviderEvent::Completed);
+    assert_eq!(
+        replies,
+        [
+            serde_json::json!({"behavior": "allow", "updatedInput": {"command": "ls"}}),
+            serde_json::json!({"behavior": "allow", "updatedInput": {"command": "rm -rf /"}}),
+        ]
+    );
 }

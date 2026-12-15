@@ -1,11 +1,18 @@
 use futures::StreamExt;
-use providers::{McpConfig, Prompt, Provider, ProviderEvent, SessionConfig, codex::CodexProvider};
+use providers::{
+    McpConfig, Prompt, Provider, ProviderEvent, SessionConfig,
+    codex::CodexProvider,
+    questions::{AskHandler, AskReply},
+};
 use std::{
     ffi::OsString,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
+#[path = "support/ask.rs"]
+mod ask;
+use ask::Reply;
 #[path = "support/describe.rs"]
 mod describe;
 use describe::{collapse_text, describe};
@@ -412,4 +419,129 @@ async fn a_checklist_replay_yields_sequenced_updates_starting_with_attach_root()
     assert_eq!(sequences, (1..=updates.len() as u64).collect::<Vec<_>>());
     let first = serde_json::to_value(&updates[0].change).unwrap();
     assert_eq!(first["type"], "attachRoot");
+}
+
+fn user_input_request(is_secret: bool) -> String {
+    serde_json::json!({
+        "id": 41,
+        "method": "item/tool/requestUserInput",
+        "params": {
+            "threadId": "t",
+            "turnId": "u",
+            "itemId": "item_q",
+            "isBlocking": true,
+            "questions": [{
+                "id": "framework",
+                "header": "Framework",
+                "question": "Which framework?",
+                "isSecret": is_secret,
+                "options": [{"label": "React", "description": "UI"}],
+            }],
+        },
+    })
+    .to_string()
+}
+
+/// Runs a turn whose recording asks one question, and returns the end event and the frame the
+/// stub received in answer to request 41.
+async fn ask_turn(
+    request: &str,
+    handler: Option<Arc<Reply>>,
+) -> (ProviderEvent, serde_json::Value) {
+    let dir = tempfile::tempdir().unwrap();
+    for file in ["responses.json", "turn.jsonl"] {
+        std::fs::copy(format!("{DIR}/{file}"), dir.path().join(file)).unwrap();
+    }
+    std::fs::write(dir.path().join("before-turn-response.jsonl"), request).unwrap();
+    let report = tempfile::NamedTempFile::new().unwrap();
+    let prefix = vec![
+        OsString::from(dir.path()),
+        "--echo-args".into(),
+        report.path().into(),
+    ];
+    let mut session = stub(
+        Duration::from_secs(900),
+        Some(tempfile::tempdir().unwrap().keep()),
+    )
+    .open(config(prefix, None))
+    .await
+    .unwrap();
+    let events: Vec<ProviderEvent> = session
+        .send(Prompt {
+            text: "ask".into(),
+            questions: handler.map(|handler| handler as Arc<dyn AskHandler>),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    session.close().await;
+    let answer = requests(report.path())
+        .into_iter()
+        .find(|frame| frame["id"] == 41)
+        .expect("the stub received an answer");
+    (events.last().cloned().unwrap(), answer)
+}
+
+fn answered(values: &[&str]) -> AskReply {
+    AskReply::Answered(vec![protocol::QuestionAnswer {
+        question_id: "framework".into(),
+        values: values.iter().map(|value| (*value).into()).collect(),
+    }])
+}
+
+#[tokio::test]
+async fn an_answered_request_user_input_replies_with_the_answers() {
+    let handler = Reply::new(answered(&["React"]));
+    let (end, answer) = ask_turn(&user_input_request(false), Some(Arc::clone(&handler))).await;
+    assert_eq!(end, ProviderEvent::Completed);
+    assert_eq!(
+        answer,
+        serde_json::json!({"id": 41, "result": {"answers": {"framework": {"answers": ["React"]}}}})
+    );
+    assert_eq!(handler.seen.lock().unwrap()[0].tool_use_id, "item_q");
+}
+
+#[tokio::test]
+async fn free_text_is_sent_as_a_user_note() {
+    let (_, answer) = ask_turn(
+        &user_input_request(false),
+        Some(Reply::new(answered(&["Svelte"]))),
+    )
+    .await;
+    assert_eq!(
+        answer["result"]["answers"]["framework"]["answers"],
+        serde_json::json!(["user_note: Svelte"])
+    );
+}
+
+#[tokio::test]
+async fn a_dismissed_request_user_input_gets_an_error_reply() {
+    let (end, answer) = ask_turn(
+        &user_input_request(false),
+        Some(Reply::new(AskReply::Dismissed)),
+    )
+    .await;
+    assert_eq!(end, ProviderEvent::Completed);
+    assert_eq!(
+        answer,
+        serde_json::json!({"id": 41, "error": {"code": -32602, "message": "The user dismissed the question."}})
+    );
+}
+
+#[tokio::test]
+async fn without_a_handler_the_request_is_refused() {
+    let (_, answer) = ask_turn(&user_input_request(false), None).await;
+    assert_eq!(
+        answer,
+        serde_json::json!({"id": 41, "error": {"code": -32602, "message": "questions are not available"}})
+    );
+}
+
+#[tokio::test]
+async fn a_secret_question_reaches_the_handler_as_secret() {
+    let handler = Reply::new(answered(&["React"]));
+    ask_turn(&user_input_request(true), Some(Arc::clone(&handler))).await;
+    assert!(handler.seen.lock().unwrap()[0].questions[0].is_secret);
 }

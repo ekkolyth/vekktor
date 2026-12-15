@@ -85,6 +85,23 @@ impl Stub {
     }
 }
 
+fn replay_in_background(stub: &Arc<Stub>, file: PathBuf) {
+    let stub = Arc::clone(stub);
+    thread::spawn(move || {
+        let finished = stub.replay(&file, !stub.preserve_ids);
+        stub.finish_replay(finished);
+    });
+}
+
+/// Whether a line of `file` is a server request, which the client has to answer.
+fn holds_server_request(file: &Path) -> bool {
+    std::fs::read_to_string(file)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .any(|frame| frame.get("id").is_some() && frame.get("method").is_some())
+}
+
 fn is_set(id: &Value) -> bool {
     !matches!(id, Value::Null | Value::Bool(false)) && id != ""
 }
@@ -179,6 +196,8 @@ fn main() {
     });
     let mut initialized = false;
     let mut resume = false;
+    // the turn replay that waits for the reply to a replayed server request
+    let mut deferred_turn: Option<PathBuf> = None;
 
     for line in std::io::stdin().lock().lines() {
         let Ok(line) = line else { break };
@@ -188,6 +207,9 @@ fn main() {
         test_stubs::report(&cli.report, &request);
         // an answer to one of the replayed server requests; the report keeps it for the test
         if request.get("method").is_none() {
+            if let Some(file) = deferred_turn.take() {
+                replay_in_background(&stub, file);
+            }
             continue;
         }
         let method = request["method"].as_str().unwrap_or_default();
@@ -208,10 +230,12 @@ fn main() {
                 .to_owned();
             resume = method == "thread/resume";
         }
+        let mut waits_for_reply = false;
         if method == "turn/start" {
             let before_turn_response = stub.directory.join("before-turn-response.jsonl");
             if before_turn_response.exists() {
                 stub.replay(&before_turn_response, !stub.preserve_ids);
+                waits_for_reply = holds_server_request(&before_turn_response);
             }
         }
         if response.get("error").is_some_and(|error| !error.is_null()) {
@@ -232,14 +256,14 @@ fn main() {
         }
         println!("{}", json!({ "id": request["id"], "result": response }));
         if method == "turn/start" {
-            let stub = Arc::clone(&stub);
             let file = stub
                 .directory
                 .join(if resume { "resume.jsonl" } else { "turn.jsonl" });
-            thread::spawn(move || {
-                let finished = stub.replay(&file, !stub.preserve_ids);
-                stub.finish_replay(finished);
-            });
+            if waits_for_reply {
+                deferred_turn = Some(file);
+            } else {
+                replay_in_background(&stub, file);
+            }
         }
         if method == "turn/interrupt" {
             let stub = Arc::clone(&stub);

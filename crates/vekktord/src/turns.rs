@@ -98,6 +98,7 @@ pub async fn run(turn_id: TurnId, factory: &ProviderFactory) -> laravel::Result<
             thread_instructions: thread_instructions(thread.id),
             state,
         }),
+        questions: None,
     };
     let end = match drive(
         &turn,
@@ -331,6 +332,7 @@ async fn deliver_steers(
             images,
             files,
             checklist: None,
+            questions: None,
         };
         match session.steer(prompt).await {
             Ok(()) => record_delivery(thread.id, queued, &attachments).await?,

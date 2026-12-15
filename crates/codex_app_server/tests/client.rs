@@ -236,7 +236,7 @@ async fn start_turn(client: &CodexClient) {
 #[tokio::test]
 async fn a_server_request_is_refused_at_once() {
     let dir = contracts_with_before_turn(
-        r#"{"id":41,"method":"item/tool/requestUserInput","params":{"threadId":"t","turnId":"u","itemId":"i","questions":[]}}"#,
+        r#"{"id":41,"method":"item/fs/write","params":{"threadId":"t","turnId":"u","itemId":"i","questions":[]}}"#,
     );
     let report = dir.path().join("report.jsonl");
     let command = sandbox::WrappedCommand {
@@ -265,6 +265,67 @@ async fn a_server_request_is_refused_at_once() {
     let answer = answer.expect("the stub received an answer");
     assert_eq!(answer["error"]["code"], -32601);
     assert!(answer.get("result").is_none());
+    client.shutdown().await;
+}
+
+const USER_INPUT_REQUEST: &str = r#"{"id":41,"method":"item/tool/requestUserInput","params":{"threadId":"t","turnId":"u","itemId":"i","questions":[]}}"#;
+
+fn spawn_stub(dir: &tempfile::TempDir) -> (CodexClient, std::path::PathBuf) {
+    let report = dir.path().join("report.jsonl");
+    let command = sandbox::WrappedCommand {
+        program: test_stubs::bin_path("codex_replay_stub"),
+        args: vec![
+            dir.path().into(),
+            "--echo-args".into(),
+            report.clone().into(),
+        ],
+        ..Default::default()
+    };
+    let client = CodexClient::spawn(&command, std::path::Path::new("."), &[]).unwrap();
+    (client, report)
+}
+
+async fn reported_answer(report: &std::path::Path) -> serde_json::Value {
+    for _ in 0..250 {
+        let answer = std::fs::read_to_string(report)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find(|frame| frame["id"] == 41);
+        if let Some(answer) = answer {
+            return answer;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("the stub received no answer");
+}
+
+#[tokio::test]
+async fn a_request_user_input_waits_for_the_caller() {
+    use futures::StreamExt as _;
+    let dir = contracts_with_before_turn(USER_INPUT_REQUEST);
+    let (client, report) = spawn_stub(&dir);
+    let mut requests = Box::pin(client.server_requests());
+    start_turn(&client).await;
+    let request = requests.next().await.expect("a server request");
+    assert_eq!(request.id, serde_json::json!(41));
+    assert_eq!(request.method, "item/tool/requestUserInput");
+    client
+        .respond(&request.id, serde_json::json!({"answers": {}}))
+        .unwrap();
+    let answer = reported_answer(&report).await;
+    assert_eq!(answer, serde_json::json!({"id":41,"result":{"answers":{}}}));
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_request_user_input_with_nobody_listening_is_refused() {
+    let dir = contracts_with_before_turn(USER_INPUT_REQUEST);
+    let (client, report) = spawn_stub(&dir);
+    drop(client.server_requests());
+    start_turn(&client).await;
+    let answer = reported_answer(&report).await;
+    assert_eq!(answer["error"]["code"], -32601);
     client.shutdown().await;
 }
 

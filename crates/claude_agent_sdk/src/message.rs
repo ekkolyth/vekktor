@@ -124,6 +124,8 @@ pub struct SystemInit {
     pub tools: Vec<String>,
     #[serde(default)]
     pub mcp_servers: Vec<Value>,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
     #[serde(rename = "permissionMode")]
     pub permission_mode: Option<String>,
     pub uuid: Option<String>,

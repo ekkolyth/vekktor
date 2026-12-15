@@ -8,6 +8,7 @@ pub mod fake;
 pub mod limits;
 pub mod messages;
 pub mod process;
+pub mod questions;
 mod registry;
 pub mod skills;
 mod snapshot;
@@ -43,6 +44,8 @@ pub struct Prompt {
     pub images: Vec<PathBuf>,
     pub files: Vec<PathBuf>,
     pub checklist: Option<ChecklistTurn>,
+    /// `None` refuses the questions the agent asks
+    pub questions: Option<Arc<dyn questions::AskHandler>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

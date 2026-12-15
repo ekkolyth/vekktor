@@ -3,7 +3,7 @@
 //!
 //! Usage: `claude_replay_stub <turn file> <interrupt file> [--next-turn <file>] [--usage <file>] [stub flags] [cli args]`.
 use serde_json::{Value, json};
-use std::{io::BufRead as _, path::Path};
+use std::{collections::VecDeque, io::BufRead as _, path::Path};
 
 /// Removes `flag` and its value from `args` and returns the value.
 fn take_flag(args: &mut Vec<String>, flag: &str) -> Option<String> {
@@ -13,24 +13,38 @@ fn take_flag(args: &mut Vec<String>, flag: &str) -> Option<String> {
     Some(value)
 }
 
-/// Prints each line of `file`; the real CLI reports the session the runner chose up front.
-fn replay(file: &Path, session_id: Option<&str>) {
+/// The lines of `file` to print, with the session id the runner chose substituted; the real CLI
+/// reports it up front.
+fn replay(file: &Path, session_id: Option<&str>) -> VecDeque<String> {
     let text = std::fs::read_to_string(file)
         .unwrap_or_else(|error| panic!("read {}: {error}", file.display()));
-    for line in text.lines().filter(|line| !line.trim().is_empty()) {
-        let mut frame = match (session_id, serde_json::from_str::<Value>(line)) {
-            (Some(_), Ok(frame)) => frame,
-            _ => {
-                println!("{line}");
-                continue;
+    text.lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            let mut frame = match (session_id, serde_json::from_str::<Value>(line)) {
+                (Some(_), Ok(frame)) => frame,
+                _ => return line.to_owned(),
+            };
+            if let (Some(id), Some(slot)) = (session_id, frame.get_mut("session_id")) {
+                if slot.is_string() {
+                    *slot = json!(id);
+                }
             }
-        };
-        if let (Some(id), Some(slot)) = (session_id, frame.get_mut("session_id")) {
-            if slot.is_string() {
-                *slot = json!(id);
-            }
+            frame.to_string()
+        })
+        .collect()
+}
+
+/// Prints lines until one is a `control_request`, then stops: the rest waits for the reply, as
+/// the real CLI does.
+fn play(lines: &mut VecDeque<String>) {
+    while let Some(line) = lines.pop_front() {
+        println!("{line}");
+        let is_request = serde_json::from_str::<Value>(&line)
+            .is_ok_and(|frame| frame["type"] == "control_request");
+        if is_request {
+            return;
         }
-        println!("{frame}");
     }
 }
 
@@ -59,6 +73,7 @@ fn main() {
     }
 
     let mut prompts = 0;
+    let mut held = VecDeque::new();
     for line in std::io::stdin().lock().lines() {
         let Ok(line) = line else { break };
         let Ok(request) = serde_json::from_str::<Value>(&line) else {
@@ -73,9 +88,11 @@ fn main() {
                 };
                 prompts += 1;
                 if !cli.hang {
-                    replay(Path::new(file), session_id.as_deref());
+                    held = replay(Path::new(file), session_id.as_deref());
+                    play(&mut held);
                 }
             }
+            "control_response" => play(&mut held),
             "control_request" => {
                 let subtype = request["request"]["subtype"].as_str().unwrap_or_default();
                 let response = match (&usage, subtype) {
@@ -94,7 +111,8 @@ fn main() {
                     })
                 );
                 if subtype == "interrupt" && !cli.hang {
-                    replay(Path::new(&interrupt), session_id.as_deref());
+                    held = replay(Path::new(&interrupt), session_id.as_deref());
+                    play(&mut held);
                 }
             }
             _ => {}

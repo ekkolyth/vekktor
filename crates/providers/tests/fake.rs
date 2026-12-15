@@ -1,7 +1,8 @@
 use std::sync::Arc;
 
-use futures::StreamExt;
+use futures::{FutureExt as _, StreamExt, future::BoxFuture};
 use providers::fake::FakeProvider;
+use providers::questions::{AskHandler, AskReply, AskRequest};
 use providers::{McpConfig, Prompt, Provider, ProviderEvent, SessionConfig};
 
 struct Open;
@@ -100,5 +101,65 @@ async fn a_steer_is_recorded_and_releases_an_until_steer_script() {
             .map(|prompt| prompt.text.as_str())
             .collect::<Vec<_>>(),
         ["more"]
+    );
+}
+
+#[derive(Debug)]
+struct Answers;
+
+impl AskHandler for Answers {
+    fn ask(&self, _request: AskRequest) -> BoxFuture<'static, AskReply> {
+        async {
+            AskReply::Answered(vec![protocol::QuestionAnswer {
+                question_id: "q".into(),
+                values: vec!["yes".into()],
+            }])
+        }
+        .boxed()
+    }
+}
+
+#[tokio::test]
+async fn a_scripted_ask_goes_to_the_prompts_handler_and_records_the_reply() {
+    let fake = FakeProvider::new(protocol::Provider::Claude);
+    let request = AskRequest {
+        tool_use_id: "toolu_q".into(),
+        questions: Vec::new(),
+    };
+    fake.script_ask(
+        vec![ProviderEvent::Text("a".into())],
+        request.clone(),
+        vec![ProviderEvent::Completed],
+    );
+    fake.script_ask(Vec::new(), request, vec![ProviderEvent::Completed]);
+    let mut session = fake.open(config("b1")).await.unwrap();
+    let events: Vec<_> = session
+        .send(Prompt {
+            questions: Some(Arc::new(Answers)),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    assert_eq!(
+        events,
+        [ProviderEvent::Text("a".into()), ProviderEvent::Completed]
+    );
+    let _: Vec<_> = session
+        .send(Prompt::default())
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    assert_eq!(
+        fake.asks(),
+        [
+            AskReply::Answered(vec![protocol::QuestionAnswer {
+                question_id: "q".into(),
+                values: vec!["yes".into()],
+            }]),
+            AskReply::Expired,
+        ]
     );
 }
