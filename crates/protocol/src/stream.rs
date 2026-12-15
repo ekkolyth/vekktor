@@ -1,8 +1,9 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Attachment, Checklist, ChecklistAgentRun, ChecklistTask, Message, Project, ProviderStatus,
-    ProviderTask, QueuedMessage, Secret, Task, Thread, Timestamp, ToolEvent, Turn, Worktree,
+    Attachment, Checklist, ChecklistAgentRun, ChecklistTask, Message, PrLink, Project,
+    ProviderStatus, ProviderTask, Question, QueuedMessage, Secret, Task, Thread, Timestamp,
+    ToolEvent, Turn, Worktree,
 };
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -18,6 +19,8 @@ pub enum Entity {
     QueuedMessage(QueuedMessage),
     Attachment(Attachment),
     Secret(Secret),
+    Question(Question),
+    PrLink(PrLink),
     ProviderStatus(ProviderStatus),
     ProviderTask(ProviderTask),
     Checklist(Checklist),
@@ -38,6 +41,8 @@ pub enum EntityKind {
     QueuedMessage,
     Attachment,
     Secret,
+    Question,
+    PrLink,
     ProviderStatus,
     ProviderTask,
     Checklist,
@@ -58,6 +63,8 @@ impl EntityKind {
             Self::QueuedMessage => "queued_message",
             Self::Attachment => "attachment",
             Self::Secret => "secret",
+            Self::Question => "question",
+            Self::PrLink => "pr_link",
             Self::ProviderStatus => "provider_status",
             Self::ProviderTask => "provider_task",
             Self::Checklist => "checklist",
@@ -80,6 +87,8 @@ impl Entity {
             Self::QueuedMessage(_) => EntityKind::QueuedMessage,
             Self::Attachment(_) => EntityKind::Attachment,
             Self::Secret(_) => EntityKind::Secret,
+            Self::Question(_) => EntityKind::Question,
+            Self::PrLink(_) => EntityKind::PrLink,
             Self::ProviderStatus(_) => EntityKind::ProviderStatus,
             Self::ProviderTask(_) => EntityKind::ProviderTask,
             Self::Checklist(_) => EntityKind::Checklist,
@@ -102,6 +111,8 @@ impl Entity {
             Self::QueuedMessage(row) => row.id.to_string(),
             Self::Attachment(row) => row.id.to_string(),
             Self::Secret(row) => row.id.to_string(),
+            Self::Question(row) => row.id.to_string(),
+            Self::PrLink(row) => row.id.to_string(),
             Self::ProviderStatus(row) => row.provider.as_str().to_owned(),
             Self::ProviderTask(row) => row.id.to_string(),
             Self::Checklist(row) => row.id.clone(),
@@ -165,6 +176,9 @@ pub struct Snapshot {
     pub turns: Vec<Turn>,
     pub queued_messages: Vec<QueuedMessage>,
     pub pending_secrets: Vec<Secret>,
+    pub open_questions: Vec<Question>,
+    pub pr_links: Vec<PrLink>,
+    pub queued_attachments: Vec<Attachment>,
     pub providers: Vec<ProviderStatus>,
     pub provider_tasks: Vec<ProviderTask>,
 }
@@ -175,9 +189,21 @@ pub struct MessagePage {
     pub tool_events: Vec<ToolEvent>,
     pub tasks: Vec<Task>,
     pub attachments: Vec<Attachment>,
+    /// Settled questions created inside the page's time range, oldest first.
+    pub questions: Vec<Question>,
+    /// The turns the page's messages belong to.
+    pub turns: Vec<Turn>,
     /// The thread's checklist rows, on the first page only (`null` and empty after it).
     pub checklist: Option<Checklist>,
     pub checklist_tasks: Vec<ChecklistTask>,
     pub checklist_agent_runs: Vec<ChecklistAgentRun>,
     pub has_more: bool,
+}
+
+/// `GET /threads/{id}/file`. `content` holds at most 256 KB; `truncated` says more existed.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FileContent {
+    pub path: String,
+    pub content: String,
+    pub truncated: bool,
 }

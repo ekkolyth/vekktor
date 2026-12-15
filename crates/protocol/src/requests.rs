@@ -2,7 +2,9 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{AttachmentId, CommandId, ProjectId, Provider, ThreadId, Timestamp, WorktreeId};
+use crate::{
+    AttachmentId, CommandId, ProjectId, Provider, QuestionAnswer, ThreadId, Timestamp, WorktreeId,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -14,6 +16,8 @@ pub enum ErrorCode {
     Unauthorized,
     SetupNotReady,
     VersionMismatch,
+    OutsideWorktree,
+    Binary,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -117,6 +121,18 @@ pub struct UpdateQueued {
     pub command_id: CommandId,
     pub content: String,
     pub model: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AnswerQuestion {
+    pub command_id: CommandId,
+    pub answers: Vec<QuestionAnswer>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AddPrLink {
+    pub command_id: CommandId,
+    pub url: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

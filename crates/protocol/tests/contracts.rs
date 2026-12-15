@@ -35,6 +35,8 @@ macro_rules! samples {
 }
 
 samples! {
+    "add-pr-link.json" => AddPrLink,
+    "answer-question.json" => AnswerQuestion,
     "answer-secret.json" => AnswerSecret,
     "change-attachment.json" => Change,
     "change-checklist-agent-run.json" => Change,
@@ -42,7 +44,9 @@ samples! {
     "change-checklist.json" => Change,
     "change-delete.json" => Change,
     "change-message.json" => Change,
+    "change-pr-link.json" => Change,
     "change-project.json" => Change,
+    "change-question.json" => Change,
     "change-provider-status.json" => Change,
     "change-provider-task.json" => Change,
     "change-queued-message.json" => Change,
@@ -62,6 +66,7 @@ samples! {
     "create-project.json" => CreateProject,
     "create-thread-existing-worktree.json" => CreateThread,
     "create-thread.json" => CreateThread,
+    "file-content.json" => FileContent,
     "message-page.json" => MessagePage,
     "pair-response.json" => PairResponse,
     "pair.json" => Pair,
@@ -180,6 +185,8 @@ fn names_match_their_wire_form() {
         EntityKind::Checklist,
         EntityKind::ChecklistTask,
         EntityKind::ChecklistAgentRun,
+        EntityKind::Question,
+        EntityKind::PrLink,
     ] {
         assert_eq!(
             serde_json::to_value(kind).unwrap(),

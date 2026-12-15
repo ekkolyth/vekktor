@@ -4,8 +4,8 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AttachmentId, MessageId, ProjectId, ProviderTaskId, QueuedMessageId, SecretId, TaskId,
-    ThreadId, Timestamp, ToolEventId, TurnId, WorktreeId,
+    AttachmentId, MessageId, PrLinkId, ProjectId, ProviderTaskId, QuestionId, QueuedMessageId,
+    SecretId, TaskId, ThreadId, Timestamp, ToolEventId, TurnId, WorktreeId,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -95,6 +95,22 @@ pub enum SecretStatus {
     Pending,
     Saved,
     Declined,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuestionStatus {
+    Open,
+    Answered,
+    Dismissed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrState {
+    Open,
+    Merged,
+    Closed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -236,6 +252,8 @@ pub struct Message {
     pub streaming: bool,
     pub events_truncated: bool,
     pub error: Option<String>,
+    /// Sent to the provider but never drawn: late question answers, Resume, continue on reset.
+    pub hidden: bool,
     pub created_at: Timestamp,
 }
 
@@ -282,6 +300,10 @@ pub struct QueuedMessage {
     pub content: String,
     pub model: String,
     pub send_now_requested: bool,
+    /// Set once the message was steered into the running turn.
+    pub turn_id: Option<TurnId>,
+    /// Auto-send skips the message for 10 minutes from this time.
+    pub editing_at: Option<Timestamp>,
     pub created_at: Timestamp,
 }
 
@@ -318,6 +340,58 @@ pub struct Secret {
     pub error: Option<String>,
     pub created_at: Timestamp,
     pub removed_at: Option<Timestamp>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Question {
+    pub id: QuestionId,
+    pub thread_id: ThreadId,
+    pub turn_id: TurnId,
+    pub tool_use_id: String,
+    pub questions: Vec<AskedQuestion>,
+    pub status: QuestionStatus,
+    /// A secret question's entry has empty `values`; the value is never stored.
+    pub answers: Vec<QuestionAnswer>,
+    pub created_at: Timestamp,
+    pub answered_at: Option<Timestamp>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AskedQuestion {
+    pub id: String,
+    /// Markdown.
+    pub question: String,
+    pub header: String,
+    pub multi_select: bool,
+    pub is_secret: bool,
+    /// Empty means a free-text answer.
+    pub options: Vec<QuestionOption>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct QuestionOption {
+    pub label: String,
+    pub description: String,
+    pub preview: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct QuestionAnswer {
+    pub question_id: String,
+    pub values: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PrLink {
+    pub id: PrLinkId,
+    pub thread_id: ThreadId,
+    /// `owner/name`, lowercased.
+    pub repo: String,
+    pub number: i64,
+    pub url: String,
+    pub state: PrState,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

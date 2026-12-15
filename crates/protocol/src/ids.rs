@@ -49,6 +49,8 @@ ids!(
     QueuedMessageId,
     AttachmentId,
     SecretId,
+    QuestionId,
+    PrLinkId,
     ProviderTaskId,
     CommandId,
 );
