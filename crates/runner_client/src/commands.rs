@@ -443,12 +443,18 @@ mod tests {
                 .iter()
                 .all(|provider| provider.get("pinned_version").is_some())
         );
+        for field in ["open_questions", "pr_links", "queued_attachments"] {
+            assert!(snapshot[field].is_array(), "snapshot.json has no {field}");
+        }
         let page = sample_value("message-page.json");
         for field in ["checklist", "checklist_tasks", "checklist_agent_runs"] {
             assert!(
                 page.get(field).is_some(),
                 "message-page.json has no {field}"
             );
+        }
+        for field in ["questions", "turns"] {
+            assert!(page[field].is_array(), "message-page.json has no {field}");
         }
     }
 
