@@ -22,9 +22,9 @@ const THREAD_ARCHIVED: &str = "This thread is archived.";
 const NO_RUNNING_REPLY: &str = "This thread has no running reply.";
 const NO_LONGER_OPEN: &str = "This request is no longer open.";
 const FILL_EVERY_FIELD: &str = "Fill in every field.";
-const TOO_LARGE: &str = "That's too large to send. Shorten it and try again.";
-const SAVE_FAILED: &str = "The runner couldn't save this. Enter it again.";
-const MAX_VALUE_BYTES: usize = 65_536;
+pub(crate) const TOO_LARGE: &str = "That's too large to send. Shorten it and try again.";
+pub(crate) const SAVE_FAILED: &str = "The runner couldn't save this. Enter it again.";
+pub(crate) const MAX_VALUE_BYTES: usize = 65_536;
 
 const KEY_FILE: &str = "secret-capability-key";
 const KEY_BYTES: usize = 32;

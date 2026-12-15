@@ -275,13 +275,11 @@ async fn the_continue_run_sends_the_continue_prompt_at_reset(
         .first()
         .await?
         .unwrap();
-    assert_eq!(
-        app::models::Message::find(latest.user_message_id)
-            .await?
-            .unwrap()
-            .content,
-        "Continue from where you left off."
-    );
+    let message = app::models::Message::find(latest.user_message_id)
+        .await?
+        .unwrap();
+    assert_eq!(message.content, "Continue from where you left off.");
+    assert!(message.hidden);
     assert!(Thread::find(id.0).await?.unwrap().continue_at.is_none());
     queue.assert_pushed_times::<app::jobs::RunTurn>(2);
     Ok(())

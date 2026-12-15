@@ -1,0 +1,358 @@
+use std::collections::BTreeMap;
+
+use futures::FutureExt as _;
+use futures::channel::{mpsc, oneshot};
+use futures::future::BoxFuture;
+use laravel::db::Json;
+use laravel::model::{create, update};
+use laravel::str::Ulid;
+use protocol::{AnswerQuestion, AskedQuestion, CommandId, Entity, QuestionAnswer, QuestionId};
+use providers::questions::{AskHandler, AskReply, AskRequest};
+
+use crate::changes;
+use crate::commands::{self, WRITE_ATTEMPTS};
+use crate::errors::ApiError;
+use crate::models::{Question, QuestionStatus, Thread, Turn, TurnStatus};
+use crate::secrets::{MAX_VALUE_BYTES, SAVE_FAILED, TOO_LARGE, vault};
+use crate::thread_lifecycle::CONTINUE_PROMPT;
+use crate::threads::{self, live_thread};
+use crate::worktrees::stored_precision;
+
+pub const ANSWER_NOT_VALID: &str = "That answer is not valid.";
+pub const ANSWER_EVERY_QUESTION: &str = "Answer every question.";
+
+type Ask = (AskRequest, oneshot::Sender<AskReply>);
+
+/// Handed to the provider in `Prompt.questions`; the drive loop owns the receiving end. It never
+/// touches the database, because provider callbacks run on plain tokio tasks.
+#[derive(Debug)]
+pub struct TurnAsker {
+    sender: mpsc::UnboundedSender<Ask>,
+}
+
+pub fn asker() -> (TurnAsker, mpsc::UnboundedReceiver<Ask>) {
+    let (sender, receiver) = mpsc::unbounded();
+    (TurnAsker { sender }, receiver)
+}
+
+impl AskHandler for TurnAsker {
+    fn ask(&self, request: AskRequest) -> BoxFuture<'static, AskReply> {
+        let sender = self.sender.clone();
+        async move {
+            let (reply, answer) = oneshot::channel();
+            if sender.unbounded_send((request, reply)).is_err() {
+                return AskReply::Expired;
+            }
+            // the drive loop dropped the reply sender: the turn ended before an answer
+            answer.await.unwrap_or(AskReply::Expired)
+        }
+        .boxed()
+    }
+}
+
+fn now() -> laravel::time::Timestamp {
+    stored_precision(laravel::now().timestamp())
+}
+
+/// Where a secret question's value is kept: one file per question, named by its position.
+fn secret_file(thread_id: Ulid, question_id: Ulid, index: usize) -> std::path::PathBuf {
+    vault()
+        .folder(thread_id)
+        .join(question_id.to_string())
+        .join(index.to_string())
+}
+
+pub async fn open(thread_id: Ulid, turn_id: Ulid, request: &AskRequest) -> laravel::Result<Ulid> {
+    laravel::db::transaction_with_attempts(WRITE_ATTEMPTS, async |_tx| {
+        let question = create!(Question {
+            thread_id,
+            turn_id,
+            tool_use_id: request.tool_use_id.as_str(),
+            questions: Json(request.questions.clone()),
+            status: QuestionStatus::Open,
+            answers: Json(Vec::new()),
+            created_at: now(),
+        })
+        .await?;
+        changes::record(Entity::Question((&question).into())).await?;
+        Ok(question.id)
+    })
+    .await
+}
+
+/// `None` while the question is still Open.
+pub async fn settle(question_id: Ulid) -> laravel::Result<Option<AskReply>> {
+    let Some(question) = Question::find(question_id).await? else {
+        return Ok(Some(AskReply::Expired));
+    };
+    match question.status {
+        QuestionStatus::Open => Ok(None),
+        QuestionStatus::Dismissed => Ok(Some(AskReply::Dismissed)),
+        QuestionStatus::Answered => {
+            let mut answers = question.answers.0.clone();
+            for (index, asked) in question.questions.0.iter().enumerate() {
+                let Some(answer) = answers
+                    .iter_mut()
+                    .find(|answer| answer.question_id == asked.id)
+                else {
+                    continue;
+                };
+                if !asked.is_secret || !answer.values.is_empty() {
+                    continue;
+                }
+                match std::fs::read_to_string(secret_file(question.thread_id, question.id, index)) {
+                    Ok(value) => answer.values = vec![value],
+                    Err(error) => {
+                        tracing::error!(
+                            question_id = %question.id,
+                            error = %error,
+                            "failed to read question answer"
+                        );
+                        return Ok(Some(AskReply::Expired));
+                    }
+                }
+            }
+            Ok(Some(AskReply::Answered(answers)))
+        }
+    }
+}
+
+/// The answer, or a Resume, reached a provider.
+pub async fn mark_delivered(question_id: Ulid) -> laravel::Result<()> {
+    laravel::db::transaction_with_attempts(WRITE_ATTEMPTS, async |_tx| {
+        let Some(mut question) = Question::find(question_id).await? else {
+            return Ok(());
+        };
+        update!(question {
+            delivered_at: Some(now())
+        })
+        .await?;
+        Ok(())
+    })
+    .await
+}
+
+async fn find(id: QuestionId) -> laravel::Result<(Question, Thread)> {
+    let question = Question::find(id.0)
+        .await?
+        .ok_or_else(ApiError::not_found::<Question>)?;
+    let thread = live_thread(question.thread_id).await?;
+    Ok((question, thread))
+}
+
+fn validate(asked: &[AskedQuestion], answers: &[QuestionAnswer]) -> Result<(), ApiError> {
+    let known_once = |answer: &QuestionAnswer| {
+        asked
+            .iter()
+            .any(|question| question.id == answer.question_id)
+            && answers
+                .iter()
+                .filter(|other| other.question_id == answer.question_id)
+                .count()
+                == 1
+    };
+    if !answers.iter().all(known_once) {
+        return Err(ApiError::Invalid(ANSWER_NOT_VALID.to_owned()));
+    }
+    for question in asked {
+        let answered = answers
+            .iter()
+            .find(|answer| answer.question_id == question.id)
+            .is_some_and(|answer| {
+                if question.is_secret {
+                    matches!(answer.values.as_slice(), [value] if !value.is_empty())
+                } else {
+                    !answer.values.is_empty()
+                }
+            });
+        if !answered {
+            return Err(ApiError::Invalid(ANSWER_EVERY_QUESTION.to_owned()));
+        }
+    }
+    for question in asked {
+        let values = answers
+            .iter()
+            .find(|answer| answer.question_id == question.id)
+            .map_or(0, |answer| answer.values.len());
+        if !question.multi_select && values > 1 {
+            return Err(ApiError::Invalid(ANSWER_NOT_VALID.to_owned()));
+        }
+    }
+    let too_large = asked.iter().any(|question| {
+        question.is_secret
+            && answers
+                .iter()
+                .find(|answer| answer.question_id == question.id)
+                .is_some_and(|answer| answer.values.iter().any(|v| v.len() > MAX_VALUE_BYTES))
+    });
+    if too_large {
+        return Err(ApiError::Invalid(TOO_LARGE.to_owned()));
+    }
+    Ok(())
+}
+
+/// `true` while the question's turn can still receive the answer itself.
+async fn turn_is_active(question: &Question) -> laravel::Result<bool> {
+    Ok(Turn::find(question.turn_id)
+        .await?
+        .is_some_and(|turn| matches!(turn.status, TurnStatus::Pending | TurnStatus::Running)))
+}
+
+/// Values travel over the paired connection and are only ever written to the vault: never to a
+/// log, an error, or a change row.
+pub async fn answer(id: QuestionId, input: AnswerQuestion) -> laravel::Result<()> {
+    find(id).await?;
+    let AnswerQuestion {
+        command_id,
+        answers,
+    } = input;
+    commands::once(command_id, async move {
+        let (mut question, mut thread) = find(id).await?;
+        if question.status != QuestionStatus::Open {
+            return Ok(());
+        }
+        validate(&question.questions.0, &answers)?;
+        let mut stored = answers;
+        let mut secrets = BTreeMap::new();
+        for (index, asked) in question.questions.0.iter().enumerate() {
+            if !asked.is_secret {
+                continue;
+            }
+            if let Some(entry) = stored
+                .iter_mut()
+                .find(|answer| answer.question_id == asked.id)
+            {
+                secrets.insert(index.to_string(), entry.values.remove(0));
+            }
+        }
+        // one write: it replaces the question's folder
+        if !secrets.is_empty()
+            && let Err(error) = vault().write(thread.id, question.id, &secrets)
+        {
+            tracing::error!(question_id = %question.id, error = %error, "failed to save question answer");
+            return Err(ApiError::Conflict(SAVE_FAILED.to_owned()).into());
+        }
+        update!(question {
+            status: QuestionStatus::Answered,
+            answers: Json(stored),
+            answered_at: Some(now()),
+        })
+        .await?;
+        changes::record(Entity::Question((&question).into())).await?;
+        if threads::active_turn(thread.id).await?.is_none() {
+            deliver_owed(&mut thread).await?;
+        }
+        Ok(())
+    })
+    .await?;
+    Ok(())
+}
+
+pub async fn dismiss(id: QuestionId, command_id: CommandId) -> laravel::Result<()> {
+    find(id).await?;
+    commands::once(command_id, async move {
+        let (mut question, _thread) = find(id).await?;
+        if question.status != QuestionStatus::Open {
+            return Ok(());
+        }
+        update!(question {
+            status: QuestionStatus::Dismissed,
+            delivered_at: Some(now()),
+        })
+        .await?;
+        changes::record(Entity::Question((&question).into())).await?;
+        Ok(())
+    })
+    .await?;
+    Ok(())
+}
+
+/// Dismisses the question and continues the thread; only once the question's turn has stopped.
+pub async fn resume(id: QuestionId, command_id: CommandId) -> laravel::Result<()> {
+    find(id).await?;
+    commands::once(command_id, async move {
+        let (mut question, mut thread) = find(id).await?;
+        if question.status != QuestionStatus::Open || turn_is_active(&question).await? {
+            return Ok(());
+        }
+        update!(question {
+            status: QuestionStatus::Dismissed,
+            delivered_at: None,
+        })
+        .await?;
+        changes::record(Entity::Question((&question).into())).await?;
+        if threads::active_turn(thread.id).await?.is_none() {
+            deliver_owed(&mut thread).await?;
+        }
+        Ok(())
+    })
+    .await?;
+    Ok(())
+}
+
+/// Inside `finish`'s transaction: starts the turn an answered or resumed question of the thread
+/// is owed, ahead of the queue. `true` when it started one.
+pub async fn deliver_owed(thread: &mut Thread) -> laravel::Result<bool> {
+    let mut owed = Vec::new();
+    for question in Question::query()
+        .filter(
+            Question::thread_id.eq(thread.id)
+                & Question::status.ne(QuestionStatus::Open)
+                & Question::delivered_at.is_null(),
+        )
+        .order_by(Question::created_at.asc())
+        .order_by(Question::id.asc())
+        .get()
+        .await?
+    {
+        if !turn_is_active(&question).await? {
+            owed.push(question);
+        }
+    }
+    let next = owed
+        .iter()
+        .find(|question| question.status == QuestionStatus::Answered)
+        .or_else(|| owed.first());
+    let Some(next) = next else {
+        return Ok(false);
+    };
+    let mut question = next.clone();
+    let text = if question.status == QuestionStatus::Answered {
+        let mut answers = question.answers.0.clone();
+        for (index, asked) in question.questions.0.iter().enumerate() {
+            if let Some(answer) = answers.iter_mut().find(|a| a.question_id == asked.id)
+                && asked.is_secret
+            {
+                answer.values = vec![
+                    secret_file(thread.id, question.id, index)
+                        .display()
+                        .to_string(),
+                ];
+            }
+        }
+        late_answer_text(&question.questions.0, &answers)
+    } else {
+        CONTINUE_PROMPT.to_owned()
+    };
+    let model = thread.model.clone();
+    threads::start_thread_turn(thread, &text, &model, &[], None, true).await?;
+    update!(question {
+        delivered_at: Some(now())
+    })
+    .await?;
+    Ok(true)
+}
+
+/// One line per answered question: `<question>: <values joined ", ">`.
+pub fn late_answer_text(questions: &[AskedQuestion], answers: &[QuestionAnswer]) -> String {
+    questions
+        .iter()
+        .filter_map(|asked| {
+            let answer = answers
+                .iter()
+                .find(|answer| answer.question_id == asked.id)?;
+            Some(format!("{}: {}", asked.question, answer.values.join(", ")))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}

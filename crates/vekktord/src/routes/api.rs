@@ -4,8 +4,8 @@ use laravel::routing::Router;
 
 use crate::auth::SessionGuard;
 use crate::http::handlers::{
-    attachments, changes, files, mcp, pair, pr_links, projects, providers, queued, secrets,
-    snapshot, threads, worktrees,
+    attachments, changes, files, mcp, pair, pr_links, projects, providers, questions, queued,
+    secrets, snapshot, threads, worktrees,
 };
 use crate::http::middleware::check_protocol;
 
@@ -38,6 +38,9 @@ pub fn routes(route: &mut Router) {
         route.post("/queued/{queued}/edit/cancel", queued::cancel_edit);
         route.post("/threads/{thread}/pr-links", pr_links::store);
         route.delete("/pr-links/{pr_link}", pr_links::destroy);
+        route.post("/questions/{question}/answer", questions::answer);
+        route.post("/questions/{question}/dismiss", questions::dismiss);
+        route.post("/questions/{question}/resume", questions::resume);
         route.post("/secrets/{secret}/answer", secrets::answer);
         route.post("/secrets/{secret}/decline", secrets::decline);
         // a body read into memory is capped at 2 MB by default; files may be up to 20 MiB

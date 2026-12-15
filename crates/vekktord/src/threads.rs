@@ -17,6 +17,7 @@ use crate::models::{
     self, Attachment, Message, Project, Question, QuestionStatus, QueuedMessage, Role, SetupStatus,
     Task, TaskStatus, Thread, ToolEvent, Turn, TurnStatus, Worktree,
 };
+use crate::questions;
 use crate::queued::is_edit_held;
 use crate::worktrees::{self, REPOSITORY_NOT_READY, stored_precision};
 
@@ -129,7 +130,15 @@ pub async fn create(input: CreateThread) -> laravel::Result<()> {
         })
         .await?;
         changes::record(Entity::Thread((&thread).into())).await?;
-        start_thread_turn(&mut thread, &message, &input.model, &attachments, None).await?;
+        start_thread_turn(
+            &mut thread,
+            &message,
+            &input.model,
+            &attachments,
+            None,
+            false,
+        )
+        .await?;
         Ok(())
     })
     .await?;
@@ -220,6 +229,7 @@ async fn insert_turn(
     content: &str,
     model: &str,
     attachments: &[Attachment],
+    hidden: bool,
 ) -> laravel::Result<Turn> {
     let now = now();
     let message = create!(Message {
@@ -228,6 +238,7 @@ async fn insert_turn(
         content,
         streaming: false,
         events_truncated: false,
+        hidden,
         created_at: now,
     })
     .await?;
@@ -260,8 +271,10 @@ pub async fn start_thread_turn(
     attachments: &[Attachment],
     // where the attachments came from; they move onto the new message either way
     _queued: Option<Ulid>,
+    // kept out of the conversation view: a late answer or a continue the user didn't type
+    hidden: bool,
 ) -> laravel::Result<Turn> {
-    let turn = insert_turn(thread.id, content, model, attachments).await?;
+    let turn = insert_turn(thread.id, content, model, attachments, hidden).await?;
     if let Some(worktree_id) = thread.worktree_id {
         let mut worktree = Worktree::find_or_fail(worktree_id).await?;
         if worktree.removed_at.is_some() {
@@ -301,7 +314,7 @@ pub async fn send_thread_message(
     attachments: &[Attachment],
 ) -> laravel::Result<Option<Turn>> {
     if active_turn(thread.id).await?.is_none() {
-        return start_thread_turn(thread, content, model, attachments, None)
+        return start_thread_turn(thread, content, model, attachments, None, false)
             .await
             .map(Some);
     }
@@ -456,6 +469,10 @@ async fn finish(turn: Turn, end: TurnEnd, writer_id: Option<&str>) -> laravel::R
             if thread.deleted_at.is_some() {
                 return Ok(());
             }
+            // an answer or Resume the user gave after this reply stopped goes ahead of the queue
+            if thread.archived_at.is_none() && questions::deliver_owed(&mut thread).await? {
+                return Ok(());
+            }
             if promote_unless_archived(&thread, status == TurnStatus::Interrupted || usage_limited)
                 .await?
             {
@@ -518,6 +535,7 @@ pub async fn promote_queued(thread_id: Ulid, stopped: bool) -> laravel::Result<b
                 &next.model,
                 &attachments,
                 Some(next.id),
+                false,
             )
             .await?;
             let id = next.id.to_string();

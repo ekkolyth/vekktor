@@ -7,10 +7,11 @@ use std::collections::BTreeMap;
 use http_client::Url;
 use http_client::http::Method;
 use protocol::{
-    AddPrLink, AnswerSecret, AttachmentId, CommandId, CommandOnly, CreateProject, CreateThread,
-    FileContent, MessageId, MessagePage, Pair, PairResponse, PrLinkId, ProjectId, Provider,
-    ProviderTaskId, QueuedMessageId, RespondProviderTask, SecretId, Snapshot, ThreadAction,
-    ThreadId, UpdateProject, UpdateQueued, UpdateThread, WorktreeChoice, WorktreeId,
+    AddPrLink, AnswerQuestion, AnswerSecret, AttachmentId, CommandId, CommandOnly, CreateProject,
+    CreateThread, FileContent, MessageId, MessagePage, Pair, PairResponse, PrLinkId, ProjectId,
+    Provider, ProviderTaskId, QuestionAnswer, QuestionId, QueuedMessageId, RespondProviderTask,
+    SecretId, Snapshot, ThreadAction, ThreadId, UpdateProject, UpdateQueued, UpdateThread,
+    WorktreeChoice, WorktreeId,
 };
 use serde::{
     Serialize,
@@ -165,6 +166,12 @@ command_only_route!(DeclineSecret, secret_id: SecretId, POST, |id| format!(
     "/secrets/{}/decline",
     id.0
 ));
+command_only_route!(DismissQuestion, question_id: QuestionId, POST, |id| {
+    format!("/questions/{}/dismiss", id.0)
+});
+command_only_route!(ResumeQuestion, question_id: QuestionId, POST, |id| {
+    format!("/questions/{}/resume", id.0)
+});
 command_only_route!(StartSignIn, provider: Provider, POST, |provider| format!(
     "/providers/{}/sign-in",
     provider.as_str()
@@ -443,6 +450,34 @@ impl Command for AnswerSecretCmd {
 }
 
 #[derive(Serialize)]
+pub struct AnswerQuestionCmd {
+    #[serde(skip)]
+    pub question_id: QuestionId,
+    #[serde(flatten)]
+    pub body: AnswerQuestion,
+}
+
+impl AnswerQuestionCmd {
+    pub fn new(question_id: QuestionId, answers: Vec<QuestionAnswer>) -> Self {
+        Self {
+            question_id,
+            body: AnswerQuestion {
+                command_id: CommandId::new(),
+                answers,
+            },
+        }
+    }
+}
+
+impl Command for AnswerQuestionCmd {
+    type Response = IgnoredAny;
+    const METHOD: Method = Method::POST;
+    fn path(&self) -> String {
+        format!("/questions/{}/answer", self.question_id.0)
+    }
+}
+
+#[derive(Serialize)]
 pub struct RespondProviderTaskCmd {
     #[serde(skip)]
     pub task_id: ProviderTaskId,
@@ -619,6 +654,13 @@ mod tests {
             },
         );
         check(
+            "answer-question.json",
+            &AnswerQuestionCmd {
+                question_id: protocol::QuestionId(id),
+                body: sample("answer-question.json"),
+            },
+        );
+        check(
             "respond-provider-task.json",
             &RespondProviderTaskCmd {
                 task_id: protocol::ProviderTaskId(id),
@@ -712,6 +754,20 @@ mod tests {
         );
         check(
             "command-only.json",
+            &DismissQuestion {
+                question_id: protocol::QuestionId(id),
+                body: only(),
+            },
+        );
+        check(
+            "command-only.json",
+            &ResumeQuestion {
+                question_id: protocol::QuestionId(id),
+                body: only(),
+            },
+        );
+        check(
+            "command-only.json",
             &StartSignIn {
                 provider: protocol::Provider::Codex,
                 body: only(),
@@ -784,6 +840,23 @@ mod tests {
             format!("/projects/{}", ulid::Ulid::nil())
         );
         assert_eq!(<DeleteProject as Command>::METHOD, Method::DELETE);
+    }
+
+    #[test]
+    fn question_paths() {
+        let question_id = protocol::QuestionId(ulid::Ulid::nil());
+        let id = ulid::Ulid::nil();
+        let answer = AnswerQuestionCmd::new(question_id, vec![]);
+        assert_eq!(<AnswerQuestionCmd as Command>::METHOD, Method::POST);
+        assert_eq!(answer.path(), format!("/questions/{id}/answer"));
+        assert_eq!(
+            DismissQuestion::new(question_id).path(),
+            format!("/questions/{id}/dismiss")
+        );
+        assert_eq!(
+            ResumeQuestion::new(question_id).path(),
+            format!("/questions/{id}/resume")
+        );
     }
 
     #[test]

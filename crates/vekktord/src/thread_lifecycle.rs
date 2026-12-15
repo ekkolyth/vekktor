@@ -194,7 +194,8 @@ pub async fn continue_thread(thread_id: ThreadId, at: Timestamp) -> laravel::Res
                 return Ok(());
             }
             let model = thread.model.clone();
-            threads::start_thread_turn(&mut thread, CONTINUE_PROMPT, &model, &[], None).await?;
+            threads::start_thread_turn(&mut thread, CONTINUE_PROMPT, &model, &[], None, true)
+                .await?;
             Ok(())
         },
     ))

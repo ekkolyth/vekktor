@@ -4,12 +4,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::StreamExt as _;
+use futures::channel::oneshot;
 use laravel::db::{self, Json};
 use laravel::model::{create, update};
 use laravel::str::Ulid;
 use laravel::time::SignedDuration;
 use protocol::{Entity, EntityKind, ThreadId, TurnId};
 use providers::checklist::instructions::checklist_instructions;
+use providers::questions::AskReply;
 use providers::{ChecklistTurn, McpConfig, ProcessIdentity, Prompt, Session, SessionConfig};
 
 use crate::attachments;
@@ -23,6 +25,7 @@ use crate::models::{
     ProviderTaskStatus, QueuedMessage, Role, SetupStatus, Thread, Turn, TurnStatus, Worktree,
 };
 use crate::providers_runtime::ProviderFactory;
+use crate::questions;
 use crate::secrets;
 use crate::threads::{self, SETUP_FAILED, TurnEnd};
 use crate::turn_writer::{Coalescer, TurnWriter};
@@ -237,10 +240,12 @@ async fn drive(
     thread: &Thread,
     worktree: Option<&Worktree>,
     capability: &str,
-    prompt: Prompt,
+    mut prompt: Prompt,
     writer: &mut TurnWriter,
     factory: &ProviderFactory,
 ) -> laravel::Result<TurnEnd> {
+    let (asker, mut asks) = questions::asker();
+    prompt.questions = Some(Arc::new(asker));
     let config = session_config(turn, thread, worktree, capability).await?;
     let provider = factory.provider(thread.provider.into());
     let mut lease = match factory
@@ -268,6 +273,9 @@ async fn drive(
     let mut interrupt_checks = tokio::time::interval(INTERRUPT_CHECK);
     let mut interrupted = false;
     let mut delivered: HashSet<Ulid> = HashSet::new();
+    // open questions the provider is waiting on; dropping a sender answers it `Expired`
+    let mut waiting: Vec<(Ulid, oneshot::Sender<AskReply>)> = Vec::new();
+    let mut asks_open = true;
     let end = loop {
         laravel::task::select! {
             event = events.next() => {
@@ -281,9 +289,27 @@ async fn drive(
                     coalescer.mark(laravel::now().timestamp());
                 }
             }
+            asked = asks.next(), if asks_open => match asked {
+                Some((request, reply)) => {
+                    let question_id = questions::open(thread.id, turn.id, &request).await?;
+                    if interrupted {
+                        // the reply is stopping; the question stays open for a later answer
+                        let _ = reply.send(AskReply::Expired);
+                    } else {
+                        waiting.push((question_id, reply));
+                    }
+                }
+                // every asker is gone (Claude clears its handler in `close_turn`); without
+                // this the arm would return `None` on every poll and spin the worker
+                None => asks_open = false,
+            },
             _ = interrupt_checks.tick() => {
                 if !interrupted && Turn::find_or_fail(turn.id).await?.interrupt_requested {
                     interrupted = true;
+                    // unblocks a provider parked in its ask callback; the rows stay Open
+                    for (_, reply) in waiting.drain(..) {
+                        let _ = reply.send(AskReply::Expired);
+                    }
                     if let Err(error) = lease.interrupt().await {
                         tracing::warn!(turn_id = %turn.id, error = %error, "failed to interrupt provider");
                     }
@@ -291,6 +317,7 @@ async fn drive(
                 // a stopping reply takes nothing more; `finish` returns the steers to the queue
                 if !interrupted {
                     deliver_steers(turn, thread, &mut **lease, &mut delivered).await?;
+                    settle_questions(&mut waiting).await?;
                 }
             }
         }
@@ -302,6 +329,27 @@ async fn drive(
     drop(events);
     drop(lease);
     Ok(end)
+}
+
+/// Hands each settled question's reply to the provider waiting on it. An answer the provider no
+/// longer waits for stays undelivered, so the next turn carries it.
+async fn settle_questions(
+    waiting: &mut Vec<(Ulid, oneshot::Sender<AskReply>)>,
+) -> laravel::Result<()> {
+    let mut still_open = Vec::with_capacity(waiting.len());
+    for (question_id, reply) in waiting.drain(..) {
+        match questions::settle(question_id).await? {
+            None => still_open.push((question_id, reply)),
+            Some(settled) => {
+                let answered = matches!(settled, AskReply::Answered(_));
+                if reply.send(settled).is_ok() && answered {
+                    questions::mark_delivered(question_id).await?;
+                }
+            }
+        }
+    }
+    *waiting = still_open;
+    Ok(())
 }
 
 /// Writes the queued messages marked for this turn into the running provider, oldest first.
