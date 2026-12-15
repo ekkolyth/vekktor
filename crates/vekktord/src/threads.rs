@@ -17,6 +17,7 @@ use crate::models::{
     self, Attachment, Message, Project, Question, QuestionStatus, QueuedMessage, Role, SetupStatus,
     Task, TaskStatus, Thread, ToolEvent, Turn, TurnStatus, Worktree,
 };
+use crate::queued::is_edit_held;
 use crate::worktrees::{self, REPOSITORY_NOT_READY, stored_precision};
 
 /// Matches EkkoOS `MAX_CONTENT_LENGTH`, which counts UTF-16 units (JS `.length`).
@@ -411,6 +412,15 @@ async fn finish(turn: Turn, end: TurnEnd, writer_id: Option<&str>) -> laravel::R
             }
             .dispatch()
             .await?;
+            // a steer the reply never took waits in the queue for the next turn
+            let undelivered = QueuedMessage::query()
+                .filter(QueuedMessage::turn_id.eq(Some(turn.id)))
+                .get()
+                .await?;
+            for mut queued in undelivered {
+                update!(queued { turn_id: None }).await?;
+                changes::record(Entity::QueuedMessage((&queued).into())).await?;
+            }
 
             if let Some(message_id) = turn.assistant_message_id
                 && let Some(mut assistant) = Message::find(message_id).await?
@@ -474,12 +484,16 @@ pub async fn promote_queued(thread_id: Ulid, stopped: bool) -> laravel::Result<b
     Box::pin(db::transaction_with_attempts(
         WRITE_ATTEMPTS,
         async move |_tx| {
-            let queue = QueuedMessage::query()
+            let now = now();
+            let queue: Vec<QueuedMessage> = QueuedMessage::query()
                 .filter(QueuedMessage::thread_id.eq(thread_id))
                 .order_by(QueuedMessage::created_at.asc())
                 .order_by(QueuedMessage::id.asc())
                 .get()
-                .await?;
+                .await?
+                .into_iter()
+                .filter(|queued| queued.turn_id.is_none() && !is_edit_held(queued, now))
+                .collect();
             let next = queue
                 .iter()
                 .find(|queued| queued.send_now_requested)

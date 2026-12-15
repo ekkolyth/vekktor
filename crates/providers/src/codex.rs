@@ -252,6 +252,10 @@ impl Session for CodexSession {
         .boxed()
     }
 
+    fn steer(&mut self, _prompt: Prompt) -> BoxFuture<'_, anyhow::Result<()>> {
+        async { Err(anyhow::anyhow!("steer is not supported")) }.boxed()
+    }
+
     fn close(self: Box<Self>) -> BoxFuture<'static, ()> {
         // the running turn's stream sees app-server exit and shuts its client down
         process::kill_group(

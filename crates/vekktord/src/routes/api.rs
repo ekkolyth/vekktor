@@ -33,6 +33,9 @@ pub fn routes(route: &mut Router) {
         route.patch("/queued/{queued}", queued::update);
         route.delete("/queued/{queued}", queued::destroy);
         route.post("/queued/{queued}/send-now", queued::send_now);
+        route.post("/queued/{queued}/steer", queued::steer);
+        route.post("/queued/{queued}/edit", queued::start_edit);
+        route.post("/queued/{queued}/edit/cancel", queued::cancel_edit);
         route.post("/threads/{thread}/pr-links", pr_links::store);
         route.delete("/pr-links/{pr_link}", pr_links::destroy);
         route.post("/secrets/{secret}/answer", secrets::answer);

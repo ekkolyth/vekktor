@@ -16,6 +16,10 @@ enum Script {
         before: Vec<ProviderEvent>,
         after: Vec<ProviderEvent>,
     },
+    UntilSteer {
+        before: Vec<ProviderEvent>,
+        after: Vec<ProviderEvent>,
+    },
     FromPrompt(Box<dyn FnOnce(&Prompt) -> Vec<ProviderEvent> + Send>),
 }
 
@@ -26,6 +30,7 @@ struct State {
     retire: bool,
     process_group_id: Option<ProcessIdentity>,
     sends: Vec<Prompt>,
+    steers: Vec<Prompt>,
     opened: Vec<SessionConfig>,
     interrupts: usize,
     closed: usize,
@@ -59,6 +64,18 @@ impl FakeProvider {
         self.state()
             .scripts
             .push_back(Script::UntilInterrupt { before, after });
+    }
+
+    /// Emits `before`, holds the stream open until `steer()`, then emits `after`.
+    pub fn script_until_steer(&self, before: Vec<ProviderEvent>, after: Vec<ProviderEvent>) {
+        self.state()
+            .scripts
+            .push_back(Script::UntilSteer { before, after });
+    }
+
+    /// The prompts written into a running turn, oldest first.
+    pub fn steers(&self) -> Vec<Prompt> {
+        self.state().steers.clone()
     }
 
     /// The events of the next `send`, built from its prompt, for events that carry ids the
@@ -117,6 +134,7 @@ impl Provider for FakeProvider {
                     state: Arc::clone(&self.state),
                     reusable: true,
                     interrupt: None,
+                    steer: None,
                 }) as Box<dyn Session>)
             }
         };
@@ -129,6 +147,8 @@ struct FakeSession {
     reusable: bool,
     /// fired by `interrupt()` for the stream a `script_until_interrupt` script opened
     interrupt: Option<Arc<Notify>>,
+    /// fired by `steer()` for the stream a `script_until_steer` script opened
+    steer: Option<Arc<Notify>>,
 }
 
 impl FakeSession {
@@ -153,6 +173,16 @@ impl Session for FakeSession {
         let events = match script {
             None => stream::iter([ProviderEvent::Completed]).boxed(),
             Some(Script::Events(events)) => stream::iter(events).boxed(),
+            Some(Script::UntilSteer { before, after }) => {
+                let notify = Arc::new(Notify::new());
+                self.steer = Some(Arc::clone(&notify));
+                let held = stream::once(async move {
+                    notify.notified().await;
+                    stream::iter(after)
+                })
+                .flatten();
+                stream::iter(before).chain(held).boxed()
+            }
             Some(Script::FromPrompt(events)) => stream::iter(events(&prompt)).boxed(),
             Some(Script::UntilInterrupt { before, after }) => {
                 let notify = Arc::new(Notify::new());
@@ -171,6 +201,14 @@ impl Session for FakeSession {
     fn interrupt(&mut self) -> BoxFuture<'_, anyhow::Result<()>> {
         self.state().interrupts += 1;
         if let Some(notify) = &self.interrupt {
+            notify.notify_one();
+        }
+        future::ready(Ok(())).boxed()
+    }
+
+    fn steer(&mut self, prompt: Prompt) -> BoxFuture<'_, anyhow::Result<()>> {
+        self.state().steers.push(prompt);
+        if let Some(notify) = &self.steer {
             notify.notify_one();
         }
         future::ready(Ok(())).boxed()

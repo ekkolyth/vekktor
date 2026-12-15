@@ -141,6 +141,15 @@ command_only_route!(RemoveQueued, queued_id: QueuedMessageId, DELETE, |id| {
 command_only_route!(SendQueuedNow, queued_id: QueuedMessageId, POST, |id| {
     format!("/queued/{}/send-now", id.0)
 });
+command_only_route!(SteerQueued, queued_id: QueuedMessageId, POST, |id| {
+    format!("/queued/{}/steer", id.0)
+});
+command_only_route!(StartEditQueued, queued_id: QueuedMessageId, POST, |id| {
+    format!("/queued/{}/edit", id.0)
+});
+command_only_route!(CancelEditQueued, queued_id: QueuedMessageId, POST, |id| {
+    format!("/queued/{}/edit/cancel", id.0)
+});
 command_only_route!(DeleteProject, project_id: ProjectId, DELETE, |id| format!(
     "/projects/{}",
     id.0
@@ -654,6 +663,27 @@ mod tests {
         );
         check(
             "command-only.json",
+            &SteerQueued {
+                queued_id: protocol::QueuedMessageId(id),
+                body: only(),
+            },
+        );
+        check(
+            "command-only.json",
+            &StartEditQueued {
+                queued_id: protocol::QueuedMessageId(id),
+                body: only(),
+            },
+        );
+        check(
+            "command-only.json",
+            &CancelEditQueued {
+                queued_id: protocol::QueuedMessageId(id),
+                body: only(),
+            },
+        );
+        check(
+            "command-only.json",
             &DeleteProject {
                 project_id: protocol::ProjectId(id),
                 body: only(),
@@ -754,6 +784,27 @@ mod tests {
             format!("/projects/{}", ulid::Ulid::nil())
         );
         assert_eq!(<DeleteProject as Command>::METHOD, Method::DELETE);
+    }
+
+    #[test]
+    fn queued_steer_and_edit_paths() {
+        let queued_id = protocol::QueuedMessageId(ulid::Ulid::nil());
+        let id = ulid::Ulid::nil();
+        assert_eq!(
+            SteerQueued::new(queued_id).path(),
+            format!("/queued/{id}/steer")
+        );
+        assert_eq!(
+            StartEditQueued::new(queued_id).path(),
+            format!("/queued/{id}/edit")
+        );
+        assert_eq!(
+            CancelEditQueued::new(queued_id).path(),
+            format!("/queued/{id}/edit/cancel")
+        );
+        assert_eq!(<SteerQueued as Command>::METHOD, Method::POST);
+        assert_eq!(<StartEditQueued as Command>::METHOD, Method::POST);
+        assert_eq!(<CancelEditQueued as Command>::METHOD, Method::POST);
     }
 
     #[test]

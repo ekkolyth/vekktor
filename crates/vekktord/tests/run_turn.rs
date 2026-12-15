@@ -3,7 +3,7 @@ mod support;
 use std::sync::Arc;
 
 use app::jobs::RunTurn;
-use app::models::{Message, Thread, ToolEvent, Turn, TurnStatus};
+use app::models::{Message, QueuedMessage, Role, Thread, ToolEvent, Turn, TurnStatus};
 use app::providers_runtime::ProviderFactory;
 use app::turn_writer::Coalescer;
 use codex_app_server::generated::servernotification::ServerNotification;
@@ -374,6 +374,52 @@ async fn a_finished_setup_dispatches_its_waiting_turns(_app: Application) -> lar
     app::worktrees::mark(seeded.worktree.id, app::models::SetupStatus::Ready, None).await?;
 
     queue.assert_pushed_where::<RunTurn>(|job| job.turn_id.0 == turn.id);
+    Ok(())
+}
+
+#[laravel::test(app = support::in_temp_home)]
+async fn a_steered_message_reaches_the_running_turn(app: Application) -> laravel::Result<()> {
+    let _queue = queue::fake();
+    let fake = FakeProvider::new(protocol::Provider::Claude);
+    fake.script_until_steer(
+        vec![ProviderEvent::Text("working".into())],
+        vec![ProviderEvent::Completed],
+    );
+    with_fake(&app, &fake);
+    let (thread, turn) = pending_chat("go").await?;
+    let queued = laravel::model::create!(QueuedMessage {
+        thread_id: thread.id,
+        content: "also this",
+        model: thread.model.as_str(),
+        send_now_requested: false,
+        created_at: laravel::now().timestamp(),
+    })
+    .await?;
+    let (id, queued_id) = (turn.id, queued.id);
+    let steer = laravel::task::spawn(async move {
+        until_reply_reads(id, "working").await?;
+        let mut queued = QueuedMessage::find(queued_id).await?.unwrap();
+        laravel::model::update!(queued { turn_id: Some(id) }).await?;
+        Ok::<_, laravel::Error>(())
+    });
+
+    app.job(RunTurn {
+        turn_id: TurnId(id),
+    })
+    .await
+    .assert_succeeded();
+    steer.await??;
+
+    assert_eq!(fake.steers()[0].text, "also this");
+    assert!(QueuedMessage::find(queued_id).await?.is_none());
+    assert!(
+        Message::query()
+            .filter(Message::content.eq("also this") & Message::role.eq(Role::User))
+            .first()
+            .await?
+            .is_some()
+    );
+    assert_eq!(Turn::find(id).await?.unwrap().status, TurnStatus::Completed);
     Ok(())
 }
 

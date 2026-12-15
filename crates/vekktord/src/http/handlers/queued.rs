@@ -23,3 +23,21 @@ pub async fn send_now(Params(id): Params<Ulid>, request: Request) -> laravel::Re
     queued::send_now(QueuedMessageId(id), input.command_id).await?;
     Ok(NoContent)
 }
+
+pub async fn steer(Params(id): Params<Ulid>, request: Request) -> laravel::Result<NoContent> {
+    let input: CommandOnly = input::body(&request)?;
+    queued::steer(QueuedMessageId(id), input.command_id).await?;
+    Ok(NoContent)
+}
+
+pub async fn start_edit(Params(id): Params<Ulid>, request: Request) -> laravel::Result<NoContent> {
+    let input: CommandOnly = input::body(&request)?;
+    queued::start_edit(QueuedMessageId(id), input.command_id).await?;
+    Ok(NoContent)
+}
+
+pub async fn cancel_edit(Params(id): Params<Ulid>, request: Request) -> laravel::Result<NoContent> {
+    let input: CommandOnly = input::body(&request)?;
+    queued::cancel_edit(QueuedMessageId(id), input.command_id).await?;
+    Ok(NoContent)
+}

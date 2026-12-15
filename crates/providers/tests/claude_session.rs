@@ -476,3 +476,40 @@ async fn a_sandbox_that_fails_at_spawn_fails_the_turn() {
         "{events:?}"
     );
 }
+
+/// The user frames the stub has recorded, once `count` have arrived.
+async fn wait_for_user_frames(path: &Path, count: usize) -> Vec<serde_json::Value> {
+    for _ in 0..250 {
+        let frames: Vec<serde_json::Value> = std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .filter(|frame: &serde_json::Value| frame["type"] == "user")
+            .collect();
+        if frames.len() >= count {
+            return frames;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the stub never received {count} user frames");
+}
+
+#[tokio::test]
+async fn a_steer_writes_another_user_message_mid_turn() {
+    let report = tempfile::NamedTempFile::new().unwrap();
+    let mut session = provider(Duration::from_secs(900))
+        .open(config(files(
+            &format!("{DIR}/turn.jsonl"),
+            &format!("{DIR}/interrupt.jsonl"),
+            report.path(),
+            &["--hang"],
+        )))
+        .await
+        .unwrap();
+    let _events = session.send(prompt("first")).await.unwrap();
+    session.steer(prompt("second")).await.unwrap();
+    let users = wait_for_user_frames(report.path(), 2).await;
+    assert_eq!(users[0]["message"]["content"], "first");
+    assert_eq!(users[1]["message"]["content"], "second");
+    session.close().await;
+}

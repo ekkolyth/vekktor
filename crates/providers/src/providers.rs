@@ -111,6 +111,8 @@ pub trait Session: Send {
         prompt: Prompt,
     ) -> BoxFuture<'_, anyhow::Result<BoxStream<'static, ProviderEvent>>>;
     fn interrupt(&mut self) -> BoxFuture<'_, anyhow::Result<()>>;
+    /// writes `prompt` into the running turn as another user message
+    fn steer(&mut self, prompt: Prompt) -> BoxFuture<'_, anyhow::Result<()>>;
     fn close(self: Box<Self>) -> BoxFuture<'static, ()>;
     /// false after a stall, an exit, an oversized frame or an interrupt that stopped the lineage
     fn is_reusable(&self) -> bool;

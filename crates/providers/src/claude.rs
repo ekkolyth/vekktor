@@ -12,7 +12,8 @@ use crate::{
     skills::{self, CLAUDE_ROOT},
 };
 use claude_agent_sdk::{
-    Error, HookEvent, HookMatcher, Message, Options, PermissionMode, Query, hooks::HookCallback,
+    Error, HookEvent, HookMatcher, Message, Options, PermissionMode, Query, UserMessage,
+    hooks::HookCallback,
 };
 use futures::{
     FutureExt as _, StreamExt as _,
@@ -205,6 +206,22 @@ impl ClaudeSession {
         })
     }
 
+    /// The skills scan reads the disk, so it runs off the async threads.
+    async fn build_user_message(
+        &self,
+        prompt: Prompt,
+        context: String,
+    ) -> Result<Result<UserMessage, &'static str>, tokio::task::JoinError> {
+        let skills_root = self.skills_root.clone();
+        tokio::task::spawn_blocking(move || {
+            let skills = skills_root
+                .map(|root| skills::scan(&root))
+                .unwrap_or_default();
+            prompt::user_message(&prompt, &skills, &context)
+        })
+        .await
+    }
+
     fn failed_stream(&self, message: String) -> BoxStream<'static, ProviderEvent> {
         stream::iter([ProviderEvent::Failed(message)]).boxed()
     }
@@ -219,20 +236,13 @@ impl Session for ClaudeSession {
             let Some(query) = &self.query else {
                 return Ok(self.failed_stream(stderr_tail_or(&self.stderr, AGENT_EXITED)));
             };
-            let skills_root = self.skills_root.clone();
             let context = prompt
                 .checklist
                 .as_ref()
                 .map(|turn| checklist_context(&turn.state))
                 .unwrap_or_default();
             let checklist_turn = prompt.checklist.clone();
-            let built = tokio::task::spawn_blocking(move || {
-                let skills = skills_root
-                    .map(|root| skills::scan(&root))
-                    .unwrap_or_default();
-                prompt::user_message(&prompt, &skills, &context)
-            })
-            .await?;
+            let built = self.build_user_message(prompt, context).await?;
             let message = match built {
                 Ok(message) => message,
                 Err(failure) => return Ok(self.failed_stream(failure.to_owned())),
@@ -302,6 +312,20 @@ impl Session for ClaudeSession {
                 Some(query) => Ok(query.interrupt().await?),
                 None => Ok(()),
             }
+        }
+        .boxed()
+    }
+
+    fn steer(&mut self, prompt: Prompt) -> BoxFuture<'_, anyhow::Result<()>> {
+        async move {
+            let Some(query) = &self.query else {
+                anyhow::bail!("the agent has exited");
+            };
+            let message = self
+                .build_user_message(prompt, String::new())
+                .await?
+                .map_err(anyhow::Error::msg)?;
+            Ok(query.send(message).await?)
         }
         .boxed()
     }

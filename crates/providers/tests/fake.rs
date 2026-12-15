@@ -75,3 +75,30 @@ async fn the_fake_holds_until_interrupted_records_and_can_refuse() {
         "sandbox refused"
     );
 }
+
+#[tokio::test]
+async fn a_steer_is_recorded_and_releases_an_until_steer_script() {
+    let fake = FakeProvider::new(protocol::Provider::Claude);
+    fake.script_until_steer(
+        vec![ProviderEvent::Text("a".into())],
+        vec![ProviderEvent::Completed],
+    );
+    let mut session = fake.open(config("b1")).await.unwrap();
+    let mut events = session.send(Prompt::default()).await.unwrap();
+    assert_eq!(events.next().await, Some(ProviderEvent::Text("a".into())));
+    session
+        .steer(Prompt {
+            text: "more".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(events.next().await, Some(ProviderEvent::Completed));
+    assert_eq!(
+        fake.steers()
+            .iter()
+            .map(|prompt| prompt.text.as_str())
+            .collect::<Vec<_>>(),
+        ["more"]
+    );
+}

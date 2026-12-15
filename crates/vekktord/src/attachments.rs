@@ -280,6 +280,11 @@ pub async fn prompt_parts(
         .order_by(Attachment::id.asc())
         .get()
         .await?;
+    Ok(prompt_parts_of(&attachments))
+}
+
+/// `prompt_parts` for attachments already loaded, such as a queued message's.
+pub fn prompt_parts_of(attachments: &[Attachment]) -> (String, Vec<PathBuf>, Vec<PathBuf>) {
     let files: Vec<(String, PathBuf)> = attachments
         .iter()
         .map(|attachment| {
@@ -295,5 +300,5 @@ pub async fn prompt_parts(
         .map(|attachment| PathBuf::from(&attachment.storage_path))
         .collect();
     let paths = files.iter().map(|(_, path)| path.clone()).collect();
-    Ok((attachment_text(&files), images, paths))
+    (attachment_text(&files), images, paths)
 }

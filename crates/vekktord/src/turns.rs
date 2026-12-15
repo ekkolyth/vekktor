@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -7,9 +8,9 @@ use laravel::db::{self, Json};
 use laravel::model::{create, update};
 use laravel::str::Ulid;
 use laravel::time::SignedDuration;
-use protocol::{Entity, ThreadId, TurnId};
+use protocol::{Entity, EntityKind, ThreadId, TurnId};
 use providers::checklist::instructions::checklist_instructions;
-use providers::{ChecklistTurn, McpConfig, ProcessIdentity, Prompt, SessionConfig};
+use providers::{ChecklistTurn, McpConfig, ProcessIdentity, Prompt, Session, SessionConfig};
 
 use crate::attachments;
 use crate::changes;
@@ -18,8 +19,8 @@ use crate::commands::WRITE_ATTEMPTS;
 use crate::git;
 use crate::jobs::{GenerateTitle, RunTurn, dispatch_held_turns};
 use crate::models::{
-    ChecklistRow, Message, Provider, ProviderTask, ProviderTaskKind, ProviderTaskStatus, Role,
-    SetupStatus, Thread, Turn, TurnStatus, Worktree,
+    Attachment, ChecklistRow, Message, Provider, ProviderTask, ProviderTaskKind,
+    ProviderTaskStatus, QueuedMessage, Role, SetupStatus, Thread, Turn, TurnStatus, Worktree,
 };
 use crate::providers_runtime::ProviderFactory;
 use crate::secrets;
@@ -265,6 +266,7 @@ async fn drive(
     let mut coalescer = Coalescer::new(SignedDuration::from_millis(WRITE_INTERVAL_MS));
     let mut interrupt_checks = tokio::time::interval(INTERRUPT_CHECK);
     let mut interrupted = false;
+    let mut delivered: HashSet<Ulid> = HashSet::new();
     let end = loop {
         laravel::task::select! {
             event = events.next() => {
@@ -285,6 +287,7 @@ async fn drive(
                         tracing::warn!(turn_id = %turn.id, error = %error, "failed to interrupt provider");
                     }
                 }
+                deliver_steers(turn, thread, &mut **lease, &mut delivered).await?;
             }
         }
         if coalescer.due(laravel::now().timestamp()) {
@@ -295,6 +298,91 @@ async fn drive(
     drop(events);
     drop(lease);
     Ok(end)
+}
+
+/// Writes the queued messages marked for this turn into the running provider, oldest first.
+/// A delivered one becomes a user message; one the provider refuses goes back to the queue.
+async fn deliver_steers(
+    turn: &Turn,
+    thread: &Thread,
+    session: &mut dyn Session,
+    delivered: &mut HashSet<Ulid>,
+) -> laravel::Result<()> {
+    let steered = QueuedMessage::query()
+        .filter(QueuedMessage::thread_id.eq(thread.id) & QueuedMessage::turn_id.eq(Some(turn.id)))
+        .order_by(QueuedMessage::created_at.asc())
+        .order_by(QueuedMessage::id.asc())
+        .get()
+        .await?;
+    for queued in steered {
+        if !delivered.insert(queued.id) {
+            continue;
+        }
+        let attachments = Attachment::query()
+            .filter(Attachment::queued_message_id.eq(queued.id))
+            .order_by(Attachment::created_at.asc())
+            .order_by(Attachment::id.asc())
+            .get()
+            .await?;
+        let (attachment_text, images, files) = attachments::prompt_parts_of(&attachments);
+        let prompt = Prompt {
+            text: queued.content.clone(),
+            attachment_text,
+            images,
+            files,
+            checklist: None,
+        };
+        match session.steer(prompt).await {
+            Ok(()) => record_delivery(thread.id, queued, &attachments).await?,
+            Err(error) => {
+                tracing::warn!(turn_id = %turn.id, error = %error, "failed to steer provider");
+                release_steer(queued).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn record_delivery(
+    thread_id: Ulid,
+    queued: QueuedMessage,
+    attachments: &[Attachment],
+) -> laravel::Result<()> {
+    db::transaction_with_attempts(WRITE_ATTEMPTS, async |_tx| {
+        let now = stored_precision(laravel::now().timestamp());
+        let message = create!(Message {
+            thread_id,
+            role: Role::User,
+            content: queued.content.as_str(),
+            streaming: false,
+            events_truncated: false,
+            created_at: now,
+        })
+        .await?;
+        changes::record(Entity::Message((&message).into())).await?;
+        for attachment in attachments {
+            let mut attachment = attachment.clone();
+            attachments::claim(&mut attachment, Some(message.id), None).await?;
+        }
+        let queued_id = queued.id.to_string();
+        queued.clone().delete().await?;
+        changes::record_delete(EntityKind::QueuedMessage, &queued_id).await?;
+        let mut thread = Thread::find_or_fail(thread_id).await?;
+        update!(thread {
+            archived_at: None,
+            last_message_at: now,
+        })
+        .await?;
+        changes::record(Entity::Thread((&thread).into())).await?;
+        Ok(())
+    })
+    .await
+}
+
+async fn release_steer(mut queued: QueuedMessage) -> laravel::Result<()> {
+    update!(queued { turn_id: None }).await?;
+    changes::record(Entity::QueuedMessage((&queued).into())).await?;
+    Ok(())
 }
 
 async fn session_config(
