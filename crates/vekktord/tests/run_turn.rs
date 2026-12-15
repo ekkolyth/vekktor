@@ -106,6 +106,29 @@ async fn pending_chat(content: &str) -> laravel::Result<(Thread, Turn)> {
     Ok((thread, turn))
 }
 
+/// A value the turn received, as an answered secret leaves it.
+async fn seed_secret(thread: &Thread, turn: &Turn) -> laravel::Result<()> {
+    store_token(thread.id, turn.id).await
+}
+
+async fn store_token(
+    thread_id: laravel::str::Ulid,
+    turn_id: laravel::str::Ulid,
+) -> laravel::Result<()> {
+    app::secrets::store_values(
+        thread_id,
+        laravel::str::Ulid::new(),
+        Some(turn_id),
+        &std::collections::BTreeMap::from([("TOKEN".to_owned(), "ghp_live_value".to_owned())]),
+    )
+    .await
+}
+
+async fn assert_no_secret_values() -> laravel::Result<()> {
+    assert_eq!(app::models::SecretValue::query().count().await?, 0);
+    Ok(())
+}
+
 fn with_fake(app: &Application, fake: &Arc<FakeProvider>) {
     app.swap(ProviderFactory::new(fake.clone(), fake.clone()));
 }
@@ -849,12 +872,7 @@ async fn secret_values_never_reach_stored_output(app: Application) -> laravel::R
         provider: app::models::Provider::Codex
     })
     .await?;
-    let vault = app::secrets::Vault::new(laravel::config().app.base_path.clone());
-    vault.write(
-        thread.id,
-        laravel::str::Ulid::new(),
-        &std::collections::BTreeMap::from([("TOKEN".to_owned(), "ghp_live_value".to_owned())]),
-    )?;
+    seed_secret(&thread, &turn).await?;
     let fake = FakeProvider::new(Provider::Claude);
     let plan = plan("use ghp_live_value");
     fake.script_from(move |prompt| {
@@ -922,6 +940,7 @@ async fn secret_values_never_reach_stored_output(app: Application) -> laravel::R
                 .contains("ghp_live_value")
         );
     }
+    assert_no_secret_values().await?;
     Ok(())
 }
 
@@ -929,12 +948,7 @@ async fn secret_values_never_reach_stored_output(app: Application) -> laravel::R
 async fn capped_tool_output_keeps_no_fragment_of_a_value(app: Application) -> laravel::Result<()> {
     let _queue = queue::fake();
     let (thread, turn) = pending_chat("use the token").await?;
-    let vault = app::secrets::Vault::new(laravel::config().app.base_path.clone());
-    vault.write(
-        thread.id,
-        laravel::str::Ulid::new(),
-        &std::collections::BTreeMap::from([("TOKEN".to_owned(), "ghp_live_value".to_owned())]),
-    )?;
+    seed_secret(&thread, &turn).await?;
     // over the output cap, so the middle cut lands inside some copy of the value
     let output = "ghp_live_value ".repeat(3000);
     let fake = scripted(vec![
@@ -972,6 +986,7 @@ async fn capped_tool_output_keeps_no_fragment_of_a_value(app: Application) -> la
             .all(|word| "[redacted]".contains(word)),
         "nothing but redactions, possibly cut, on either side of the cut"
     );
+    assert_no_secret_values().await?;
     Ok(())
 }
 
@@ -1003,25 +1018,38 @@ fn checklist_events(prompt: &providers::Prompt, plan: &ServerNotification) -> Ve
         .collect()
 }
 
-/// Holds the scripted stream open after `before` until the turn is interrupted, running
-/// `between` against the thread first, then plays `after`.
-async fn run_with_vault_change(
+/// Holds the scripted stream open after `before` until a message is steered into the turn,
+/// running `between` first, then plays `after`.
+async fn run_with_vault_change<Fut>(
     app: &Application,
+    thread: &Thread,
     turn_id: laravel::str::Ulid,
     before: Vec<ProviderEvent>,
     after: Vec<ProviderEvent>,
-    between: impl FnOnce() -> laravel::Result<()> + Send + 'static,
-) -> laravel::Result<()> {
+    between: impl FnOnce() -> Fut + Send + 'static,
+) -> laravel::Result<()>
+where
+    Fut: std::future::Future<Output = laravel::Result<()>> + Send + 'static,
+{
     let fake = FakeProvider::new(Provider::Claude);
-    fake.script_until_interrupt(before, after);
+    fake.script_until_steer(before, after);
     with_fake(app, &fake);
+    let queued = laravel::model::create!(QueuedMessage {
+        thread_id: thread.id,
+        content: "carry on",
+        model: thread.model.as_str(),
+        send_now_requested: false,
+        created_at: laravel::now().timestamp(),
+    })
+    .await?;
+    let queued_id = queued.id;
     let change = laravel::task::spawn(async move {
         // `before` is flushed on its own before the vault changes
         until_reply_reads(turn_id, "working").await?;
-        between()?;
-        let mut turn = Turn::find(turn_id).await?.unwrap();
-        laravel::model::update!(turn {
-            interrupt_requested: true
+        between().await?;
+        let mut queued = QueuedMessage::find(queued_id).await?.unwrap();
+        laravel::model::update!(queued {
+            turn_id: Some(turn_id)
         })
         .await?;
         Ok::<_, laravel::Error>(())
@@ -1073,26 +1101,22 @@ async fn reply_of(turn_id: laravel::str::Ulid) -> laravel::Result<Message> {
 }
 
 #[laravel::test(app = support::in_temp_home)]
-async fn a_value_revoked_mid_turn_stays_redacted(app: Application) -> laravel::Result<()> {
+async fn a_value_deleted_mid_turn_stays_redacted(app: Application) -> laravel::Result<()> {
     let _queue = queue::fake();
     let (thread, turn) = pending_chat("use the token").await?;
-    let vault = app::secrets::Vault::new(laravel::config().app.base_path.clone());
-    vault.write(
-        thread.id,
-        laravel::str::Ulid::new(),
-        &std::collections::BTreeMap::from([("TOKEN".to_owned(), "ghp_live_value".to_owned())]),
-    )?;
-    let thread_id = thread.id;
+    seed_secret(&thread, &turn).await?;
+    let turn_id = turn.id;
 
     run_with_vault_change(
         &app,
+        &thread,
         turn.id,
         vec![ProviderEvent::Text("working".into())],
         vec![
             ProviderEvent::Text("it is ghp_live_value".into()),
             ProviderEvent::Completed,
         ],
-        move || Ok(vault.revoke(thread_id)?),
+        move || app::secrets::delete_for_turn(turn_id),
     )
     .await?;
 
@@ -1113,30 +1137,21 @@ async fn a_value_answered_mid_turn_is_redacted_from_later_writes(
 ) -> laravel::Result<()> {
     let _queue = queue::fake();
     let (thread, turn) = pending_chat("use the token").await?;
-    let vault = app::secrets::Vault::new(laravel::config().app.base_path.clone());
-    let thread_id = thread.id;
+    let (thread_id, turn_id) = (thread.id, turn.id);
 
     run_with_vault_change(
         &app,
+        &thread,
         turn.id,
         vec![ProviderEvent::Text("working".into())],
         vec![
             ProviderEvent::Text("it is ghp_live_value".into()),
             ProviderEvent::Completed,
         ],
-        move || {
-            vault.write(
-                thread_id,
-                laravel::str::Ulid::new(),
-                &std::collections::BTreeMap::from([(
-                    "TOKEN".to_owned(),
-                    "ghp_live_value".to_owned(),
-                )]),
-            )?;
-            Ok(())
-        },
+        move || store_token(thread_id, turn_id),
     )
     .await?;
+    assert_no_secret_values().await?;
 
     let contents: Vec<String> = support::changes("message")
         .await
@@ -1160,12 +1175,7 @@ async fn a_failed_turn_keeps_secret_values_out_of_its_error(
 ) -> laravel::Result<()> {
     let _queue = queue::fake();
     let (thread, turn) = pending_chat("use the token").await?;
-    let vault = app::secrets::Vault::new(laravel::config().app.base_path.clone());
-    vault.write(
-        thread.id,
-        laravel::str::Ulid::new(),
-        &std::collections::BTreeMap::from([("TOKEN".to_owned(), "ghp_live_value".to_owned())]),
-    )?;
+    seed_secret(&thread, &turn).await?;
     let fake = scripted(vec![ProviderEvent::Failed(
         "auth failed for ghp_live_value".into(),
     )]);
@@ -1179,6 +1189,7 @@ async fn a_failed_turn_keeps_secret_values_out_of_its_error(
 
     let turn = Turn::find(turn.id).await?.unwrap();
     assert_eq!(turn.error.as_deref(), Some("auth failed for [redacted]"));
+    assert_no_secret_values().await?;
     Ok(())
 }
 
@@ -1188,65 +1199,82 @@ async fn a_value_answered_after_the_last_write_stays_out_of_the_error(
 ) -> laravel::Result<()> {
     let _queue = queue::fake();
     let (thread, turn) = pending_chat("use the token").await?;
-    let vault = app::secrets::Vault::new(laravel::config().app.base_path.clone());
-    let thread_id = thread.id;
-    let fake = FakeProvider::new(Provider::Claude);
-    // answered once the writer exists, and nothing is written before the turn fails
-    fake.script_from(move |_| {
-        vault
-            .write(
-                thread_id,
-                laravel::str::Ulid::new(),
-                &std::collections::BTreeMap::from([(
-                    "TOKEN".to_owned(),
-                    "ghp_live_value".to_owned(),
-                )]),
-            )
-            .unwrap();
+    let (thread_id, turn_id) = (thread.id, turn.id);
+
+    // answered once the first write has landed, and nothing is written before the turn fails
+    run_with_vault_change(
+        &app,
+        &thread,
+        turn.id,
+        vec![ProviderEvent::Text("working".into())],
         vec![ProviderEvent::Failed(
             "auth failed for ghp_live_value".into(),
-        )]
-    });
-    with_fake(&app, &fake);
-
-    app.job(RunTurn {
-        turn_id: TurnId(turn.id),
-    })
-    .await
-    .assert_succeeded();
+        )],
+        move || store_token(thread_id, turn_id),
+    )
+    .await?;
 
     let turn = Turn::find(turn.id).await?.unwrap();
     assert_eq!(turn.error.as_deref(), Some("auth failed for [redacted]"));
+    assert_no_secret_values().await?;
     Ok(())
 }
 
 #[laravel::test(app = support::in_temp_home)]
-async fn a_failed_last_write_fails_the_turn(app: Application) -> laravel::Result<()> {
+async fn redaction_covers_events_recorded_late_in_the_turn(
+    app: Application,
+) -> laravel::Result<()> {
     let _queue = queue::fake();
-    let (thread, turn) = pending_chat("hello").await?;
-    let folder = laravel::config()
-        .app
-        .base_path
-        .join("secrets")
-        .join(thread.id.to_string());
-    let fake = FakeProvider::new(Provider::Claude);
-    // a field that can't be read fails the write that reloads the vault
-    fake.script_from(move |_| {
-        std::fs::create_dir_all(folder.join("request").join("TOKEN")).unwrap();
-        vec![ProviderEvent::Text("done".into()), ProviderEvent::Completed]
-    });
-    with_fake(&app, &fake);
+    let (thread, turn) = pending_chat("use the token").await?;
+    seed_secret(&thread, &turn).await?;
+    let turn_id = turn.id;
 
-    app.job(RunTurn {
-        turn_id: TurnId(turn.id),
-    })
-    .await
-    .assert_succeeded();
+    // the row is gone mid-turn, and the value is still echoed afterwards
+    run_with_vault_change(
+        &app,
+        &thread,
+        turn.id,
+        vec![ProviderEvent::Text("working".into())],
+        vec![
+            ProviderEvent::Text("token ghp_live_value".into()),
+            ProviderEvent::ToolStarted(ToolStart {
+                tool_id: "t".into(),
+                name: "Bash".into(),
+                preview: None,
+                task_native_id: None,
+            }),
+            ProviderEvent::ToolCompleted {
+                tool_id: "t".into(),
+                output: Some("ghp_live_value".into()),
+            },
+            ProviderEvent::Failed("auth failed for ghp_live_value".into()),
+        ],
+        move || app::secrets::delete_for_turn(turn_id),
+    )
+    .await?;
 
-    let turn = Turn::find(turn.id).await?.unwrap();
+    let reply = reply_of(turn.id).await?;
+    assert_eq!(reply.content, "token [redacted]");
+    let tool = ToolEvent::query()
+        .filter(ToolEvent::message_id.eq(reply.id))
+        .first()
+        .await?
+        .unwrap();
+    assert_eq!(tool.output.as_deref(), Some("[redacted]"));
     assert_eq!(
-        (turn.status, turn.error.as_deref()),
-        (TurnStatus::Failed, Some("Failed to run provider."))
+        Turn::find(turn.id).await?.unwrap().error.as_deref(),
+        Some("auth failed for [redacted]")
     );
+    for entity in ["message", "tool_event", "turn"] {
+        for (_, row) in support::changes(entity).await {
+            assert!(
+                !serde_json::to_string(&row)
+                    .unwrap()
+                    .contains("ghp_live_value"),
+                "{entity}"
+            );
+        }
+    }
+    assert_no_secret_values().await?;
     Ok(())
 }

@@ -7,6 +7,7 @@ use crate::changes;
 use crate::commands;
 use crate::errors::ApiError;
 use crate::models::{Attachment, Provider, QueuedMessage, Thread, TurnStatus};
+use crate::secrets;
 use crate::threads::{self, live_thread, parse_content, require_model};
 use crate::workflows::ReleaseEditHold;
 use crate::worktrees::stored_precision;
@@ -87,6 +88,7 @@ pub async fn remove(id: QueuedMessageId, command_id: CommandId) -> laravel::Resu
             changes::record_delete(EntityKind::Attachment, &attachment.id.to_string()).await?;
         }
         let queued_id = queued.id.to_string();
+        secrets::delete_queued(queued.id).await?;
         queued.delete().await?;
         changes::record_delete(EntityKind::QueuedMessage, &queued_id).await?;
         Ok(attachments)

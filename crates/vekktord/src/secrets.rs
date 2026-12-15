@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::io::{ErrorKind, Write as _};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use laravel::db::{self, Json};
 use laravel::model::{create, update};
@@ -12,8 +12,8 @@ use crate::changes;
 use crate::commands::{self, WRITE_ATTEMPTS};
 use crate::errors::ApiError;
 use crate::mcp::RequestSecretArgs;
-use crate::models::{Secret, SecretStatus, Thread};
-use crate::threads::{self, live_thread};
+use crate::models::{Secret, SecretStatus, SecretValue, Thread};
+use crate::threads::{self, Sent, live_thread};
 use crate::worktrees::stored_precision;
 
 const INVALID_REQUEST: &str = "That request isn't valid.";
@@ -29,6 +29,7 @@ pub(crate) const MAX_VALUE_BYTES: usize = 65_536;
 const KEY_FILE: &str = "secret-capability-key";
 const KEY_BYTES: usize = 32;
 const BLOCK_BYTES: usize = 64;
+const REFERENCE_SCHEME: &str = "vekktor://";
 
 /// RFC 2104 over SHA-256.
 pub fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
@@ -131,89 +132,241 @@ fn cannot_read(file: &Path) -> laravel::Error {
     ))
 }
 
-/// The daemon's vault, under the runner home the turn sandbox is built from.
-pub fn vault() -> Vault {
-    Vault::new(crate::git::runner_home())
+/// `vekktor://<owner id>/<field>`: what the agent gets in place of a value.
+pub fn reference(owner_id: Ulid, field: &str) -> String {
+    format!("{REFERENCE_SCHEME}{owner_id}/{field}")
 }
 
-/// The answered values, one file per field under `<home>/secrets/<thread>/<secret>/`, which the
-/// thread's sandbox may read.
-pub struct Vault {
-    home: PathBuf,
+/// `None` unless the scheme is `vekktor://`, the owner is a ULID and the field is
+/// `[A-Za-z0-9_]{1,32}`.
+pub fn parse_reference(reference: &str) -> Option<(Ulid, &str)> {
+    let (owner, field) = reference.strip_prefix(REFERENCE_SCHEME)?.split_once('/')?;
+    let field_ok = (1..=32).contains(&field.len())
+        && field
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
+    if !field_ok {
+        return None;
+    }
+    Some((owner.parse().ok()?, field))
 }
 
-impl Vault {
-    pub fn new(home: PathBuf) -> Self {
-        Self { home }
+/// Replaces the owner's rows, in the caller's transaction. `turn_id` is `Some` when the receiving
+/// turn already exists.
+pub async fn store_values(
+    thread_id: Ulid,
+    owner_id: Ulid,
+    turn_id: Option<Ulid>,
+    values: &BTreeMap<String, String>,
+) -> laravel::Result<()> {
+    SecretValue::query()
+        .filter(SecretValue::owner_id.eq(owner_id))
+        .delete()
+        .await?;
+    for (field, value) in values {
+        create!(SecretValue {
+            thread_id,
+            owner_id,
+            field: field.as_str(),
+            value: value.as_str(),
+            turn_id,
+            queued_message_id: None,
+            created_at: now(),
+        })
+        .await?;
     }
+    Ok(())
+}
 
-    pub fn folder(&self, thread_id: Ulid) -> PathBuf {
-        self.home.join("secrets").join(thread_id.to_string())
-    }
+/// Sets `turn_id` on the owner's rows.
+pub async fn bind_owner(owner_id: Ulid, turn_id: Ulid) -> laravel::Result<()> {
+    update!(SecretValue::query().filter(SecretValue::owner_id.eq(owner_id)) {
+        turn_id: Some(turn_id),
+    })
+    .await?;
+    Ok(())
+}
 
-    /// The sandbox drops a readable path that doesn't exist, so a turn creates it before the
-    /// provider starts.
-    pub fn create_folder(&self, thread_id: Ulid) -> std::io::Result<PathBuf> {
-        let folder = self.folder(thread_id);
-        private_dir().recursive(true).create(&folder)?;
-        Ok(folder)
-    }
+/// Sets `queued_message_id` on the owner's rows.
+pub async fn queue_owner(owner_id: Ulid, queued_message_id: Ulid) -> laravel::Result<()> {
+    update!(SecretValue::query().filter(SecretValue::owner_id.eq(owner_id)) {
+        queued_message_id: Some(queued_message_id),
+    })
+    .await?;
+    Ok(())
+}
 
-    /// Replaces the request's files. Values are written as given, never trimmed.
-    pub fn write(
-        &self,
-        thread_id: Ulid,
-        secret_id: Ulid,
-        values: &BTreeMap<String, String>,
-    ) -> std::io::Result<Vec<(String, PathBuf)>> {
-        if let Some(name) = values.keys().find(|name| !is_file_name(name)) {
-            return Err(std::io::Error::new(
-                ErrorKind::InvalidInput,
-                format!("{name:?} is not a file name"),
-            ));
+/// Sets `turn_id` on every row waiting on that queued message.
+pub async fn bind_queued(queued_message_id: Ulid, turn_id: Ulid) -> laravel::Result<()> {
+    update!(
+        SecretValue::query().filter(SecretValue::queued_message_id.eq(Some(queued_message_id))) {
+            turn_id: Some(turn_id),
         }
-        let folder = self.create_folder(thread_id)?.join(secret_id.to_string());
-        remove_folder(&folder)?;
-        let written = write_files(&folder, values);
-        if written.is_err() {
-            // a half-written answer must not be mistaken for a saved one
-            let _ = remove_folder(&folder);
+    )
+    .await?;
+    Ok(())
+}
+
+pub async fn delete_queued(queued_message_id: Ulid) -> laravel::Result<()> {
+    SecretValue::query()
+        .filter(SecretValue::queued_message_id.eq(Some(queued_message_id)))
+        .delete()
+        .await?;
+    Ok(())
+}
+
+pub async fn delete_for_turn(turn_id: Ulid) -> laravel::Result<()> {
+    SecretValue::query()
+        .filter(SecretValue::turn_id.eq(Some(turn_id)))
+        .delete()
+        .await?;
+    Ok(())
+}
+
+/// Deletes the owner's rows, in the caller's transaction.
+pub async fn delete_owner(owner_id: Ulid) -> laravel::Result<()> {
+    SecretValue::query()
+        .filter(SecretValue::owner_id.eq(owner_id))
+        .delete()
+        .await?;
+    Ok(())
+}
+
+/// The row, whatever its turn; callers check `turn_id`.
+pub async fn read_value(
+    thread_id: Ulid,
+    owner_id: Ulid,
+    field: &str,
+) -> laravel::Result<Option<SecretValue>> {
+    SecretValue::query()
+        .filter(
+            SecretValue::thread_id.eq(thread_id)
+                & SecretValue::owner_id.eq(owner_id)
+                & SecretValue::field.eq(field),
+        )
+        .first()
+        .await
+}
+
+/// Every value the thread's rows hold now, to be cut from what its turns store.
+pub async fn redactions(thread_id: Ulid) -> laravel::Result<Vec<String>> {
+    Ok(SecretValue::query()
+        .filter(SecretValue::thread_id.eq(thread_id))
+        .get()
+        .await?
+        .into_iter()
+        .map(|row| row.value)
+        .collect())
+}
+
+/// `<home>/secrets/<thread>`, which the thread's sandbox may read.
+pub fn folder(home: &Path, thread_id: Ulid) -> PathBuf {
+    home.join("secrets").join(thread_id.to_string())
+}
+
+/// The sandbox drops a readable path that doesn't exist, so a turn creates it before the provider
+/// starts.
+pub fn create_folder(home: &Path, thread_id: Ulid) -> std::io::Result<PathBuf> {
+    let folder = folder(home, thread_id);
+    private_dir().recursive(true).create(&folder)?;
+    Ok(folder)
+}
+
+/// `<folder>/<field>.<16 hex chars>`, written as given and never trimmed.
+pub fn write_file(
+    home: &Path,
+    thread_id: Ulid,
+    field: &str,
+    value: &str,
+) -> std::io::Result<PathBuf> {
+    let path = create_folder(home, thread_id)?.join(format!(
+        "{field}.{}",
+        hex::encode(rand::random::<[u8; 8]>())
+    ));
+    let mut file = platform::private_file()
+        .write(true)
+        .create_new(true)
+        .open(&path)?;
+    let written = file.write_all(value.as_bytes());
+    drop(file);
+    if written.is_err() {
+        // a half-written value must not be mistaken for a whole one
+        let _ = std::fs::remove_file(&path);
+    }
+    written.map(|()| path)
+}
+
+/// Deletes every entry in the thread's folder and keeps the folder. A missing folder is fine.
+pub fn clear_files(home: &Path, thread_id: Ulid) -> std::io::Result<()> {
+    clear_folder(&folder(home, thread_id))
+}
+
+/// `clear_files` for every folder under `<home>/secrets/`, at daemon start: files a crash left
+/// between `finish` committing and its `clear_files`.
+pub fn clear_all_files(home: &Path) -> std::io::Result<()> {
+    for entry in read_dir(&home.join("secrets"))? {
+        if entry.is_dir() {
+            clear_folder(&entry)?;
         }
-        written
     }
+    Ok(())
+}
 
-    pub fn revoke(&self, thread_id: Ulid) -> std::io::Result<()> {
-        remove_folder(&self.folder(thread_id))
+fn clear_folder(folder: &Path) -> std::io::Result<()> {
+    for entry in read_dir(folder)? {
+        if entry.is_dir() {
+            remove_folder(&entry)?;
+        } else {
+            std::fs::remove_file(&entry)?;
+        }
     }
+    Ok(())
+}
 
-    /// Every value delivered to the thread, to be cut from what its turns store.
-    pub fn redactions(&self, thread_id: Ulid) -> std::io::Result<Vec<String>> {
-        let mut values = Vec::new();
-        for request in read_dir(&self.folder(thread_id))? {
-            for file in read_dir(&request)? {
-                values.push(std::fs::read_to_string(file)?);
+/// The `secret_file` tool's body. `Err` is the message the agent sees.
+pub async fn secret_file(thread_id: Ulid, reference: &str) -> Result<PathBuf, String> {
+    match try_secret_file(thread_id, reference).await {
+        Ok(outcome) => outcome.map_err(str::to_owned),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// Database failures stay apart from refusals, so the tool can keep their text from the agent.
+/// `Ok(Err(message))` is a tool error the agent sees; the value
+/// reaches only the file.
+pub(crate) async fn try_secret_file(
+    thread_id: Ulid,
+    reference: &str,
+) -> laravel::Result<Result<PathBuf, &'static str>> {
+    match Thread::find(thread_id).await? {
+        Some(thread) if thread.deleted_at.is_none() => {
+            if thread.archived_at.is_some() {
+                return Ok(Err(THREAD_ARCHIVED));
             }
         }
-        Ok(values)
+        _ => return Ok(Err(<Thread as crate::errors::NotFound>::NOT_FOUND)),
     }
-}
-
-fn write_files(
-    folder: &Path,
-    values: &BTreeMap<String, String>,
-) -> std::io::Result<Vec<(String, PathBuf)>> {
-    private_dir().create(folder)?;
-    let mut files = Vec::with_capacity(values.len());
-    for (name, value) in values {
-        let path = folder.join(name);
-        let mut file = platform::private_file()
-            .write(true)
-            .create_new(true)
-            .open(&path)?;
-        file.write_all(value.as_bytes())?;
-        files.push((name.clone(), path));
+    // the same turn check as `try_request`, so no file outlives the turn that will clean it
+    let Some(active) = threads::active_turn(thread_id).await? else {
+        return Ok(Err(NO_RUNNING_REPLY));
+    };
+    let Some((owner_id, field)) = parse_reference(reference) else {
+        return Ok(Err(INVALID_REQUEST));
+    };
+    // a row still waiting for its queued follow-up, or bound to another turn, is not usable yet
+    let Some(row) = read_value(thread_id, owner_id, field)
+        .await?
+        .filter(|row| row.turn_id == Some(active.id))
+    else {
+        return Ok(Err(INVALID_REQUEST));
+    };
+    match write_file(&crate::git::runner_home(), thread_id, field, &row.value) {
+        Ok(path) => Ok(Ok(path)),
+        Err(error) => {
+            tracing::error!(%thread_id, %error, "failed to write secret file");
+            Ok(Err(SAVE_FAILED))
+        }
     }
-    Ok(files)
 }
 
 /// Folders only this user can read on Unix; on Windows they inherit the runner home's ACL.
@@ -223,14 +376,6 @@ fn private_dir() -> std::fs::DirBuilder {
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
     builder
-}
-
-fn is_file_name(name: &str) -> bool {
-    let mut components = Path::new(name).components();
-    matches!(
-        (components.next(), components.next()),
-        (Some(Component::Normal(_)), None)
-    ) && !name.contains('/')
 }
 
 fn remove_folder(folder: &Path) -> std::io::Result<()> {
@@ -383,8 +528,8 @@ async fn require_open(secret_id: SecretId) -> laravel::Result<(Secret, Thread)> 
     Ok((secret, thread))
 }
 
-/// Values travel over the paired, authenticated connection and are only ever written to the
-/// vault: never to a log, an error, or a change row.
+/// Values travel over the paired, authenticated connection and are only ever stored in
+/// `secret_values`: never in a log, an error, or a change row.
 pub async fn answer(secret_id: SecretId, input: AnswerSecret) -> laravel::Result<()> {
     require_open(secret_id).await?;
     let AnswerSecret { command_id, values } = input;
@@ -399,20 +544,16 @@ pub async fn answer(secret_id: SecretId, input: AnswerSecret) -> laravel::Result
         if values.values().any(|value| value.len() > MAX_VALUE_BYTES) {
             return Err(ApiError::Invalid(TOO_LARGE.to_owned()).into());
         }
-        let files = match vault().write(thread.id, secret.id, &values) {
-            Ok(files) => files,
-            Err(error) => {
-                tracing::error!(secret_id = %secret.id, error = %error, "failed to save secret");
-                return Err(ApiError::Conflict(SAVE_FAILED.to_owned()).into());
-            }
-        };
+        if let Err(error) = store_values(thread.id, secret.id, None, &values).await {
+            tracing::error!(secret_id = %secret.id, error = %error, "failed to save secret");
+            return Err(ApiError::Conflict(SAVE_FAILED.to_owned()).into());
+        }
         let lines: String = fields
             .iter()
-            .filter_map(|field| files.iter().find(|(name, _)| *name == field.name))
-            .map(|(name, path)| format!("\n{name}: {}", path.display()))
+            .map(|field| format!("\n{}: {}", field.name, reference(secret.id, &field.name)))
             .collect();
         let content = format!(
-            "Saved \"{}\". Read it from these files, without printing it:{lines}",
+            "Saved \"{}\". Call secret_file with these references, then read the file inside the command that needs it, without printing it:{lines}",
             secret.label
         );
         update!(secret {
@@ -421,7 +562,10 @@ pub async fn answer(secret_id: SecretId, input: AnswerSecret) -> laravel::Result
         .await?;
         changes::record(Entity::Secret((&secret).into())).await?;
         let model = thread.model.clone();
-        threads::send_thread_message(&mut thread, &content, &model, &[]).await?;
+        match threads::send_thread_message(&mut thread, &content, &model, &[]).await? {
+            Sent::Started(turn) => bind_owner(secret.id, turn.id).await?,
+            Sent::Queued(queued_id) => queue_owner(secret.id, queued_id).await?,
+        }
         Ok(())
     })
     .await?;
@@ -432,6 +576,7 @@ pub async fn decline(secret_id: SecretId, command_id: CommandId) -> laravel::Res
     require_open(secret_id).await?;
     commands::once(command_id, async move {
         let (mut secret, mut thread) = require_open(secret_id).await?;
+        delete_owner(secret.id).await?;
         update!(secret {
             status: SecretStatus::Declined
         })
@@ -465,9 +610,60 @@ pub async fn revoke_thread(thread_id: Ulid) -> laravel::Result<()> {
             .await?;
             changes::record(Entity::Secret((&secret).into())).await?;
         }
+        SecretValue::query()
+            .filter(SecretValue::thread_id.eq(thread_id))
+            .delete()
+            .await?;
         Ok(())
     }))
     .await?;
-    vault().revoke(thread_id)?;
+    clear_files(&crate::git::runner_home(), thread_id)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn owner() -> Ulid {
+        laravel::str::ulid()
+    }
+
+    #[test]
+    fn a_reference_names_the_owner_and_field() {
+        let id = owner();
+        assert_eq!(
+            reference(id, "FLY_TOKEN"),
+            format!("vekktor://{id}/FLY_TOKEN")
+        );
+    }
+
+    #[test]
+    fn a_reference_parses_back_to_its_owner_and_field() {
+        let id = owner();
+        assert_eq!(
+            parse_reference(&reference(id, "FLY_TOKEN")),
+            Some((id, "FLY_TOKEN"))
+        );
+        assert_eq!(
+            parse_reference(&format!("vekktor://{id}/0")),
+            Some((id, "0"))
+        );
+    }
+
+    #[test]
+    fn a_malformed_reference_does_not_parse() {
+        let id = owner();
+        let too_long = format!("vekktor://{id}/{}", "a".repeat(33));
+        for text in [
+            "op://a/b".to_owned(),
+            "vekktor://not-a-ulid/x".to_owned(),
+            format!("vekktor://{id}/"),
+            format!("vekktor://{id}/a/b"),
+            format!("vekktor://{id}/a b"),
+            too_long,
+        ] {
+            assert_eq!(parse_reference(&text), None, "{text:?} must not parse");
+        }
+    }
 }

@@ -67,13 +67,8 @@ pub async fn run(turn_id: TurnId, factory: &ProviderFactory) -> laravel::Result<
             return threads::finish_turn(turn, failed(PROVIDER_FAILED)).await;
         }
     };
-    let mut writer = match TurnWriter::new(&turn, &thread, assistant_message) {
-        Ok(writer) => writer,
-        Err(error) => {
-            tracing::error!(turn_id = %turn.id, error = %error, "failed to read secret values");
-            return threads::finish_turn(turn, failed(PROVIDER_FAILED)).await;
-        }
-    };
+    let redactions = secrets::redactions(thread.id).await?;
+    let mut writer = TurnWriter::new(&turn, &thread, assistant_message, redactions);
     let writer_id = laravel::str::ulid().to_string();
     let (thread_key, turn_key) = (ThreadId(thread.id), TurnId(turn.id));
     let opened = db::transaction_with_attempts(WRITE_ATTEMPTS, async |_tx| {
@@ -386,7 +381,7 @@ async fn deliver_steers(
             questions: None,
         };
         match session.steer(prompt).await {
-            Ok(()) => record_delivery(thread.id, queued, &attachments).await?,
+            Ok(()) => record_delivery(thread.id, turn.id, queued, &attachments).await?,
             Err(error) => {
                 tracing::warn!(turn_id = %turn.id, error = %error, "failed to steer provider");
                 release_steer(queued).await?;
@@ -398,6 +393,7 @@ async fn deliver_steers(
 
 async fn record_delivery(
     thread_id: Ulid,
+    turn_id: Ulid,
     queued: QueuedMessage,
     attachments: &[Attachment],
 ) -> laravel::Result<()> {
@@ -418,6 +414,8 @@ async fn record_delivery(
             attachments::claim(&mut attachment, Some(message.id), None).await?;
         }
         let queued_id = queued.id.to_string();
+        // a follow-up steered into this turn gives it the values it carried
+        secrets::bind_queued(queued.id, turn_id).await?;
         queued.clone().delete().await?;
         changes::record_delete(EntityKind::QueuedMessage, &queued_id).await?;
         let mut thread = Thread::find_or_fail(thread_id).await?;
@@ -466,7 +464,7 @@ async fn session_config(
         }
     };
     // the sandbox drops a readable path that doesn't exist
-    secrets::vault().create_folder(thread.id)?;
+    secrets::create_folder(&home, thread.id)?;
     let instructions = [
         thread_instructions(thread.id),
         checklist_instructions(thread.provider.into()),

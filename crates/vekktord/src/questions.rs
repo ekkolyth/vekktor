@@ -13,7 +13,7 @@ use crate::changes;
 use crate::commands::{self, WRITE_ATTEMPTS};
 use crate::errors::ApiError;
 use crate::models::{Question, QuestionStatus, Thread, Turn, TurnStatus};
-use crate::secrets::{MAX_VALUE_BYTES, SAVE_FAILED, TOO_LARGE, vault};
+use crate::secrets::{self, MAX_VALUE_BYTES, SAVE_FAILED, TOO_LARGE};
 use crate::thread_lifecycle::CONTINUE_PROMPT;
 use crate::threads::{self, live_thread};
 use crate::worktrees::stored_precision;
@@ -54,14 +54,6 @@ fn now() -> laravel::time::Timestamp {
     stored_precision(laravel::now().timestamp())
 }
 
-/// Where a secret question's value is kept: one file per question, named by its position.
-fn secret_file(thread_id: Ulid, question_id: Ulid, index: usize) -> std::path::PathBuf {
-    vault()
-        .folder(thread_id)
-        .join(question_id.to_string())
-        .join(index.to_string())
-}
-
 pub async fn open(thread_id: Ulid, turn_id: Ulid, request: &AskRequest) -> laravel::Result<Ulid> {
     laravel::db::transaction_with_attempts(WRITE_ATTEMPTS, async |_tx| {
         let question = create!(Question {
@@ -100,17 +92,13 @@ pub async fn settle(question_id: Ulid) -> laravel::Result<Option<AskReply>> {
                 if !asked.is_secret || !answer.values.is_empty() {
                     continue;
                 }
-                match std::fs::read_to_string(secret_file(question.thread_id, question.id, index)) {
-                    Ok(value) => answer.values = vec![value],
-                    Err(error) => {
-                        tracing::error!(
-                            question_id = %question.id,
-                            error = %error,
-                            "failed to read question answer"
-                        );
-                        return Ok(Some(AskReply::Expired));
-                    }
-                }
+                let row = secrets::read_value(question.thread_id, question.id, &index.to_string())
+                    .await?;
+                let Some(row) = row else {
+                    tracing::error!(question_id = %question.id, "failed to read question answer");
+                    return Ok(Some(AskReply::Expired));
+                };
+                answer.values = vec![row.value];
             }
             Ok(Some(AskReply::Answered(answers)))
         }
@@ -198,8 +186,8 @@ async fn turn_is_active(question: &Question) -> laravel::Result<bool> {
         .is_some_and(|turn| matches!(turn.status, TurnStatus::Pending | TurnStatus::Running)))
 }
 
-/// Values travel over the paired connection and are only ever written to the vault: never to a
-/// log, an error, or a change row.
+/// Values travel over the paired connection and are only ever stored in `secret_values`: never in
+/// a log, an error, or a change row.
 pub async fn answer(id: QuestionId, input: AnswerQuestion) -> laravel::Result<()> {
     find(id).await?;
     let AnswerQuestion {
@@ -225,9 +213,11 @@ pub async fn answer(id: QuestionId, input: AnswerQuestion) -> laravel::Result<()
                 secrets.insert(index.to_string(), entry.values.remove(0));
             }
         }
-        // one write: it replaces the question's folder
+        // the asking turn receives the value while it runs; otherwise a late-answer turn will
+        let receiving_turn = turn_is_active(&question).await?.then_some(question.turn_id);
         if !secrets.is_empty()
-            && let Err(error) = vault().write(thread.id, question.id, &secrets)
+            && let Err(error) =
+                secrets::store_values(thread.id, question.id, receiving_turn, &secrets).await
         {
             tracing::error!(question_id = %question.id, error = %error, "failed to save question answer");
             return Err(ApiError::Conflict(SAVE_FAILED.to_owned()).into());
@@ -255,6 +245,7 @@ pub async fn dismiss(id: QuestionId, command_id: CommandId) -> laravel::Result<(
         if question.status != QuestionStatus::Open {
             return Ok(());
         }
+        secrets::delete_owner(question.id).await?;
         update!(question {
             status: QuestionStatus::Dismissed,
             delivered_at: Some(now()),
@@ -275,6 +266,7 @@ pub async fn resume(id: QuestionId, command_id: CommandId) -> laravel::Result<()
         if question.status != QuestionStatus::Open || turn_is_active(&question).await? {
             return Ok(());
         }
+        secrets::delete_owner(question.id).await?;
         update!(question {
             status: QuestionStatus::Dismissed,
             delivered_at: None,
@@ -323,11 +315,7 @@ pub async fn deliver_owed(thread: &mut Thread) -> laravel::Result<bool> {
             if let Some(answer) = answers.iter_mut().find(|a| a.question_id == asked.id)
                 && asked.is_secret
             {
-                answer.values = vec![
-                    secret_file(thread.id, question.id, index)
-                        .display()
-                        .to_string(),
-                ];
+                answer.values = vec![secrets::reference(question.id, &index.to_string())];
             }
         }
         late_answer_text(&question.questions.0, &answers)
@@ -335,7 +323,9 @@ pub async fn deliver_owed(thread: &mut Thread) -> laravel::Result<bool> {
         CONTINUE_PROMPT.to_owned()
     };
     let model = thread.model.clone();
-    threads::start_thread_turn(thread, &text, &model, &[], None, true).await?;
+    let turn = threads::start_thread_turn(thread, &text, &model, &[], None, true).await?;
+    // the late-answer turn receives the answer's secret values
+    secrets::bind_owner(question.id, turn.id).await?;
     update!(question {
         delivered_at: Some(now())
     })

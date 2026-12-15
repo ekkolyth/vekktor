@@ -89,14 +89,14 @@ pub struct TurnWriter {
     checklist: Vec<ChecklistUpdate>,
     usage_limited: bool,
     usage_resets_at: Option<Timestamp>,
-    /// Every secret value seen during the turn. It only grows: archiving deletes the vault
-    /// while the turn may still be writing.
+    /// Every secret value seen during the turn. It only grows: rows are deleted when the turn
+    /// finishes, after the writer's last flush, and a value read from a file can be echoed late.
     redactions: Vec<String>,
 }
 
 impl TurnWriter {
-    pub fn new(turn: &Turn, thread: &Thread, message: Message) -> std::io::Result<Self> {
-        Ok(Self {
+    pub fn new(turn: &Turn, thread: &Thread, message: Message, redactions: Vec<String>) -> Self {
+        Self {
             turn_id: turn.id,
             thread_id: thread.id,
             stored_session_id: thread.provider_session_id.clone(),
@@ -113,8 +113,8 @@ impl TurnWriter {
             checklist: Vec::new(),
             usage_limited: false,
             usage_resets_at: None,
-            redactions: secrets::vault().redactions(thread.id)?,
-        })
+            redactions,
+        }
     }
 
     /// `text` with every secret value seen so far cut out.
@@ -250,7 +250,7 @@ impl TurnWriter {
     pub async fn flush(&mut self) -> laravel::Result<()> {
         // reloaded every time, even with nothing to write: a value answered mid-turn must be cut
         // from the rest of the reply and from the error a failed turn stores
-        for value in secrets::vault().redactions(self.thread_id)? {
+        for value in secrets::redactions(self.thread_id).await? {
             if !self.redactions.contains(&value) {
                 self.redactions.push(value);
             }

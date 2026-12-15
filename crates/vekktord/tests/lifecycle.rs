@@ -338,18 +338,26 @@ async fn archiving_revokes_the_threads_secrets(app: Application) -> laravel::Res
     )
     .await
     .expect("request");
-    let vault = app::secrets::Vault::new(laravel::config().app.base_path.clone());
-    vault.write(
+    let turn = app::threads::active_turn(id.0).await?.unwrap();
+    app::secrets::store_values(
         id.0,
         laravel::str::Ulid::new(),
+        Some(turn.id),
         &std::collections::BTreeMap::from([("K".to_owned(), "v".to_owned())]),
-    )?;
+    )
+    .await?;
 
     act(&app, &token, id, ThreadAction::Archive)
         .await
         .assert_no_content();
 
-    assert!(!vault.folder(id.0).exists());
+    assert_eq!(
+        app::models::SecretValue::query()
+            .filter(app::models::SecretValue::thread_id.eq(id.0))
+            .count()
+            .await?,
+        0
+    );
     assert!(
         app::models::Secret::query()
             .first()

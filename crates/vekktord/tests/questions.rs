@@ -3,7 +3,9 @@ mod support;
 use std::sync::Arc;
 
 use app::jobs::RunTurn;
-use app::models::{Message, Question, QuestionStatus, QueuedMessage, Thread, Turn, TurnStatus};
+use app::models::{
+    Message, Question, QuestionStatus, QueuedMessage, SecretValue, Thread, Turn, TurnStatus,
+};
 use app::providers_runtime::ProviderFactory;
 use app::threads::TurnEnd;
 use laravel::queue;
@@ -253,12 +255,21 @@ async fn two_values_on_a_single_select_question_are_not_valid(
     Ok(())
 }
 
+async fn secret_rows(question: &Question) -> laravel::Result<Vec<SecretValue>> {
+    SecretValue::query()
+        .filter(SecretValue::owner_id.eq(question.id))
+        .get()
+        .await
+}
+
 #[laravel::test(app = support::in_temp_home)]
-async fn a_secret_answer_goes_to_the_vault_not_the_row(app: Application) -> laravel::Result<()> {
+async fn a_secret_answer_goes_to_secret_values_not_the_row(
+    app: Application,
+) -> laravel::Result<()> {
     let _queue = queue::fake();
     let token = support::token().await;
     let secret = request(vec![asked("token", "Which token?", false, true)]);
-    let (id, _, question) = asking(&app, &token, &secret).await?;
+    let (id, turn, question) = asking(&app, &token, &secret).await?;
 
     answer_with(&app, &token, &question, vec![reply("token", &["hunter2"])])
         .await
@@ -266,15 +277,30 @@ async fn a_secret_answer_goes_to_the_vault_not_the_row(app: Application) -> lara
 
     let row = Question::find(question.id).await?.unwrap();
     assert_eq!(row.answers.0, vec![reply("token", &[])]);
+    let stored = secret_rows(&question).await?;
+    assert_eq!(stored.len(), 1);
+    assert_eq!(
+        (
+            stored[0].thread_id,
+            stored[0].field.as_str(),
+            stored[0].value.as_str(),
+            stored[0].turn_id,
+        ),
+        (id.0, "0", "hunter2", Some(turn.id))
+    );
     assert!(
-        app::secrets::vault()
-            .redactions(id.0)?
-            .contains(&"hunter2".to_owned())
+        !app::secrets::folder(&app::git::runner_home(), id.0).exists()
+            || std::fs::read_dir(app::secrets::folder(&app::git::runner_home(), id.0))?
+                .next()
+                .is_none()
     );
     assert_eq!(
         app::questions::settle(question.id).await?,
         Some(AskReply::Answered(vec![reply("token", &["hunter2"])]))
     );
+    app::questions::mark_delivered(question.id).await?;
+    finish(&turn, TurnEnd::Completed).await?;
+    assert!(secret_rows(&question).await?.is_empty());
     let too_large = "x".repeat(65_537);
     let (_, _, big) = asking(&app, &token, &secret).await?;
     answer_with(&app, &token, &big, vec![reply("token", &[&too_large])])
@@ -393,7 +419,7 @@ async fn a_late_answer_starts_a_hidden_turn_ahead_of_the_queue(
 }
 
 #[laravel::test(app = support::in_temp_home)]
-async fn a_late_secret_answer_carries_a_path_not_the_value(
+async fn a_late_secret_answer_carries_a_reference_not_the_value(
     app: Application,
 ) -> laravel::Result<()> {
     let _queue = queue::fake();
@@ -405,14 +431,53 @@ async fn a_late_secret_answer_carries_a_path_not_the_value(
         .await
         .assert_no_content();
 
-    let message = content_of(&turns(id).await?[1]).await?;
-    let path = app::secrets::vault()
-        .folder(id.0)
-        .join(question.id.to_string())
-        .join("0");
-    assert_eq!(message.content, format!("Which token?: {}", path.display()));
+    let late = turns(id).await?.remove(1);
+    let message = content_of(&late).await?;
+    assert_eq!(
+        message.content,
+        format!("Which token?: vekktor://{}/0", question.id)
+    );
     assert!(!message.content.contains("hunter2"));
-    assert_eq!(std::fs::read_to_string(path)?, "hunter2");
+    let stored = secret_rows(&question).await?;
+    assert_eq!(stored.len(), 1);
+    assert_eq!(
+        (stored[0].value.as_str(), stored[0].turn_id),
+        ("hunter2", Some(late.id))
+    );
+    Ok(())
+}
+
+#[laravel::test(app = support::in_temp_home)]
+async fn a_late_secret_answer_resolves_through_secret_file(
+    app: Application,
+) -> laravel::Result<()> {
+    let _queue = queue::fake();
+    let token = support::token().await;
+    let secret = request(vec![asked("token", "Which token?", false, true)]);
+    let (id, _, question) = stopped_with_a_queue(&app, &token, &secret).await?;
+    answer_with(&app, &token, &question, vec![reply("token", &["hunter2"])])
+        .await
+        .assert_no_content();
+    let late = turns(id).await?.remove(1);
+    set_status(&late, TurnStatus::Running).await?;
+    let reference = format!("vekktor://{}/0", question.id);
+
+    let path = app::secrets::secret_file(id.0, &reference)
+        .await
+        .expect("a file");
+    assert_eq!(std::fs::read_to_string(&path)?, "hunter2");
+
+    finish(&late, TurnEnd::Completed).await?;
+
+    assert!(secret_rows(&question).await?.is_empty());
+    assert!(!path.exists());
+    send(&app, &token, id, "after").await;
+    let next = turns(id).await?.pop().unwrap();
+    set_status(&next, TurnStatus::Running).await?;
+    assert_eq!(
+        app::secrets::secret_file(id.0, &reference).await,
+        Err("That request isn't valid.".to_owned())
+    );
     Ok(())
 }
 

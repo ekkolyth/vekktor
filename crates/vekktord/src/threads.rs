@@ -12,6 +12,7 @@ use crate::changes;
 use crate::checklist::{self, RootOutcome};
 use crate::commands::{self, WRITE_ATTEMPTS};
 use crate::errors::{ApiError, NOT_FOUND_FALLBACK};
+use crate::git;
 use crate::jobs::{RefreshPrLinks, RunTurn};
 use crate::models::{
     self, Attachment, Message, Project, Question, QuestionStatus, QueuedMessage, Role, SetupStatus,
@@ -19,6 +20,7 @@ use crate::models::{
 };
 use crate::questions;
 use crate::queued::is_edit_held;
+use crate::secrets;
 use crate::worktrees::{self, REPOSITORY_NOT_READY, stored_precision};
 
 /// Matches EkkoOS `MAX_CONTENT_LENGTH`, which counts UTF-16 units (JS `.length`).
@@ -269,12 +271,15 @@ pub async fn start_thread_turn(
     content: &str,
     model: &str,
     attachments: &[Attachment],
-    // where the attachments came from; they move onto the new message either way
-    _queued: Option<Ulid>,
+    // where the attachments and any delivered secret values came from
+    queued: Option<Ulid>,
     // kept out of the conversation view: a late answer or a continue the user didn't type
     hidden: bool,
 ) -> laravel::Result<Turn> {
     let turn = insert_turn(thread.id, content, model, attachments, hidden).await?;
+    if let Some(queued_id) = queued {
+        secrets::bind_queued(queued_id, turn.id).await?;
+    }
     if let Some(worktree_id) = thread.worktree_id {
         let mut worktree = Worktree::find_or_fail(worktree_id).await?;
         if worktree.removed_at.is_some() {
@@ -306,17 +311,23 @@ pub async fn start_thread_turn(
     Ok(turn)
 }
 
-/// `None` when a reply is running and the message waits in the queue.
+/// What `send_thread_message` did with the message.
+pub enum Sent {
+    Started(Turn),
+    /// A reply is running: the message waits in the queue under this `QueuedMessage` id.
+    Queued(Ulid),
+}
+
 pub async fn send_thread_message(
     thread: &mut Thread,
     content: &str,
     model: &str,
     attachments: &[Attachment],
-) -> laravel::Result<Option<Turn>> {
+) -> laravel::Result<Sent> {
     if active_turn(thread.id).await?.is_none() {
         return start_thread_turn(thread, content, model, attachments, None, false)
             .await
-            .map(Some);
+            .map(Sent::Started);
     }
     let queued = create!(QueuedMessage {
         thread_id: thread.id,
@@ -331,7 +342,7 @@ pub async fn send_thread_message(
         let mut attachment = attachment.clone();
         attachments::claim(&mut attachment, None, Some(queued.id)).await?;
     }
-    Ok(None)
+    Ok(Sent::Queued(queued.id))
 }
 
 /// `false` when no reply was running.
@@ -375,6 +386,7 @@ pub async fn finish_turn_for_writer(
 
 async fn finish(turn: Turn, end: TurnEnd, writer_id: Option<&str>) -> laravel::Result<()> {
     let turn_id = turn.id;
+    let thread_id = turn.thread_id;
     let writer_id = writer_id.map(str::to_owned);
     Box::pin(db::transaction_with_attempts(
         WRITE_ATTEMPTS,
@@ -420,6 +432,8 @@ async fn finish(turn: Turn, end: TurnEnd, writer_id: Option<&str>) -> laravel::R
             })
             .await?;
             changes::record(Entity::Turn((&turn).into())).await?;
+            // a value lives until the end of the turn that received it, whatever the end
+            secrets::delete_for_turn(turn.id).await?;
             RefreshPrLinks {
                 thread_id: Some(ThreadId(turn.thread_id)),
             }
@@ -489,7 +503,13 @@ async fn finish(turn: Turn, end: TurnEnd, writer_id: Option<&str>) -> laravel::R
             Ok(())
         },
     ))
-    .await
+    .await?;
+    // after the commit, on every path: the turn may have ended elsewhere, and clearing twice is
+    // harmless
+    if let Err(error) = secrets::clear_files(&git::runner_home(), thread_id) {
+        tracing::error!(%thread_id, %error, "failed to clear secret files");
+    }
+    Ok(())
 }
 
 /// An archived thread never starts a turn.

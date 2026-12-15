@@ -204,6 +204,7 @@ pub async fn run(home: &Path, exe: &Path, stop: impl Future<Output = ()>) -> lar
         .ensure_successful()?;
     crate::worktrees::finish_removals().await?;
     crate::turns::recover().await?;
+    crate::secrets::clear_all_files(home)?;
     install_codex(home).await?;
 
     let supervisor = Supervisor {
