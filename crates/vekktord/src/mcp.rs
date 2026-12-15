@@ -115,6 +115,7 @@ impl SecretTools {
             .scope(crate::secrets::try_secret_file(
                 caller.thread_id,
                 &args.reference,
+                async || {},
             ))
             .await
             .map_err(|error| {

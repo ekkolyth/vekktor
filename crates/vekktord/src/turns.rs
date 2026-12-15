@@ -67,7 +67,13 @@ pub async fn run(turn_id: TurnId, factory: &ProviderFactory) -> laravel::Result<
             return threads::finish_turn(turn, failed(PROVIDER_FAILED)).await;
         }
     };
-    let redactions = secrets::redactions(thread.id).await?;
+    let redactions = match secrets::redactions(thread.id).await {
+        Ok(redactions) => redactions,
+        Err(error) => {
+            tracing::error!(turn_id = %turn.id, error = %error, "failed to load redactions");
+            return threads::finish_turn(turn, failed(PROVIDER_FAILED)).await;
+        }
+    };
     let mut writer = TurnWriter::new(&turn, &thread, assistant_message, redactions);
     let writer_id = laravel::str::ulid().to_string();
     let (thread_key, turn_key) = (ThreadId(thread.id), TurnId(turn.id));

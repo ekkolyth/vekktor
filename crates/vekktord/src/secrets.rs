@@ -223,6 +223,15 @@ pub async fn delete_for_turn(turn_id: Ulid) -> laravel::Result<()> {
     Ok(())
 }
 
+/// Run after a turn's rows are deleted and committed: the WAL keeps the deleted values' pages until
+/// a checkpoint, and `secure_delete` only scrubs the main file. Busy inside a write transaction.
+pub async fn checkpoint_wal() -> laravel::Result<()> {
+    laravel::db::query!("PRAGMA wal_checkpoint(TRUNCATE)")
+        .statement()
+        .await?;
+    Ok(())
+}
+
 /// Deletes the owner's rows, in the caller's transaction.
 pub async fn delete_owner(owner_id: Ulid) -> laravel::Result<()> {
     SecretValue::query()
@@ -325,7 +334,18 @@ fn clear_folder(folder: &Path) -> std::io::Result<()> {
 
 /// The `secret_file` tool's body. `Err` is the message the agent sees.
 pub async fn secret_file(thread_id: Ulid, reference: &str) -> Result<PathBuf, String> {
-    match try_secret_file(thread_id, reference).await {
+    secret_file_between(thread_id, reference, async || {}).await
+}
+
+/// `secret_file` running `between` after the checks and before the write, so a test can end the
+/// turn at the point the write races with.
+#[doc(hidden)]
+pub async fn secret_file_between(
+    thread_id: Ulid,
+    reference: &str,
+    between: impl AsyncFnOnce(),
+) -> Result<PathBuf, String> {
+    match try_secret_file(thread_id, reference, between).await {
         Ok(outcome) => outcome.map_err(str::to_owned),
         Err(error) => Err(error.to_string()),
     }
@@ -337,6 +357,7 @@ pub async fn secret_file(thread_id: Ulid, reference: &str) -> Result<PathBuf, St
 pub(crate) async fn try_secret_file(
     thread_id: Ulid,
     reference: &str,
+    between: impl AsyncFnOnce(),
 ) -> laravel::Result<Result<PathBuf, &'static str>> {
     match Thread::find(thread_id).await? {
         Some(thread) if thread.deleted_at.is_none() => {
@@ -360,13 +381,30 @@ pub(crate) async fn try_secret_file(
     else {
         return Ok(Err(INVALID_REQUEST));
     };
-    match write_file(&crate::git::runner_home(), thread_id, field, &row.value) {
-        Ok(path) => Ok(Ok(path)),
+    between().await;
+    let home = crate::git::runner_home();
+    let path = match write_file(&home, thread_id, field, &row.value) {
+        Ok(path) => path,
         Err(error) => {
             tracing::error!(%thread_id, %error, "failed to write secret file");
-            Ok(Err(SAVE_FAILED))
+            return Ok(Err(SAVE_FAILED));
         }
+    };
+    // `finish` clears the folder after it commits, so a turn that ended since the checks above may
+    // have cleared before this write; the file would then outlive its turn
+    let still_receiving = threads::active_turn(thread_id)
+        .await?
+        .is_some_and(|turn| turn.id == active.id)
+        && read_value(thread_id, owner_id, field)
+            .await?
+            .is_some_and(|row| row.turn_id == Some(active.id));
+    if !still_receiving {
+        if let Err(error) = std::fs::remove_file(&path) {
+            tracing::error!(%thread_id, %error, "failed to remove secret file");
+        }
+        return Ok(Err(INVALID_REQUEST));
     }
+    Ok(Ok(path))
 }
 
 /// Folders only this user can read on Unix; on Windows they inherit the runner home's ACL.

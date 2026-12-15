@@ -241,6 +241,44 @@ async fn rows_and_files_are_gone_after_the_turn_finishes(app: Application) -> la
     Ok(())
 }
 
+/// The test database runs inside one transaction that never commits, so the log can't be observed
+/// there. This runs the statement on a WAL file of its own, set up as the daemon sets up its
+/// connection. The statement is the one in `secrets::checkpoint_wal`.
+#[tokio::test]
+async fn the_wal_checkpoint_empties_the_log() {
+    use laravel::db::sqlx::{ConnectOptions as _, Connection as _, SqliteConnection, sqlite::*};
+    let file =
+        std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{}.sqlite", Ulid::new()));
+    let mut connection: SqliteConnection = SqliteConnectOptions::new()
+        .filename(&file)
+        .create_if_missing(true)
+        .journal_mode(SqliteJournalMode::Wal)
+        .connect()
+        .await
+        .expect("connect");
+    for statement in [
+        "PRAGMA secure_delete = ON",
+        "CREATE TABLE secret_values (value TEXT)",
+        "INSERT INTO secret_values VALUES ('x')",
+        "DELETE FROM secret_values",
+    ] {
+        laravel::db::sqlx::query(statement)
+            .execute(&mut connection)
+            .await
+            .expect(statement);
+    }
+    let wal = file.with_extension("sqlite-wal");
+    assert!(std::fs::metadata(&wal).expect("wal").len() > 0);
+
+    laravel::db::sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+        .fetch_all(&mut connection)
+        .await
+        .expect("checkpoint");
+
+    assert_eq!(std::fs::metadata(&wal).expect("wal").len(), 0);
+    connection.close().await.expect("close");
+}
+
 #[laravel::test(app = support::in_temp_home)]
 async fn a_later_turn_cannot_use_the_reference(app: Application) -> laravel::Result<()> {
     let _queue = queue::fake();

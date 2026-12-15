@@ -286,7 +286,7 @@ async fn a_secret_answer_goes_to_secret_values_not_the_row(
             stored[0].value.as_str(),
             stored[0].turn_id,
         ),
-        (id.0, "0", "hunter2", Some(turn.id))
+        (id.0, "0", "hunter2", None)
     );
     assert!(
         !app::secrets::folder(&app::git::runner_home(), id.0).exists()
@@ -299,6 +299,7 @@ async fn a_secret_answer_goes_to_secret_values_not_the_row(
         Some(AskReply::Answered(vec![reply("token", &["hunter2"])]))
     );
     app::questions::mark_delivered(question.id).await?;
+    assert_eq!(secret_rows(&question).await?[0].turn_id, Some(turn.id));
     finish(&turn, TurnEnd::Completed).await?;
     assert!(secret_rows(&question).await?.is_empty());
     let too_large = "x".repeat(65_537);
@@ -478,6 +479,99 @@ async fn a_late_secret_answer_resolves_through_secret_file(
         app::secrets::secret_file(id.0, &reference).await,
         Err("That request isn't valid.".to_owned())
     );
+    Ok(())
+}
+
+/// The late-answer turn after `asking_turn` ended without the provider receiving the answer: runs
+/// it, and checks the reference resolves to the value and that the row is gone once it ends.
+async fn late_turn_resolves_then_clears(
+    id: ThreadId,
+    question: &Question,
+    late: Turn,
+) -> laravel::Result<()> {
+    assert_eq!(secret_rows(question).await?[0].turn_id, Some(late.id));
+    set_status(&late, TurnStatus::Running).await?;
+    let reference = format!("vekktor://{}/0", question.id);
+    let path = app::secrets::secret_file(id.0, &reference)
+        .await
+        .expect("a file");
+    assert_eq!(std::fs::read_to_string(path)?, "hunter2");
+    finish(&late, TurnEnd::Completed).await?;
+    assert!(secret_rows(question).await?.is_empty());
+    Ok(())
+}
+
+#[laravel::test(app = support::in_temp_home)]
+async fn an_answer_the_provider_never_received_survives_its_asking_turn(
+    app: Application,
+) -> laravel::Result<()> {
+    let _queue = queue::fake();
+    let token = support::token().await;
+    let secret = request(vec![asked("token", "Which token?", false, true)]);
+    let (id, turn, question) = asking(&app, &token, &secret).await?;
+    answer_with(&app, &token, &question, vec![reply("token", &["hunter2"])])
+        .await
+        .assert_no_content();
+
+    finish(&turn, TurnEnd::Completed).await?;
+
+    let late = turns(id).await?.remove(1);
+    late_turn_resolves_then_clears(id, &question, late).await
+}
+
+#[laravel::test(app = support::in_temp_home)]
+async fn an_answer_given_while_a_stop_is_in_flight_survives_until_a_later_turn(
+    app: Application,
+) -> laravel::Result<()> {
+    let _queue = queue::fake();
+    let token = support::token().await;
+    let secret = request(vec![asked("token", "Which token?", false, true)]);
+    let (id, turn, question) = asking(&app, &token, &secret).await?;
+    let mut stopping = Turn::find(turn.id).await?.unwrap();
+    laravel::model::update!(stopping {
+        interrupt_requested: true
+    })
+    .await?;
+    answer_with(&app, &token, &question, vec![reply("token", &["hunter2"])])
+        .await
+        .assert_no_content();
+
+    finish(&turn, TurnEnd::Interrupted).await?;
+
+    assert_eq!(turns(id).await?.len(), 1);
+    assert_eq!(secret_rows(&question).await?.len(), 1);
+    send(&app, &token, id, "next").await;
+    let next = turns(id).await?.remove(1);
+    set_status(&next, TurnStatus::Running).await?;
+    finish(&next, TurnEnd::Completed).await?;
+    let late = turns(id).await?.remove(2);
+    late_turn_resolves_then_clears(id, &question, late).await
+}
+
+#[laravel::test(app = support::in_temp_home)]
+async fn a_file_written_as_its_turn_ends_does_not_outlive_it(
+    app: Application,
+) -> laravel::Result<()> {
+    let _queue = queue::fake();
+    let token = support::token().await;
+    let secret = request(vec![asked("token", "Which token?", false, true)]);
+    let (id, turn, question) = asking(&app, &token, &secret).await?;
+    answer_with(&app, &token, &question, vec![reply("token", &["hunter2"])])
+        .await
+        .assert_no_content();
+    finish(&turn, TurnEnd::Completed).await?;
+    let late = turns(id).await?.remove(1);
+    set_status(&late, TurnStatus::Running).await?;
+    let reference = format!("vekktor://{}/0", question.id);
+
+    let outcome = app::secrets::secret_file_between(id.0, &reference, async || {
+        finish(&late, TurnEnd::Completed).await.expect("finish");
+    })
+    .await;
+
+    assert_eq!(outcome, Err("That request isn't valid.".to_owned()));
+    let folder = app::secrets::folder(&app::git::runner_home(), id.0);
+    assert!(std::fs::read_dir(folder).map_or(true, |mut files| files.next().is_none()));
     Ok(())
 }
 

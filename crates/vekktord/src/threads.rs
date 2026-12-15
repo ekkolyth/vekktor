@@ -509,6 +509,9 @@ async fn finish(turn: Turn, end: TurnEnd, writer_id: Option<&str>) -> laravel::R
     if let Err(error) = secrets::clear_files(&git::runner_home(), thread_id) {
         tracing::error!(%thread_id, %error, "failed to clear secret files");
     }
+    if let Err(error) = secrets::checkpoint_wal().await {
+        tracing::error!(%thread_id, %error, "failed to checkpoint the database log");
+    }
     Ok(())
 }
 

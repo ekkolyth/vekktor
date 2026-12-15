@@ -105,12 +105,18 @@ pub async fn settle(question_id: Ulid) -> laravel::Result<Option<AskReply>> {
     }
 }
 
-/// The answer, or a Resume, reached a provider.
+/// The answer, or a Resume, reached a provider. Its secret values now belong to the asking turn;
+/// if that turn already ended, nothing is left to delete them, so they go now.
 pub async fn mark_delivered(question_id: Ulid) -> laravel::Result<()> {
     laravel::db::transaction_with_attempts(WRITE_ATTEMPTS, async |_tx| {
         let Some(mut question) = Question::find(question_id).await? else {
             return Ok(());
         };
+        if turn_is_active(&question).await? {
+            secrets::bind_owner(question.id, question.turn_id).await?;
+        } else {
+            secrets::delete_owner(question.id).await?;
+        }
         update!(question {
             delivered_at: Some(now())
         })
@@ -213,11 +219,11 @@ pub async fn answer(id: QuestionId, input: AnswerQuestion) -> laravel::Result<()
                 secrets.insert(index.to_string(), entry.values.remove(0));
             }
         }
-        // the asking turn receives the value while it runs; otherwise a late-answer turn will
-        let receiving_turn = turn_is_active(&question).await?.then_some(question.turn_id);
+        // unbound until a turn receives it: `mark_delivered` binds it to the asking turn, or the
+        // late-answer turn does, so an answer nobody received survives turn ends
         if !secrets.is_empty()
             && let Err(error) =
-                secrets::store_values(thread.id, question.id, receiving_turn, &secrets).await
+                secrets::store_values(thread.id, question.id, None, &secrets).await
         {
             tracing::error!(question_id = %question.id, error = %error, "failed to save question answer");
             return Err(ApiError::Conflict(SAVE_FAILED.to_owned()).into());
