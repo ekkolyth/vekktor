@@ -10,6 +10,8 @@ pub struct QueuedMessage {
     pub model: String,
     #[default]
     pub send_now_requested: bool,
+    pub turn_id: Option<Ulid>,
+    pub editing_at: Option<Timestamp>,
     pub created_at: Timestamp,
 }
 
@@ -21,6 +23,8 @@ impl From<&QueuedMessage> for protocol::QueuedMessage {
             content: queued.content.clone(),
             model: queued.model.clone(),
             send_now_requested: queued.send_now_requested,
+            turn_id: queued.turn_id.map(protocol::TurnId),
+            editing_at: queued.editing_at,
             created_at: queued.created_at,
         }
     }

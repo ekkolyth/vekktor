@@ -83,6 +83,14 @@ async fn every_change_row_decodes_and_matches_its_sample(_app: Application) -> l
             Entity::Secret((&Secret::find_or_fail(seeded.secret.id).await?).into()),
         ),
         (
+            "change-question.json",
+            Entity::Question((&Question::find_or_fail(seeded.question.id).await?).into()),
+        ),
+        (
+            "change-pr-link.json",
+            Entity::PrLink((&PrLink::find_or_fail(seeded.pr_link.id).await?).into()),
+        ),
+        (
             "change-provider-status.json",
             Entity::ProviderStatus((&provider_status).try_into()?),
         ),

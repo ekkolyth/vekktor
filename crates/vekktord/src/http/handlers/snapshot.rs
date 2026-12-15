@@ -7,8 +7,8 @@ use protocol::{PROTOCOL_VERSION, Snapshot};
 
 use crate::changes;
 use crate::models::{
-    Project, ProviderStatus, ProviderTask, QueuedMessage, Secret, SecretStatus, Thread, Turn,
-    Worktree,
+    Attachment, PrLink, Project, ProviderStatus, ProviderTask, Question, QuestionStatus,
+    QueuedMessage, Secret, SecretStatus, Thread, Turn, Worktree,
 };
 
 pub async fn show() -> laravel::Result<Json<Snapshot>> {
@@ -72,6 +72,30 @@ pub async fn build() -> laravel::Result<Snapshot> {
             .into_iter()
             .filter(|secret| live_threads.contains(&secret.thread_id))
             .collect();
+        let open_questions: Vec<Question> = Question::query()
+            .filter(Question::status.eq(QuestionStatus::Open))
+            .order_by(Question::created_at.asc())
+            .get()
+            .await?
+            .into_iter()
+            .filter(|question| live_threads.contains(&question.thread_id))
+            .collect();
+        let pr_links: Vec<PrLink> = PrLink::query()
+            .order_by(PrLink::created_at.desc())
+            .get()
+            .await?
+            .into_iter()
+            .filter(|link| live_threads.contains(&link.thread_id))
+            .collect();
+        let queued_ids: Vec<Ulid> = queued.iter().map(|queued| queued.id).collect();
+        let queued_attachments: Vec<Attachment> = Attachment::query()
+            .filter(
+                Attachment::queued_message_id.is_in(queued_ids.into_iter().map(Some))
+                    & Attachment::message_id.is_null(),
+            )
+            .order_by(Attachment::created_at.asc())
+            .get()
+            .await?;
         let providers = ProviderStatus::all().await?;
         let tasks = ProviderTask::query()
             .order_by(ProviderTask::created_at.desc())
@@ -97,6 +121,9 @@ pub async fn build() -> laravel::Result<Snapshot> {
             turns: turns.iter().map(Into::into).collect(),
             queued_messages: queued.iter().map(Into::into).collect(),
             pending_secrets: secrets.iter().map(Into::into).collect(),
+            open_questions: open_questions.iter().map(Into::into).collect(),
+            pr_links: pr_links.iter().map(Into::into).collect(),
+            queued_attachments: queued_attachments.iter().map(Into::into).collect(),
             providers: providers
                 .iter()
                 .map(TryInto::try_into)

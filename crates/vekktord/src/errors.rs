@@ -3,7 +3,9 @@ use laravel::http::{IntoResponse, Json};
 use laravel::model::{Model, ModelNotFound};
 use protocol::{CommandError, ErrorCode};
 
-use crate::models::{Attachment, Project, ProviderTask, QueuedMessage, Secret, Thread, Worktree};
+use crate::models::{
+    Attachment, Project, ProviderTask, Question, QueuedMessage, Secret, Thread, Worktree,
+};
 
 #[derive(Debug, thiserror::Error, Status)]
 pub enum ApiError {
@@ -79,6 +81,11 @@ impl NotFound for QueuedMessage {
 impl NotFound for Secret {
     const NOT_FOUND: &'static str = "Secret request not found.";
 }
+// The harness answers a missing question with its thread copy
+// (apps/web/convex/db/codeQuestions.ts:103).
+impl NotFound for Question {
+    const NOT_FOUND: &'static str = "Thread not found.";
+}
 impl NotFound for Attachment {
     const NOT_FOUND: &'static str = "That file isn't available.";
 }
@@ -112,6 +119,7 @@ routed_models!(
     Thread,
     QueuedMessage,
     Secret,
+    Question,
     Attachment,
     ProviderTask,
 );

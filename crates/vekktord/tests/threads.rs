@@ -1,7 +1,7 @@
 mod support;
 
 use app::jobs::RunTurn;
-use app::models::{Message, Thread, Turn, TurnStatus};
+use app::models::{Message, Question, QuestionStatus, Thread, Turn, TurnStatus};
 use app::threads::{parse_content, placeholder_title, require_model};
 use laravel::queue;
 use laravel::testing::prelude::*;
@@ -440,6 +440,44 @@ async fn a_message_page_matches_the_contract(app: Application) -> laravel::Resul
             .await?
             .is_some()
     );
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_message_page_carries_settled_questions_only(app: Application) -> laravel::Result<()> {
+    let seeded = support::seed().await?;
+    let mut answered = seeded.question.clone();
+    laravel::model::update!(answered {
+        status: QuestionStatus::Answered
+    })
+    .await?;
+    let open = laravel::model::create!(Question {
+        thread_id: seeded.thread.id,
+        turn_id: seeded.turn.id,
+        tool_use_id: "toolu_02",
+        questions: laravel::db::Json(Vec::new()),
+        status: QuestionStatus::Open,
+        answers: laravel::db::Json(Vec::new()),
+        created_at: seeded.question.created_at,
+    })
+    .await?;
+    let token = support::token().await;
+    let page: protocol::MessagePage = serde_json::from_value(
+        app.get(&format!("/api/threads/{}/messages", seeded.thread.id))
+            .client(&token)
+            .await
+            .json(),
+    )?;
+    let ids: Vec<_> = page
+        .questions
+        .iter()
+        .map(|question| question.id.0)
+        .collect();
+    assert_eq!(ids, vec![answered.id]);
+    assert!(!ids.contains(&open.id));
+    let turn_ids: Vec<_> = page.turns.iter().map(|turn| turn.id.0).collect();
+    assert_eq!(turn_ids, vec![seeded.turn.id]);
+    assert!(page.messages.iter().all(|message| !message.hidden));
     Ok(())
 }
 

@@ -14,8 +14,8 @@ use crate::commands::{self, WRITE_ATTEMPTS};
 use crate::errors::{ApiError, NOT_FOUND_FALLBACK};
 use crate::jobs::RunTurn;
 use crate::models::{
-    self, Attachment, Message, Project, QueuedMessage, Role, SetupStatus, Task, TaskStatus, Thread,
-    ToolEvent, Turn, TurnStatus, Worktree,
+    self, Attachment, Message, Project, Question, QuestionStatus, QueuedMessage, Role, SetupStatus,
+    Task, TaskStatus, Thread, ToolEvent, Turn, TurnStatus, Worktree,
 };
 use crate::worktrees::{self, REPOSITORY_NOT_READY, stored_precision};
 
@@ -515,15 +515,17 @@ pub async fn page(
     db::transaction(async move |_tx| {
         let thread = live_thread(thread_id.0).await?;
         let mut query = Message::query().filter(Message::thread_id.eq(thread.id));
+        let mut cursor = None;
         if let Some(before) = before {
-            let cursor = Message::find(before.0)
+            let found = Message::find(before.0)
                 .await?
                 .filter(|message| message.thread_id == thread.id)
                 .ok_or_else(|| ApiError::NotFound(NOT_FOUND_FALLBACK.to_owned()))?;
             query = query.filter(
-                Message::created_at.lt(cursor.created_at)
-                    | (Message::created_at.eq(cursor.created_at) & Message::id.lt(cursor.id)),
+                Message::created_at.lt(found.created_at)
+                    | (Message::created_at.eq(found.created_at) & Message::id.lt(found.id)),
             );
+            cursor = Some(found);
         }
         let mut messages = query
             .order_by(Message::created_at.desc())
@@ -557,6 +559,27 @@ pub async fn page(
                     .await?,
             )
         };
+        let mut questions_query = Question::query()
+            .filter(Question::thread_id.eq(thread.id) & Question::status.ne(QuestionStatus::Open));
+        if has_more && let Some(oldest) = messages.first() {
+            questions_query = questions_query.filter(Question::created_at.ge(oldest.created_at));
+        }
+        if let Some(cursor) = &cursor {
+            questions_query = questions_query.filter(Question::created_at.lt(cursor.created_at));
+        }
+        let questions = questions_query
+            .order_by(Question::created_at.asc())
+            .get()
+            .await?;
+        let turn_ids: Vec<Ulid> = messages
+            .iter()
+            .filter_map(|message| message.turn_id)
+            .collect();
+        let turns = Turn::query()
+            .filter(Turn::id.is_in(turn_ids))
+            .order_by(Turn::created_at.asc())
+            .get()
+            .await?;
         let (checklist, checklist_tasks, checklist_agent_runs) = match before {
             None => match checklist::view(ThreadId(thread.id)).await? {
                 Some((checklist, tasks, runs)) => (Some(checklist), tasks, runs),
@@ -569,6 +592,8 @@ pub async fn page(
             tool_events: tool_events.iter().map(Into::into).collect(),
             tasks: tasks.iter().map(Into::into).collect(),
             attachments: attachments.iter().map(Into::into).collect(),
+            questions: questions.iter().map(Into::into).collect(),
+            turns: turns.iter().map(Into::into).collect(),
             checklist,
             checklist_tasks,
             checklist_agent_runs,

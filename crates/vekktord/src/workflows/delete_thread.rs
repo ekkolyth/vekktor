@@ -14,7 +14,8 @@ use crate::commands::WRITE_ATTEMPTS;
 use crate::errors::ApiError;
 use crate::git;
 use crate::models::{
-    Attachment, Message, QueuedMessage, Secret, Task, Thread, ToolEvent, Turn, Worktree,
+    Attachment, Message, PrLink, Question, QueuedMessage, Secret, Task, Thread, ToolEvent, Turn,
+    Worktree,
 };
 use crate::providers_runtime::ProviderFactory;
 use crate::session_cleanup;
@@ -142,6 +143,9 @@ pub async fn delete_page(thread_id: ThreadId, budget: usize) -> laravel::Result<
         page!(Attachment, Attachment::thread_id.eq(thread_id));
         page!(QueuedMessage, QueuedMessage::thread_id.eq(thread_id));
         page!(Secret, Secret::thread_id.eq(thread_id));
+        // a question points at its turn, so it goes before the turns
+        page!(Question, Question::thread_id.eq(thread_id));
+        page!(PrLink, PrLink::thread_id.eq(thread_id));
         // turns point at their user message, so they go first
         page!(Turn, Turn::thread_id.eq(thread_id));
         page!(Message, Message::thread_id.eq(thread_id));

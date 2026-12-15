@@ -71,6 +71,20 @@ async fn the_snapshot_holds_live_rows_and_the_current_sequence(
         vec![protocol::Secret::from(&seeded.secret)]
     );
     assert_eq!(
+        snapshot.open_questions,
+        vec![protocol::Question::from(&seeded.question)]
+    );
+    assert_eq!(
+        snapshot.pr_links,
+        vec![protocol::PrLink::from(&seeded.pr_link)]
+    );
+    assert!(
+        snapshot
+            .queued_attachments
+            .iter()
+            .all(|attachment| attachment.message_id.is_none())
+    );
+    assert_eq!(
         snapshot.providers,
         vec![protocol::ProviderStatus::try_from(&seeded.provider_status)?]
     );
@@ -78,6 +92,34 @@ async fn the_snapshot_holds_live_rows_and_the_current_sequence(
         snapshot.provider_tasks,
         vec![protocol::ProviderTask::from(&seeded.provider_task)]
     );
+    Ok(())
+}
+
+#[laravel::test]
+async fn the_snapshot_holds_attachments_staged_on_a_queued_message(
+    _app: Application,
+) -> laravel::Result<()> {
+    let seeded = support::seed().await?;
+    let staged = create!(app::models::Attachment {
+        thread_id: seeded.thread.id,
+        message_id: None,
+        queued_message_id: Some(seeded.queued_message.id),
+        name: "notes.txt",
+        mime: "text/plain",
+        size_bytes: 12,
+        storage_path: "attachments/notes.txt",
+        created_at: seeded.queued_message.created_at,
+    })
+    .await?;
+
+    let snapshot = app::http::handlers::snapshot::build().await?;
+
+    let ids: Vec<_> = snapshot
+        .queued_attachments
+        .iter()
+        .map(|attachment| attachment.id.0)
+        .collect();
+    assert_eq!(ids, vec![staged.id]);
     Ok(())
 }
 

@@ -37,4 +37,6 @@ column_enums! {
     SecretStatus { Pending, Saved, Declined }
     ProviderTaskKind { SignIn, Update }
     ProviderTaskStatus { Pending, Running, Waiting, Completed, Failed, Canceled }
+    QuestionStatus { Open, Answered, Dismissed }
+    PrState { Open, Merged, Closed }
 }

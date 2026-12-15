@@ -141,6 +141,8 @@ pub struct Seeded {
     pub queued_message: QueuedMessage,
     pub attachment: Attachment,
     pub secret: Secret,
+    pub question: Question,
+    pub pr_link: PrLink,
     pub provider_status: ProviderStatus,
     pub provider_task: ProviderTask,
 }
@@ -313,6 +315,41 @@ pub async fn seed() -> laravel::Result<Seeded> {
         .await?;
         changes::record(Entity::Secret((&secret).into())).await?;
 
+        let question = create!(Question {
+            thread_id: thread.id,
+            turn_id: turn.id,
+            tool_use_id: "toolu_01",
+            questions: Json(vec![protocol::AskedQuestion {
+                id: "q1".to_owned(),
+                question: "Which **database**?".to_owned(),
+                header: "Database".to_owned(),
+                multi_select: false,
+                is_secret: false,
+                options: vec![protocol::QuestionOption {
+                    label: "Postgres".to_owned(),
+                    description: "Relational".to_owned(),
+                    preview: Some("DATABASE_URL=postgres://".to_owned()),
+                }],
+            }]),
+            status: QuestionStatus::Open,
+            answers: Json(Vec::new()),
+            created_at: now,
+        })
+        .await?;
+        changes::record(Entity::Question((&question).into())).await?;
+
+        let pr_link = create!(PrLink {
+            thread_id: thread.id,
+            repo: "ekkolyth/ekko-os",
+            number: 240,
+            url: "https://github.com/ekkolyth/ekko-os/pull/240",
+            state: PrState::Open,
+            created_at: now,
+            updated_at: now,
+        })
+        .await?;
+        changes::record(Entity::PrLink((&pr_link).into())).await?;
+
         let provider_status = create!(ProviderStatus {
             provider: "claude",
             signed_in: true,
@@ -367,6 +404,8 @@ pub async fn seed() -> laravel::Result<Seeded> {
             queued_message,
             attachment,
             secret,
+            question,
+            pr_link,
             provider_status,
             provider_task,
         })
