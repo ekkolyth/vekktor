@@ -78,12 +78,7 @@ async fn the_snapshot_holds_live_rows_and_the_current_sequence(
         snapshot.pr_links,
         vec![protocol::PrLink::from(&seeded.pr_link)]
     );
-    assert!(
-        snapshot
-            .queued_attachments
-            .iter()
-            .all(|attachment| attachment.message_id.is_none())
-    );
+    assert!(snapshot.queued_attachments.is_empty());
     assert_eq!(
         snapshot.providers,
         vec![protocol::ProviderStatus::try_from(&seeded.provider_status)?]
@@ -108,6 +103,17 @@ async fn the_snapshot_holds_attachments_staged_on_a_queued_message(
         mime: "text/plain",
         size_bytes: 12,
         storage_path: "attachments/notes.txt",
+        created_at: seeded.queued_message.created_at,
+    })
+    .await?;
+    create!(app::models::Attachment {
+        thread_id: seeded.thread.id,
+        message_id: seeded.attachment.message_id,
+        queued_message_id: Some(seeded.queued_message.id),
+        name: "sent.txt",
+        mime: "text/plain",
+        size_bytes: 8,
+        storage_path: "attachments/sent.txt",
         created_at: seeded.queued_message.created_at,
     })
     .await?;
