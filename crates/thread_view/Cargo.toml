@@ -13,7 +13,24 @@ doctest = false
 
 [dependencies]
 composer.workspace = true
-gpui-kit.workspace = true
+gpui-kit = { workspace = true, features = [
+    "tree-sitter-typescript",
+    "tree-sitter-tsx",
+    "tree-sitter-javascript",
+    "tree-sitter-go",
+    "tree-sitter-rust",
+    "tree-sitter-python",
+    "tree-sitter-lua",
+    "tree-sitter-swift",
+    "tree-sitter-kotlin",
+    "tree-sitter-bash",
+    "tree-sitter-css",
+    "tree-sitter-html",
+    "tree-sitter-yaml",
+    "tree-sitter-toml",
+    "tree-sitter-sql",
+    "tree-sitter-markdown",
+] }
 jiff.workspace = true
 log.workspace = true
 protocol.workspace = true

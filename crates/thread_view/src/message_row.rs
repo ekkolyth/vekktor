@@ -18,6 +18,7 @@ use gpui_kit::{
 use protocol::attachments::is_image;
 use protocol::{Role, Task, ToolEvent};
 
+use crate::file_link::{find_file_link, open_external_link};
 use crate::{ThreadView, subagent_card, toggle_listener, tool_step};
 
 pub(crate) fn render(entity: &Entity<ThreadView>, ix: usize, cx: &App) -> AnyElement {
@@ -101,10 +102,17 @@ pub(crate) fn render(entity: &Entity<ThreadView>, ix: usize, cx: &App) -> AnyEle
                         )
                         .content(TextView::new(state).selectable(true))
                 });
+            let link_view = entity.clone();
             let body = view.bodies.get(&message.id).map(|state| {
                 TextView::new(state)
                     .selectable(true)
                     .stream_fade(message.streaming)
+                    .on_link_click(move |href, _, window, cx| match find_file_link(href) {
+                        Some(link) => {
+                            link_view.update(cx, |view, cx| view.open_file(link, window, cx))
+                        }
+                        None => open_external_link(href, cx),
+                    })
             });
             let mut steps: Vec<&ToolEvent> = events
                 .iter()

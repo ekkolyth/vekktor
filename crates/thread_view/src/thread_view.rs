@@ -1,5 +1,7 @@
 mod attachment_preview;
 mod details_row;
+mod file_link;
+mod file_viewer;
 mod message_row;
 mod secret_card;
 mod subagent_card;
@@ -17,9 +19,9 @@ use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerStat
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{WindowExt as _, v_flex};
 use gpui_kit::{
-    App, AppContext as _, ClickEvent, Context, ElementId, Entity, InteractiveElement as _,
-    IntoElement, ParentElement as _, Pixels, Render, Styled as _, Subscription, Window, div,
-    prelude::FluentBuilder as _, px,
+    App, AppContext as _, ClickEvent, Context, DismissEvent, ElementId, Entity,
+    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, Styled as _,
+    Subscription, Window, div, prelude::FluentBuilder as _, px,
 };
 use protocol::{AttachmentId, MessageId, Role, SecretId, ThreadAction, ThreadId};
 use runner_client::commands::{Interrupt, SendMessage, UpdateThreadCmd};
@@ -27,6 +29,8 @@ use runner_client::{ConnectionState, Runner, RunnerStore, StoreEvent, Transcript
 use thread_list::status::{ThreadStatus, is_working, pending_input, thread_status};
 
 use crate::attachment_preview::Preview;
+use crate::file_link::{FileLink, link_inline_file_paths};
+use crate::file_viewer::FileViewer;
 
 pub fn init(_: &mut App) {}
 
@@ -66,6 +70,8 @@ pub struct ThreadView {
     queue: Entity<QueuePanel>,
     /// Made once the thread's row arrives, since it fixes the provider and model.
     composer: Option<(Entity<Composer>, Subscription)>,
+    file_viewer: Option<Entity<FileViewer>>,
+    _file_viewer_dismiss: Option<Subscription>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -111,6 +117,8 @@ impl ThreadView {
             checklist,
             queue,
             composer: None,
+            file_viewer: None,
+            _file_viewer_dismiss: None,
             _subscriptions: subscriptions,
         };
         view.refresh(window, cx);
@@ -307,7 +315,7 @@ impl ThreadView {
             .collect();
         for (id, body, thinking) in texts {
             if let Some(body) = body {
-                set_or_insert(&mut self.bodies, id, &body, cx);
+                set_or_insert(&mut self.bodies, id, &link_inline_file_paths(&body), cx);
             }
             if let Some(thinking) = thinking {
                 set_or_insert(&mut self.thinking, id, &thinking, cx);
@@ -328,7 +336,10 @@ impl ThreadView {
             return;
         };
         if let Some(body) = self.bodies.get(&message.id) {
-            body.update(cx, |state, cx| state.set_text(&message.content, cx));
+            {
+                let text = link_inline_file_paths(&message.content);
+                body.update(cx, |state, cx| state.set_text(&text, cx));
+            }
         }
         if let (Some(thinking), Some(text)) = (self.thinking.get(&message.id), &message.thinking) {
             thinking.update(cx, |state, cx| state.set_text(text, cx));
@@ -451,6 +462,24 @@ impl ThreadView {
             .detach();
     }
 
+    pub(crate) fn open_file(
+        &mut self,
+        link: FileLink,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let runner = self.runner.clone();
+        let thread = self.thread_id;
+        let viewer = cx.new(|cx| FileViewer::new(runner, thread, link, window, cx));
+        self._file_viewer_dismiss = Some(cx.subscribe(&viewer, |this, _, _: &DismissEvent, cx| {
+            this.file_viewer = None;
+            this._file_viewer_dismiss = None;
+            cx.notify();
+        }));
+        self.file_viewer = Some(viewer);
+        cx.notify();
+    }
+
     fn toggle(&mut self, key: &str, ix: usize, cx: &mut Context<Self>) {
         if !self.expanded.remove(key) {
             self.expanded.insert(key.to_string());
@@ -548,7 +577,8 @@ impl Render for ThreadView {
                     .flex_1()
                     .min_h_0()
                     .relative()
-                    .child(messages),
+                    .child(messages)
+                    .children(self.file_viewer.clone()),
             )
             .when(!secrets.is_empty() || usage_limit.is_some(), |stack| {
                 stack.child(
@@ -593,7 +623,10 @@ pub(crate) mod tests {
     use gpui_kit::base::test_support::texts;
     use gpui_kit::component::theme::{Theme, ThemeMode};
     use gpui_kit::test::TestWindowExt as _;
-    use gpui_kit::{AnyWindowHandle, ScrollDelta, SharedString, TestAppContext, Window, point, px};
+    use gpui_kit::{
+        AnyWindowHandle, Focusable as _, ScrollDelta, SharedString, TestAppContext, Window, point,
+        px,
+    };
     use runner_client::test_support::{
         FakeConnector, FakeDaemon, connect, sample, sample_value, sse_change,
     };
@@ -1770,5 +1803,294 @@ pub(crate) mod tests {
             })
             .unwrap();
         }
+    }
+
+    fn file_key(fixture: &Fixture, path: &str) -> String {
+        format!(
+            "GET /api/threads/{}/file?path={}",
+            fixture.thread.0,
+            path.replace('/', "%2F")
+        )
+    }
+
+    fn file_requests(fixture: &Fixture) -> Vec<String> {
+        let prefix = format!("GET /api/threads/{}/file?", fixture.thread.0);
+        fixture
+            .daemon
+            .requests()
+            .into_iter()
+            .map(|request| request.0)
+            .filter(|key| key.starts_with(&prefix))
+            .collect()
+    }
+
+    fn open_file(fixture: &Fixture, path: &str, line: Option<u32>, cx: &mut TestAppContext) {
+        cx.update_window(fixture.window, |_, window, cx| {
+            let link = FileLink {
+                path: path.into(),
+                line,
+            };
+            fixture
+                .view
+                .update(cx, |view, cx| view.open_file(link, window, cx));
+        })
+        .unwrap();
+    }
+
+    fn has_viewer(fixture: &Fixture, cx: &mut TestAppContext) -> bool {
+        cx.update(|cx| fixture.view.read(cx).file_viewer.is_some())
+    }
+
+    fn click_painted(window: &mut Window, text: &str, cx: &mut App) {
+        window.render_frame(cx);
+        let bounds = texts(window)
+            .into_iter()
+            .find(|snapshot| snapshot.text() == text)
+            .unwrap_or_else(|| panic!("{text} is not painted"))
+            .bounds();
+        let slot = window.try_find("messages-slot").expect("slot").bounds();
+        // the painted text spans the whole line, so the click lands on its first characters
+        let start = bounds.origin + point(px(4.), bounds.size.height / 2.);
+        window.click_at("messages-slot", start - slot.origin, cx);
+    }
+
+    fn push_reply(fixture: &Fixture, content: &str, cx: &mut TestAppContext) {
+        let page: protocol::MessagePage = sample("message-page.json");
+        let last = page.messages.last().unwrap();
+        let mut reply = last.clone();
+        reply.id = protocol::MessageId(ulid::Ulid::from_parts(last.id.0.timestamp_ms() + 1, 0));
+        reply.role = protocol::Role::Assistant;
+        reply.content = content.into();
+        reply.thinking = None;
+        reply.streaming = false;
+        reply.error = None;
+        push(fixture, 90_001, protocol::Entity::Message(reply), cx);
+    }
+
+    fn file_sample(path: &str, content: &str, truncated: bool) -> serde_json::Value {
+        let mut file = sample_value("file-content.json");
+        file["path"] = json!(path);
+        file["content"] = json!(content);
+        file["truncated"] = json!(truncated);
+        file
+    }
+
+    #[gpui_kit::test]
+    fn body_links_open_files_or_the_browser(cx: &mut TestAppContext) {
+        let fixture = open_thread(cx);
+        push_reply(
+            &fixture,
+            "[the spec](docs/a.md#L3)\n\n`src/b.rs:9`\n\n[the site](https://example.com)",
+            cx,
+        );
+        cx.update_window(fixture.window, |_, window, cx| {
+            click_painted(window, "the site", cx);
+        })
+        .unwrap();
+        assert!(!has_viewer(&fixture, cx));
+        assert_eq!(cx.opened_url().as_deref(), Some("https://example.com"));
+
+        cx.update_window(fixture.window, |_, window, cx| {
+            click_painted(window, "the spec", cx);
+        })
+        .unwrap();
+        assert!(has_viewer(&fixture, cx));
+        cx.run_until_parked();
+        assert_eq!(file_requests(&fixture), [file_key(&fixture, "docs/a.md")]);
+
+        cx.update_window(fixture.window, |_, window, cx| {
+            click_painted(window, "src/b.rs:9", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            file_requests(&fixture).last(),
+            Some(&file_key(&fixture, "src/b.rs"))
+        );
+    }
+
+    #[gpui_kit::test]
+    fn viewer_states_follow_the_read(cx: &mut TestAppContext) {
+        let fixture = open_thread(cx);
+        let error = |code: &str| json!({ "code": code, "message": "x" });
+        fixture.daemon.respond(
+            &file_key(&fixture, "src/main.rs"),
+            200,
+            file_sample("src/main.rs", "fn main() {}\n", true),
+        );
+        fixture
+            .daemon
+            .respond(&file_key(&fixture, "gone.md"), 404, error("not_found"));
+        fixture.daemon.respond(
+            &file_key(&fixture, "outside.md"),
+            422,
+            error("outside_worktree"),
+        );
+        fixture
+            .daemon
+            .respond(&file_key(&fixture, "image.json"), 422, error("binary"));
+
+        open_file(&fixture, "src/main.rs", None, cx);
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("file-viewer-loading").is_some());
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.render_frame(cx);
+            let text = painted(window);
+            for expected in [
+                "main.rs",
+                "src",
+                "Copy path",
+                "Close",
+                "Showing the first 256 KB.",
+            ] {
+                assert!(text.iter().any(|t| t == expected), "{expected}: {text:?}");
+            }
+            assert!(window.try_find("file-viewer-loading").is_none());
+        })
+        .unwrap();
+
+        for (path, message) in [
+            ("gone.md", "File not found."),
+            ("outside.md", "This file is outside the thread's worktree."),
+            ("image.json", "Can't preview this file."),
+        ] {
+            open_file(&fixture, path, None, cx);
+            cx.run_until_parked();
+            cx.update_window(fixture.window, |_, window, cx| {
+                window.render_frame(cx);
+                assert!(painted(window).iter().any(|t| t == message), "{message}");
+            })
+            .unwrap();
+        }
+
+        fixture.runner.update(cx, |runner, cx| {
+            runner.set_state_for_test(ConnectionState::Reconnecting { attempt: 1 }, cx)
+        });
+        let offline_count = |cx: &mut TestAppContext| {
+            cx.update_window(fixture.window, |_, window, cx| {
+                window.render_frame(cx);
+                painted(window)
+                    .iter()
+                    .filter(|t| *t == "Runner offline")
+                    .count()
+            })
+            .unwrap()
+        };
+        // the details row already says it, so the viewer's own line is the second
+        let before = offline_count(cx);
+        open_file(&fixture, "src/main.rs", None, cx);
+        cx.run_until_parked();
+        assert_eq!(offline_count(cx), before + 1);
+    }
+
+    #[gpui_kit::test]
+    fn the_target_line_is_selected_and_scrolled_into_view(cx: &mut TestAppContext) {
+        let fixture = open_thread(cx);
+        let content: String = (1..=300)
+            .map(|n| format!("let line_{n} = {n};\n"))
+            .collect();
+        fixture.daemon.respond(
+            &file_key(&fixture, "src/long.rs"),
+            200,
+            file_sample("src/long.rs", &content, false),
+        );
+        open_file(&fixture, "src/long.rs", Some(250), cx);
+        cx.run_until_parked();
+        for _ in 0..3 {
+            cx.update_window(fixture.window, |_, window, cx| window.render_frame(cx))
+                .unwrap();
+            cx.run_until_parked();
+        }
+        let (selected, scroll_y) = cx.update(|cx| {
+            let viewer = fixture.view.read(cx).file_viewer.clone().unwrap();
+            viewer.read(cx).code_view(cx).expect("code file")
+        });
+        assert_eq!(selected, "let line_250 = 250;");
+        assert!(
+            scroll_y < -1000.,
+            "line 250 is below the first screen: {scroll_y}"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn viewer_closes_on_escape_and_close(cx: &mut TestAppContext) {
+        let fixture = open_thread(cx);
+        fixture.daemon.respond(
+            &file_key(&fixture, "src/main.rs"),
+            200,
+            file_sample("src/main.rs", "fn main() {}\n", false),
+        );
+        open_file(&fixture, "src/main.rs", None, cx);
+        cx.run_until_parked();
+        cx.update_window(fixture.window, |_, window, cx| {
+            let viewer = fixture.view.read(cx).file_viewer.clone().unwrap();
+            assert!(viewer.focus_handle(cx).contains_focused(window, cx));
+            window.press("escape", cx);
+        })
+        .unwrap();
+        assert!(!has_viewer(&fixture, cx));
+
+        open_file(&fixture, "src/main.rs", None, cx);
+        cx.run_until_parked();
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.click("file-viewer-close", cx)
+        })
+        .unwrap();
+        assert!(!has_viewer(&fixture, cx));
+    }
+
+    #[gpui_kit::test]
+    fn markdown_files_render_and_follow_relative_links(cx: &mut TestAppContext) {
+        let fixture = open_thread(cx);
+        fixture.daemon.respond(
+            &file_key(&fixture, "docs/specs/a.md"),
+            200,
+            file_sample("docs/specs/a.md", "[the plan](../plans/x.md)", false),
+        );
+        fixture.daemon.respond(
+            &file_key(&fixture, "docs/plans/x.md"),
+            200,
+            file_sample("docs/plans/x.md", "second file", false),
+        );
+        open_file(&fixture, "docs/specs/a.md", None, cx);
+        cx.run_until_parked();
+        cx.update_window(fixture.window, |_, window, cx| {
+            click_painted(window, "the plan", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            file_requests(&fixture).last(),
+            Some(&file_key(&fixture, "docs/plans/x.md"))
+        );
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(painted(window).iter().any(|t| t == "second file"));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn copy_path_writes_the_clipboard(cx: &mut TestAppContext) {
+        let fixture = open_thread(cx);
+        fixture.daemon.respond(
+            &file_key(&fixture, "src/main.rs"),
+            200,
+            file_sample("src/main.rs", "fn main() {}\n", false),
+        );
+        open_file(&fixture, "src/main.rs", None, cx);
+        cx.run_until_parked();
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.click("file-viewer-copy", cx)
+        })
+        .unwrap();
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some("src/main.rs".to_string())
+        );
     }
 }
