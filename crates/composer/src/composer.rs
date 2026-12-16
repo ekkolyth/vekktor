@@ -599,7 +599,7 @@ impl Render for Composer {
                 menu.menu("Add attachments", Box::new(AddAttachments))
                     .action_context(focus.clone())
             });
-        let action = if self.running && empty && self.answering.is_none() {
+        let action = if self.running && empty {
             Button::new("composer-stop")
                 .icon(IconName::Square)
                 .tooltip("Stop replying")
@@ -869,6 +869,26 @@ pub(crate) mod tests {
         })
         .unwrap();
         assert!(matches!(fixture.events.borrow()[0], ComposerEvent::Stop));
+    }
+
+    #[gpui_kit::test]
+    fn stop_stays_available_while_a_question_is_open(cx: &mut TestAppContext) {
+        let fixture = open_composer(cx, Some(protocol::Provider::Claude));
+        cx.update_window(fixture.window, |_, window, cx| {
+            fixture.composer.update(cx, |c, cx| {
+                c.set_running(true, window, cx);
+                c.set_answering(Some(Answering { secret: false }), window, cx)
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("composer-stop").is_some());
+            assert!(window.try_find("composer-send").is_none());
+            window.click("composer-stop", cx);
+        })
+        .unwrap();
+        assert!(matches!(
+            &fixture.events.borrow()[..],
+            [ComposerEvent::Stop]
+        ));
     }
 
     fn type_text(fixture: &Fixture, cx: &mut TestAppContext, text: &str) {
