@@ -798,8 +798,9 @@ mod tests {
         page["checklist"] = checklist;
         page["checklist_tasks"] = json!(with_checklist(tasks));
         page["checklist_agent_runs"] = json!(with_checklist(runs));
-        let client_file = tempfile::tempdir().unwrap().keep().join("client.json");
-        let harness = open_view(
+        let dir = tempfile::tempdir().unwrap();
+        let client_file = dir.path().join("client.json");
+        let mut harness = open_view(
             cx,
             sample_value("snapshot.json"),
             |daemon| {
@@ -814,6 +815,7 @@ mod tests {
                 ChecklistPanel::new(runner, thread, cx)
             },
         );
+        harness.dir = Some(dir);
         harness
             .runner
             .update(cx, |runner, cx| runner.load_older(thread, cx))

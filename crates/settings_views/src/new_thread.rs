@@ -405,6 +405,14 @@ mod tests {
     }
 
     fn open_remembering(cx: &mut TestAppContext, remember_project: bool) -> Fixture {
+        open_with(cx, remember_project, |_| {})
+    }
+
+    fn open_with(
+        cx: &mut TestAppContext,
+        remember_project: bool,
+        edit: impl FnOnce(&mut serde_json::Value),
+    ) -> Fixture {
         let dir = tempfile::tempdir().unwrap();
         cx.update(|cx| {
             gpui_kit::init(cx);
@@ -416,9 +424,10 @@ mod tests {
                 cx,
             );
         });
-        let snapshot = sample_value("snapshot.json");
+        let mut snapshot = sample_value("snapshot.json");
         let project: ProjectId =
             serde_json::from_value(snapshot["projects"][0]["id"].clone()).unwrap();
+        edit(&mut snapshot);
         let daemon = FakeDaemon::paired_with(snapshot);
         daemon.respond("POST /api/threads", 204, serde_json::Value::Null);
         let stream = daemon.open_stream();
@@ -576,6 +585,24 @@ mod tests {
             );
             window.click(fixture.input.clone(), cx);
             window.input("What does this error mean?", cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(created(&fixture).project_id, None);
+    }
+
+    #[gpui_kit::test]
+    fn without_projects_the_thread_starts_as_a_chat(cx: &mut TestAppContext) {
+        let fixture = open_with(cx, false, |snapshot| {
+            snapshot["projects"] = serde_json::json!([])
+        });
+        assert_eq!(fixture.view.read_with(cx, |view, _| view.project), None);
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("new-thread-worktree").is_none());
+            window.click(fixture.input.clone(), cx);
+            window.input("Hello", cx);
             window.press("enter", cx);
         })
         .unwrap();

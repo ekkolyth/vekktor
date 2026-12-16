@@ -661,6 +661,8 @@ pub(crate) mod tests {
         pub runner: Entity<Runner>,
         /// Dropping the change stream drops the connection.
         pub stream: futures::channel::mpsc::UnboundedSender<String>,
+        /// A folder the test's view writes into, removed when the harness drops.
+        pub dir: Option<tempfile::TempDir>,
     }
 
     pub(crate) fn open_view<V: Render + 'static>(
@@ -693,6 +695,7 @@ pub(crate) mod tests {
             daemon,
             runner,
             stream,
+            dir: None,
         }
     }
 

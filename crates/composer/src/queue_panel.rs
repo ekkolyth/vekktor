@@ -43,7 +43,8 @@ impl QueuePanel {
         cx: &mut Context<QueuePanel>,
     ) -> QueuePanel {
         let store = runner.read(cx).store();
-        let subscriptions = vec![cx.subscribe_in(
+        let subscriptions =
+            vec![cx.subscribe_in(
             &store,
             window,
             move |this, _, event: &StoreEvent, _, cx| {
@@ -51,7 +52,16 @@ impl QueuePanel {
                     cx.notify();
                 }
             },
-        )];
+        ), cx.on_release(|this, cx| {
+            // the editor closes with the panel, so its hold would otherwise last until it expires
+            if let Some(editing) = this.editing.take() {
+                this.runner
+                    .update(cx, |runner, cx| {
+                        runner.send(CancelEditQueued::new(editing.id), cx)
+                    })
+                    .detach();
+            }
+        })];
         QueuePanel {
             runner,
             thread_id,
@@ -180,6 +190,7 @@ impl QueuePanel {
             .as_ref()
             .filter(|editing| editing.id == id)
             .map(|editing| editing.input.clone());
+        let is_editing = editing.is_some();
         let content: AnyElement = match editing {
             Some(input) => div()
                 .id(SharedString::from(format!("queue-edit-input-{key}")))
@@ -224,7 +235,7 @@ impl QueuePanel {
             .collect::<Vec<_>>();
         let edit_row = row.clone();
         let actions = row.turn_id.is_none().then(|| {
-            let steer = can_steer.then(|| {
+            let steer = (can_steer && !is_editing).then(|| {
                 Button::new(SharedString::from(format!("queue-steer-{key}")))
                     .ghost()
                     .xsmall()
@@ -235,20 +246,21 @@ impl QueuePanel {
                         move |_, window, cx| send(&runner, SteerQueued::new(id), window, cx)
                     })
             });
+            let send_now = (!is_editing).then(|| {
+                Button::new(SharedString::from(format!("queue-send-now-{key}")))
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Send)
+                    .tooltip("Send now")
+                    .on_click({
+                        let runner = runner.clone();
+                        move |_, window, cx| send(&runner, SendQueuedNow::new(id), window, cx)
+                    })
+            });
             h_flex()
                 .gap_1()
                 .children(steer)
-                .child(
-                    Button::new(SharedString::from(format!("queue-send-now-{key}")))
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::Send)
-                        .tooltip("Send now")
-                        .on_click({
-                            let runner = runner.clone();
-                            move |_, window, cx| send(&runner, SendQueuedNow::new(id), window, cx)
-                        }),
-                )
+                .children(send_now)
                 .child(
                     Button::new(SharedString::from(format!("queue-edit-{key}")))
                         .ghost()
@@ -572,6 +584,71 @@ mod tests {
             .filter(|r| r.0 == format!("PATCH /api/queued/{first_id}"))
             .count();
         assert_eq!(patches, 1, "escape saves nothing");
+    }
+
+    #[gpui_kit::test]
+    fn send_now_and_steer_hide_on_the_row_being_edited(cx: &mut TestAppContext) {
+        let (harness, rows) = open_queue(cx, unchanged);
+        let (first, second) = (rows[0].id.0, rows[1].id.0);
+        cx.update_window(harness.window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(format!("queue-edit-{first}"), cx);
+            window.render_frame(cx);
+            for action in ["send-now", "steer"] {
+                assert!(
+                    window.try_find(format!("queue-{action}-{first}")).is_none(),
+                    "{action} stays hidden while the editor is open"
+                );
+            }
+            assert!(window.try_find(format!("queue-edit-{first}")).is_some());
+            assert!(window.try_find(format!("queue-remove-{first}")).is_some());
+            for action in ["send-now", "steer"] {
+                assert!(
+                    window
+                        .try_find(format!("queue-{action}-{second}"))
+                        .is_some(),
+                    "{action} on another row stays"
+                );
+            }
+            window.press("escape", cx);
+            window.render_frame(cx);
+            for action in ["send-now", "steer"] {
+                assert!(
+                    window.try_find(format!("queue-{action}-{first}")).is_some(),
+                    "{action} returns when the editor closes"
+                );
+            }
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn dropping_the_panel_releases_an_open_edit_hold(cx: &mut TestAppContext) {
+        let (harness, rows) = open_queue(cx, unchanged);
+        let first = rows[0].id.0;
+        cx.update_window(harness.window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(format!("queue-edit-{first}"), cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let route = format!("POST /api/queued/{first}/edit/cancel");
+        assert!(!requested(&harness, route.clone()));
+        let Harness {
+            window,
+            view,
+            daemon,
+            ..
+        } = harness;
+        cx.update_window(window, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+        drop(view);
+        // entities are released when effects flush
+        cx.update(|_| {});
+        cx.run_until_parked();
+        assert!(daemon.requests().iter().any(|r| r.0 == route));
     }
 
     #[gpui_kit::test]

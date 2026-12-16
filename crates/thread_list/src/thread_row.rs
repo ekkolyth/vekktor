@@ -268,7 +268,7 @@ impl ThreadRow {
             .cursor_pointer()
             .hover(|style| {
                 style
-                    .bg(theme.sidebar_accent.opacity(0.8))
+                    .bg(theme.sidebar_accent)
                     .text_color(theme.sidebar_accent_foreground)
             })
             .when(selected, |row| {
