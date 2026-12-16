@@ -1,3 +1,4 @@
+mod activity;
 mod attachment_preview;
 mod details_row;
 mod file_link;
@@ -559,10 +560,6 @@ impl Render for ThreadView {
             .into_iter()
             .map(|secret| secret_card::render(self, &view, secret, cx))
             .collect::<Vec<_>>();
-        let usage_limit = store
-            .latest_turn(self.thread_id)
-            .filter(|turn| turn.usage_limited)
-            .map(|turn| usage_limit_card::render(&self.runner, thread, turn));
 
         // Until the question card lands (a later task), the checklist holds its slot.
         let attention = self.checklist.clone();
@@ -580,14 +577,8 @@ impl Render for ThreadView {
                     .child(messages)
                     .children(self.file_viewer.clone()),
             )
-            .when(!secrets.is_empty() || usage_limit.is_some(), |stack| {
-                stack.child(
-                    column("secrets-slot")
-                        .gap_2()
-                        .pb_2()
-                        .children(secrets)
-                        .children(usage_limit),
-                )
+            .when(!secrets.is_empty(), |stack| {
+                stack.child(column("secrets-slot").gap_2().pb_2().children(secrets))
             })
             .child(column("queue-slot").pb_2().child(self.queue.clone()))
             .child(column("attention-slot").pb_2().child(attention))
@@ -877,7 +868,6 @@ pub(crate) mod tests {
             for expected in [
                 "Working on it",
                 "cargo test",
-                "Flagged",
                 "Some later steps were dropped to keep this reply within its size limit.",
                 "The runner restarted during this reply.",
             ] {
@@ -887,17 +877,41 @@ pub(crate) mod tests {
                 );
             }
             assert!(
-                !text.iter().any(|t| t == "test result: ok"),
-                "tool output starts collapsed"
+                !text.iter().any(|t| t == "Flagged"),
+                "a running reply shows one live line, not its steps"
             );
+        })
+        .unwrap();
+        reply.streaming = false;
+        push(
+            &fixture,
+            90_003,
+            protocol::Entity::Message(reply.clone()),
+            cx,
+        );
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                painted(window)
+                    .iter()
+                    .any(|t| t == "Worked for 30s · 1 step"),
+                "{:?}",
+                painted(window)
+            );
+            window.click(SharedString::from(format!("activity-{}", reply.id.0)), cx);
+            window.render_frame(cx);
             window.click(SharedString::from(format!("tool-{}", tool.id.0)), cx);
             window.render_frame(cx);
             let text = painted(window);
-            assert!(text.iter().any(|t| t.contains("test result: ok")));
-            assert!(text.iter().any(|t| t == "Output shortened to fit."));
+            for expected in ["Flagged", "test result: ok", "Output shortened to fit."] {
+                assert!(
+                    text.iter().any(|t| t.contains(expected)),
+                    "{expected}: {text:?}"
+                );
+            }
             assert!(
                 !text.iter().any(|t| t == "Plan the change"),
-                "thinking starts collapsed"
+                "reasoning starts collapsed"
             );
         })
         .unwrap();
@@ -947,7 +961,7 @@ pub(crate) mod tests {
 
         cx.update_window(fixture.window, |_, window, cx| {
             window.render_frame(cx);
-            window.click(SharedString::from(format!("thinking-{}", reply.id.0)), cx);
+            window.click(SharedString::from(format!("reasoning-{}", reply.id.0)), cx);
             window.render_frame(cx);
             let text = painted(window);
             for expected in [
@@ -1108,6 +1122,9 @@ pub(crate) mod tests {
         task.parent_task_id = None;
         task.description = "Survey the crate".into();
         task.status = protocol::TaskStatus::Completed;
+        task.subagent_type = Some("explorer".into());
+        task.last_tool = Some("Grep".into());
+        task.summary = Some("Found three callers".into());
         let mut step: protocol::ToolEvent = row("change-tool-event.json");
         step.id = protocol::ToolEventId::new();
         step.message_id = reply.id;
@@ -1123,10 +1140,31 @@ pub(crate) mod tests {
             assert!(text.iter().any(|t| t == "Survey the crate"), "{text:?}");
             assert!(text.iter().any(|t| t == "Completed"));
             assert!(
+                !text.iter().any(|t| t.contains("Found three callers")),
+                "details start collapsed"
+            );
+            window.click(SharedString::from(format!("subagent-{}", task.id.0)), cx);
+            window.render_frame(cx);
+            let text = painted(window);
+            for expected in ["explorer", "Grep", "Found three callers"] {
+                assert!(
+                    text.iter().any(|t| t.contains(expected)),
+                    "{expected}: {text:?}"
+                );
+            }
+            assert!(
+                text.iter()
+                    .any(|t| t.starts_with("Worked for ") && t.ends_with(" · 1 step")),
+                "the subagent's own activity summary: {text:?}"
+            );
+            assert!(
                 !text.iter().any(|t| t == "Tracking ended · Read"),
                 "nested steps start collapsed"
             );
-            window.click(SharedString::from(format!("subagent-{}", task.id.0)), cx);
+            window.click(
+                SharedString::from(format!("subagent-activity-{}", task.id.0)),
+                cx,
+            );
             window.render_frame(cx);
             assert!(
                 painted(window).iter().any(|t| t == "Tracking ended · Read"),
@@ -2092,5 +2130,340 @@ pub(crate) mod tests {
             cx.read_from_clipboard().and_then(|item| item.text()),
             Some("src/main.rs".to_string())
         );
+    }
+
+    const TINY_PNG: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0xF8,
+        0xCF, 0xC0, 0xF0, 0x1F, 0x00, 0x05, 0x00, 0x01, 0xFF, 0x89, 0x99, 0x3D, 0x1D, 0x00, 0x00,
+        0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+
+    fn page_reply() -> protocol::Message {
+        sample::<protocol::MessagePage>("message-page.json").messages[1].clone()
+    }
+
+    fn step(
+        reply: protocol::MessageId,
+        name: &str,
+        preview: Option<&str>,
+        started: &str,
+        completed: Option<&str>,
+    ) -> protocol::ToolEvent {
+        let mut event: protocol::ToolEvent = row("change-tool-event.json");
+        event.id = protocol::ToolEventId::new();
+        event.message_id = reply;
+        event.task_id = None;
+        event.name = name.into();
+        event.preview = preview.map(Into::into);
+        event.progress = None;
+        event.output = None;
+        event.output_truncated = false;
+        event.risk_flagged = false;
+        event.started_at = started.parse().unwrap();
+        event.completed_at = completed.map(|at| at.parse().unwrap());
+        event.status = if completed.is_some() {
+            protocol::ToolStatus::Complete
+        } else {
+            protocol::ToolStatus::Running
+        };
+        event
+    }
+
+    /// The frozen page with its reply finished, its turn at `status`, and `events` as its steps.
+    fn finished_reply_page(status: &str, events: &[protocol::ToolEvent]) -> serde_json::Value {
+        let mut page = sample_value("message-page.json");
+        page["messages"][1]["streaming"] = json!(false);
+        page["turns"][0]["status"] = json!(status);
+        page["tool_events"] = serde_json::to_value(events).unwrap();
+        page["tasks"] = json!([]);
+        page
+    }
+
+    fn is_painted(window: &Window, expected: &str) -> bool {
+        painted(window).iter().any(|text| text == expected)
+    }
+
+    #[gpui_kit::test]
+    fn user_message_is_plain_text_with_skill_chips(cx: &mut TestAppContext) {
+        let fixture = open_thread(cx);
+        let page: protocol::MessagePage = sample("message-page.json");
+        let mut user = page.messages[0].clone();
+        user.content = "Run $commit please\n# not a heading".into();
+        push(&fixture, 90_501, protocol::Entity::Message(user), cx);
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.render_frame(cx);
+            for expected in ["Run ", "commit", " please", "# not a heading"] {
+                assert!(
+                    is_painted(window, expected),
+                    "{expected}: {:?}",
+                    painted(window)
+                );
+            }
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn attachments_open_or_save(cx: &mut TestAppContext) {
+        let mut page = sample_value("message-page.json");
+        let png: protocol::Attachment =
+            sample::<protocol::MessagePage>("message-page.json").attachments[0].clone();
+        let mut pdf = serde_json::to_value(&png).unwrap();
+        let pdf_id = protocol::AttachmentId::new();
+        pdf["id"] = json!(pdf_id.0.to_string());
+        pdf["name"] = json!("report.pdf");
+        pdf["mime"] = json!("application/pdf");
+        page["attachments"].as_array_mut().unwrap().push(pdf);
+        let png_key = format!("GET /api/attachments/{}", png.id.0);
+        let pdf_key = format!("GET /api/attachments/{}", pdf_id.0);
+        let fixture = open_thread_with(cx, page, |daemon| {
+            daemon.respond_bytes(&png_key, 200, "image/png", TINY_PNG.to_vec());
+            daemon.respond_bytes(&pdf_key, 200, "application/pdf", b"%PDF-1.7".to_vec());
+        });
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window
+                    .try_find(SharedString::from(format!("attachment-image-{}", png.id.0)))
+                    .is_some(),
+                "the png shows as an image"
+            );
+            assert!(is_painted(window, "report.pdf"), "the pdf shows as a badge");
+            window.click(SharedString::from(format!("attachment-{}", pdf_id.0)), cx);
+        })
+        .unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let saved = folder.path().join("report.pdf");
+        let target = saved.clone();
+        cx.simulate_new_path_selection(move |_| Some(target));
+        cx.run_until_parked();
+        assert_eq!(std::fs::read(&saved).unwrap(), b"%PDF-1.7");
+    }
+
+    #[gpui_kit::test]
+    fn finished_reply_shows_the_activity_summary(cx: &mut TestAppContext) {
+        let reply = page_reply();
+        let events: Vec<protocol::ToolEvent> = (0..7)
+            .map(|n| {
+                let started = format!("2026-12-01T10:{:02}:{:02}Z", n * 10 / 60, n * 10 % 60);
+                let completed = if n == 6 {
+                    "2026-12-01T10:02:13Z".to_string()
+                } else {
+                    format!("2026-12-01T10:{:02}:{:02}Z", n * 10 / 60, n * 10 % 60 + 5)
+                };
+                step(
+                    reply.id,
+                    "Bash",
+                    Some(&format!("step {n}")),
+                    &started,
+                    Some(&completed),
+                )
+            })
+            .collect();
+        let fixture = open_thread_with(cx, finished_reply_page("completed", &events), |_| {});
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                is_painted(window, "Worked for 2m 13s · 7 steps"),
+                "a turn from the message page: {:?}",
+                painted(window)
+            );
+            assert!(!is_painted(window, "step 0"), "steps start collapsed");
+            window.click(SharedString::from(format!("activity-{}", reply.id.0)), cx);
+            window.render_frame(cx);
+            for n in 0..7 {
+                let label = format!("step {n}");
+                assert!(is_painted(window, &label), "{label}: {:?}", painted(window));
+            }
+        })
+        .unwrap();
+
+        let mut turn = sample::<protocol::MessagePage>("message-page.json").turns[0].clone();
+        turn.status = protocol::TurnStatus::Interrupted;
+        push(&fixture, 90_601, protocol::Entity::Turn(turn), cx);
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                is_painted(window, "Interrupted · 7 steps"),
+                "{:?}",
+                painted(window)
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn running_reply_shows_one_live_line(cx: &mut TestAppContext) {
+        let fixture = open_thread(cx);
+        let mut reply = page_reply();
+        reply.id = protocol::MessageId(ulid::Ulid::new());
+        reply.turn_id = None;
+        reply.streaming = true;
+        reply.content = "Working".into();
+        push(
+            &fixture,
+            90_701,
+            protocol::Entity::Message(reply.clone()),
+            cx,
+        );
+        let read = step(
+            reply.id,
+            "Read",
+            Some("src/a.ts"),
+            "2026-12-01T10:00:00Z",
+            Some("2026-12-01T10:00:01Z"),
+        );
+        let command = step(
+            reply.id,
+            "Bash",
+            Some("cargo test"),
+            "2026-12-01T10:00:02Z",
+            None,
+        );
+        push(&fixture, 90_702, protocol::Entity::ToolEvent(read), cx);
+        push(&fixture, 90_703, protocol::Entity::ToolEvent(command), cx);
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.render_frame(cx);
+            let text = painted(window);
+            assert!(text.iter().any(|t| t == "cargo test"), "{text:?}");
+            assert!(!text.iter().any(|t| t.contains("a.ts")), "{text:?}");
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn reply_with_no_steps_shows_reasoning(cx: &mut TestAppContext) {
+        let fixture = open_thread(cx);
+        let mut reply = page_reply();
+        reply.id = protocol::MessageId(ulid::Ulid::new());
+        reply.turn_id = None;
+        reply.streaming = true;
+        reply.content = String::new();
+        reply.thinking = None;
+        push(
+            &fixture,
+            90_801,
+            protocol::Entity::Message(reply.clone()),
+            cx,
+        );
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                is_painted(window, "Reasoning"),
+                "waiting on the first token"
+            );
+            assert!(!is_painted(window, "pondering"));
+        })
+        .unwrap();
+
+        reply.thinking = Some("pondering".into());
+        push(&fixture, 90_802, protocol::Entity::Message(reply), cx);
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(is_painted(window, "Reasoning"));
+            assert!(is_painted(window, "pondering"), "{:?}", painted(window));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn step_content_shows_path_flag_detail_output(cx: &mut TestAppContext) {
+        let reply = page_reply();
+        let mut event = step(
+            reply.id,
+            "Read",
+            Some("src/a.ts:42"),
+            "2026-12-01T10:00:00Z",
+            Some("2026-12-01T10:00:03Z"),
+        );
+        event.risk_flagged = true;
+        event.progress = Some("Reading the file".into());
+        event.output = Some("export const a = 1".into());
+        event.output_truncated = true;
+        let fixture = open_thread_with(
+            cx,
+            finished_reply_page("completed", &[event.clone()]),
+            |_| {},
+        );
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(SharedString::from(format!("activity-{}", reply.id.0)), cx);
+            window.render_frame(cx);
+            assert!(is_painted(window, "a.ts"), "the title is the file name");
+            assert!(!is_painted(window, "Flagged"), "details start collapsed");
+            window.click(SharedString::from(format!("tool-{}", event.id.0)), cx);
+            window.render_frame(cx);
+            let text = painted(window);
+            for expected in ["src/a.ts", "Flagged", "Output shortened to fit."] {
+                assert!(text.iter().any(|t| t == expected), "{expected}: {text:?}");
+            }
+            assert!(
+                text.iter()
+                    .any(|t| t.contains("src/a.ts:42") && t.contains("Reading the file")),
+                "preview and progress: {text:?}"
+            );
+            window.click(SharedString::from(format!("step-path-{}", event.id.0)), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(has_viewer(&fixture, cx), "the path opens the file viewer");
+        assert_eq!(file_requests(&fixture), [file_key(&fixture, "src/a.ts")]);
+    }
+
+    #[gpui_kit::test]
+    fn usage_limit_sits_on_the_limited_reply(cx: &mut TestAppContext) {
+        let fixture = open_thread(cx);
+        push(
+            &fixture,
+            90_901,
+            protocol::Entity::Turn(limited_turn(Some("2099-01-01T10:00:00Z"))),
+            cx,
+        );
+        let reply = page_reply();
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.render_frame(cx);
+            let row = window
+                .try_find(SharedString::from(format!("reply-{}", reply.id.0)))
+                .expect("the limited reply")
+                .bounds();
+            let card = window
+                .try_find("continue-on-reset")
+                .expect("the card")
+                .bounds();
+            assert_eq!(
+                painted(window)
+                    .iter()
+                    .filter(|text| *text == "Continue on reset")
+                    .count(),
+                1,
+                "the card is not repeated under the transcript"
+            );
+            assert!(
+                card.left() >= row.left()
+                    && card.right() <= row.right()
+                    && card.top() >= row.top()
+                    && card.bottom() <= row.bottom(),
+                "{card:?} is not inside {row:?}"
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn reply_avatar_is_the_provider_logo(cx: &mut TestAppContext) {
+        let fixture = open_thread(cx);
+        let reply = page_reply();
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window
+                    .try_find(SharedString::from(format!("provider-logo-{}", reply.id.0)))
+                    .is_some()
+            );
+            assert!(!is_painted(window, "C"), "no initials avatar");
+        })
+        .unwrap();
     }
 }

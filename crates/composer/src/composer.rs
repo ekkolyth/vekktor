@@ -2,6 +2,7 @@ mod attachments;
 pub mod checklist_panel;
 pub mod details_row;
 pub mod models;
+pub mod provider_logo;
 pub mod queue_panel;
 pub mod skills;
 

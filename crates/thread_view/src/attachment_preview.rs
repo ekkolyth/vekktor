@@ -1,6 +1,9 @@
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use gpui_kit::{Context, Image, ImageFormat};
+use gpui_kit::component::WindowExt as _;
+use gpui_kit::component::notification::Notification;
+use gpui_kit::{Context, Image, ImageFormat, Window};
 use protocol::attachments::is_image;
 use protocol::{Attachment, AttachmentId, MessageId};
 
@@ -79,4 +82,89 @@ impl ThreadView {
             .detach();
         }
     }
+
+    /// Opens the image in the system viewer, from a copy in the temp folder.
+    pub(crate) fn open_image(
+        &mut self,
+        id: AttachmentId,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let request = self
+            .runner
+            .update(cx, |runner, cx| runner.fetch_attachment(id, cx));
+        let path = std::env::temp_dir().join(format!("vekktor-{}-{}", id.0, safe_file_name(name)));
+        window
+            .spawn(cx, async move |cx| {
+                let written = match request.await {
+                    Ok(bytes) => std::fs::write(&path, bytes).map_err(|error| error.to_string()),
+                    Err(error) => Err(error.user_message()),
+                };
+                cx.update(|window, cx| match written {
+                    Ok(()) => cx.open_with_system(&path),
+                    Err(message) => window.push_notification(Notification::error(message), cx),
+                })
+                .ok();
+            })
+            .detach();
+    }
+
+    /// Asks where to save the attachment, then writes its bytes there.
+    pub(crate) fn save_attachment(
+        &mut self,
+        id: AttachmentId,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let request = self
+            .runner
+            .update(cx, |runner, cx| runner.fetch_attachment(id, cx));
+        let chosen = cx.prompt_for_new_path(&download_directory(), Some(&safe_file_name(name)));
+        window
+            .spawn(cx, async move |cx| {
+                let path = match chosen.await {
+                    Ok(Ok(Some(path))) => path,
+                    // cancelled, or the picker went away with the window
+                    Ok(Ok(None)) | Err(_) => return,
+                    Ok(Err(error)) => {
+                        cx.update(|window, cx| {
+                            window.push_notification(Notification::error(error.to_string()), cx)
+                        })
+                        .ok();
+                        return;
+                    }
+                };
+                let written = match request.await {
+                    Ok(bytes) => std::fs::write(&path, bytes).map_err(|error| error.to_string()),
+                    Err(error) => Err(error.user_message()),
+                };
+                if let Err(message) = written {
+                    cx.update(|window, cx| {
+                        window.push_notification(Notification::error(message), cx)
+                    })
+                    .ok();
+                }
+            })
+            .detach();
+    }
+}
+
+/// The attachment's name without any folders, so it cannot point outside the folder it is
+/// written to.
+fn safe_file_name(name: &str) -> String {
+    Path::new(name)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("attachment")
+        .to_string()
+}
+
+fn download_directory() -> PathBuf {
+    let Some(home) = platform::user_home() else {
+        return std::env::temp_dir();
+    };
+    let downloads = home.join("Downloads");
+    if downloads.is_dir() { downloads } else { home }
 }

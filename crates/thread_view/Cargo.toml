@@ -33,6 +33,7 @@ gpui-kit = { workspace = true, features = [
 ] }
 jiff.workspace = true
 log.workspace = true
+platform.workspace = true
 protocol.workspace = true
 runner_client.workspace = true
 thread_list.workspace = true

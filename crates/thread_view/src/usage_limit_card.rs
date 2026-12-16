@@ -1,8 +1,8 @@
 use gpui_kit::base::TestTextExt as _;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::group_box::{GroupBox, GroupBoxVariants as _};
-use gpui_kit::component::h_flex;
 use gpui_kit::component::label::Label;
+use gpui_kit::component::{Sizable as _, h_flex};
 use gpui_kit::{AnyElement, Entity, IntoElement as _, ParentElement as _, Styled as _};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
@@ -12,50 +12,54 @@ use runner_client::commands::UpdateThreadCmd;
 
 use crate::send;
 
-/// Shown for whichever provider hit its usage limit.
+/// Shown on the reply of whichever provider hit its usage limit.
 pub(crate) fn render(runner: &Entity<Runner>, thread: &Thread, turn: &Turn) -> AnyElement {
     let thread_id = thread.id;
     let runner = runner.clone();
-    let content =
-        if let Some(at) = thread.continue_at {
-            h_flex()
-                .gap_2()
-                .flex_wrap()
-                .items_center()
-                .child(Label::new(format!(
-                    "Continues automatically at {}",
-                    format_continue_at(at, Timestamp::now(), &TimeZone::system())
-                )))
-                .child(Button::new("cancel-continue").label("Cancel").on_click(
-                    move |_, window, cx| {
+    let content = if let Some(at) = thread.continue_at {
+        h_flex()
+            .gap_2()
+            .flex_wrap()
+            .items_center()
+            .child(Label::new(format!(
+                "Continues automatically at {}",
+                format_continue_at(at, Timestamp::now(), &TimeZone::system())
+            )))
+            .child(
+                Button::new("cancel-continue")
+                    .outline()
+                    .small()
+                    .label("Cancel")
+                    .on_click(move |_, window, cx| {
                         send(
                             &runner,
                             UpdateThreadCmd::new(thread_id, ThreadAction::CancelContinue),
                             window,
                             cx,
                         )
-                    },
-                ))
-                .into_any_element()
-        } else if turn.usage_resets_at.is_some() {
-            // Button paints its label as a plain string, which UI tests can't read, so it is
-            // also recorded for them; outside tests `test_text` changes nothing.
-            Button::new("continue-on-reset")
-                .primary()
-                .label("Continue on reset")
-                .on_click(move |_, window, cx| {
-                    send(
-                        &runner,
-                        UpdateThreadCmd::new(thread_id, ThreadAction::ContinueOnReset),
-                        window,
-                        cx,
-                    )
-                })
-                .test_text("Continue on reset")
-                .into_any_element()
-        } else {
-            Label::new("Waiting for the usage limit to reset.").into_any_element()
-        };
+                    }),
+            )
+            .into_any_element()
+    } else if turn.usage_resets_at.is_some() {
+        // Button paints its label as a plain string, which UI tests can't read, so it is
+        // also recorded for them; outside tests `test_text` changes nothing.
+        Button::new("continue-on-reset")
+            .outline()
+            .small()
+            .label("Continue on reset")
+            .on_click(move |_, window, cx| {
+                send(
+                    &runner,
+                    UpdateThreadCmd::new(thread_id, ThreadAction::ContinueOnReset),
+                    window,
+                    cx,
+                )
+            })
+            .test_text("Continue on reset")
+            .into_any_element()
+    } else {
+        Label::new("Waiting for the usage limit to reset.").into_any_element()
+    };
     GroupBox::new()
         .id("usage-limit")
         .outline()

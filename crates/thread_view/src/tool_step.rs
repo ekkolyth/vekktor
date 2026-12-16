@@ -6,14 +6,58 @@ use gpui_kit::component::label::Label;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::text::TextView;
-use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, Entity, IntoElement as _, ParentElement as _, SharedString, Styled as _,
+    AnyElement, App, Entity, IntoElement as _, ParentElement as _, SharedString, Styled as _,
     prelude::FluentBuilder as _,
 };
 use protocol::{ToolEvent, ToolStatus};
 
+use crate::activity::{StepKind, StepLabel, step_label};
+use crate::file_link::FileLink;
 use crate::{ThreadView, toggle_listener};
+
+/// The label of a step with a notice when a running step belongs to a subagent that finished,
+/// so will never complete.
+fn label_of(event: &ToolEvent, tracking_ended: bool) -> StepLabel {
+    let mut label = step_label(&event.name, event.preview.as_deref());
+    if event.status == ToolStatus::Running && tracking_ended {
+        label.text = format!("Tracking ended · {}", label.text);
+    }
+    label
+}
+
+/// A step's title by tool kind: commands in the monospace font, files as name and muted
+/// directory.
+fn title(label: &StepLabel, cx: &App) -> AnyElement {
+    let theme = cx.theme();
+    match label.kind {
+        StepKind::Command => Label::new(label.text.clone())
+            .font_family(theme.mono_font_family.clone())
+            .into_any_element(),
+        StepKind::File => h_flex()
+            .gap_1()
+            .child(Label::new(label.text.clone()))
+            .children(
+                label
+                    .directory
+                    .clone()
+                    .map(|directory| Label::new(directory).text_color(theme.muted_foreground)),
+            )
+            .into_any_element(),
+        StepKind::Search | StepKind::Tool => Label::new(label.text.clone()).into_any_element(),
+    }
+}
+
+/// The line a running reply shows for its latest step.
+pub(crate) fn live_line(event: &ToolEvent, cx: &App) -> AnyElement {
+    h_flex()
+        .gap_2()
+        .items_center()
+        .child(Spinner::new())
+        .child(title(&label_of(event, false), cx))
+        .into_any_element()
+}
 
 /// `tracking_ended`: the step belongs to a subagent that finished, so a step still marked
 /// running will never complete.
@@ -23,44 +67,71 @@ pub(crate) fn render(
     event: &ToolEvent,
     tracking_ended: bool,
     ix: usize,
+    cx: &App,
 ) -> AnyElement {
     let key = format!("tool-{}", event.id.0);
-    let running = event.status == ToolStatus::Running;
-    let title = match event.preview.as_deref() {
-        Some(preview) if event.name == "commandExecution" && !preview.trim().is_empty() => {
-            preview.to_string()
-        }
-        _ => event.name.clone(),
-    };
-    let title = if running && tracking_ended {
-        format!("Tracking ended · {title}")
-    } else {
-        title
-    };
-    let status_icon = if running {
+    let label = label_of(event, tracking_ended);
+    let status_icon = if event.status == ToolStatus::Running {
         Spinner::new().into_any_element()
     } else {
         Icon::new(IconName::Check).into_any_element()
     };
     // Button and Tag paint their text as plain strings, which UI tests can't read, so
     // the text is also recorded for them; outside tests `test_text` changes nothing.
-    let header = h_flex()
-        .gap_2()
-        .items_center()
-        .child(status_icon)
-        .child(
-            Button::new(SharedString::from(key.clone()))
-                .ghost()
-                .xsmall()
-                .label(title.clone())
-                .on_click(toggle_listener(entity, key.clone(), ix))
-                .test_text(title),
-        )
-        .when(event.risk_flagged, |row| {
-            row.child(Tag::danger().small().child("Flagged").test_text("Flagged"))
-        });
+    let header = h_flex().gap_2().items_center().child(status_icon).child(
+        Button::new(SharedString::from(key.clone()))
+            .ghost()
+            .xsmall()
+            .child(title(&label, cx))
+            .on_click(toggle_listener(entity, key.clone(), ix))
+            .test_text(label.text.clone()),
+    );
+    let detail = [event.preview.as_deref(), event.progress.as_deref()]
+        .into_iter()
+        .flatten()
+        .filter(|text| !text.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let path_link = label.path.clone().map(|path| {
+        let view = entity.clone();
+        let line = label.line;
+        let path_text = path.clone();
+        Button::new(SharedString::from(format!("step-path-{}", event.id.0)))
+            .link()
+            .label(path.clone())
+            .on_click(move |_, window, cx| {
+                let link = FileLink {
+                    path: path.clone(),
+                    line,
+                };
+                view.update(cx, |view, cx| view.open_file(link, window, cx))
+            })
+            .test_text(path_text)
+    });
     let content = v_flex()
         .gap_1()
+        .children(path_link)
+        .when(event.risk_flagged, |content| {
+            content.child(
+                Tag::danger()
+                    .small()
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .child(Icon::new(IconName::TriangleAlert).xsmall())
+                            .child("Flagged"),
+                    )
+                    .test_text("Flagged"),
+            )
+        })
+        .when(!detail.is_empty(), |content| {
+            content.child(
+                Label::new(detail.clone())
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_color(cx.theme().muted_foreground),
+            )
+        })
         .when_some(event.output.as_deref(), |content, output| {
             content.child(
                 TextView::markdown(

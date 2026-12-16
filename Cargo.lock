@@ -9605,6 +9605,7 @@ dependencies = [
  "gpui-kit",
  "jiff 1.1.0",
  "log",
+ "platform",
  "protocol",
  "runner_client",
  "serde",
