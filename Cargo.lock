@@ -9604,6 +9604,8 @@ dependencies = [
  "futures",
  "gpui-kit",
  "gpui-pre-http-client",
+ "gpui-pre-reqwest",
+ "gpui-pre-reqwest-client",
  "jiff 1.1.0",
  "log",
  "platform",

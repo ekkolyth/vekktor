@@ -33,10 +33,12 @@ gpui-kit = { workspace = true, features = [
 ] }
 futures.workspace = true
 gpui-pre-http-client.workspace = true
+gpui-pre-reqwest-client.workspace = true
 jiff.workspace = true
 log.workspace = true
 platform.workspace = true
 protocol.workspace = true
+reqwest.workspace = true
 runner_client.workspace = true
 thread_list.workspace = true
 

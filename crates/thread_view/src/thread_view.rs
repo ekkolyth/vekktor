@@ -6,6 +6,7 @@ mod file_viewer;
 mod link_preview;
 mod markdown_images;
 mod message_row;
+mod preview_http;
 mod question_card;
 mod question_rows;
 mod secret_card;
@@ -2381,6 +2382,7 @@ pub(crate) mod tests {
 
     #[gpui_kit::test]
     fn body_links_open_files_or_the_browser(cx: &mut TestAppContext) {
+        serve_links(cx, Vec::new());
         let fixture = open_thread(cx);
         push_reply(
             &fixture,
@@ -2996,7 +2998,7 @@ pub(crate) mod tests {
                     .unwrap())
             }
         });
-        cx.update(|cx| cx.set_http_client(client));
+        cx.update(|cx| cx.set_global(crate::preview_http::PreviewHttp(client)));
         requested
     }
 
@@ -3146,7 +3148,7 @@ pub(crate) mod tests {
                     .unwrap())
             }
         });
-        cx.update(|cx| cx.set_http_client(client));
+        cx.update(|cx| cx.set_global(crate::preview_http::PreviewHttp(client)));
         let fixture = open_thread(cx);
         fixture.view.update(cx, |view, _| {
             view.host_check = |url| url.host_str() != Some("127.0.0.1")
@@ -3249,7 +3251,7 @@ pub(crate) mod tests {
                     .unwrap())
             }
         });
-        cx.update(|cx| cx.set_http_client(client));
+        cx.update(|cx| cx.set_global(crate::preview_http::PreviewHttp(client)));
         let fixture = open_thread(cx);
         fixture.view.update(cx, |view, _| {
             view.host_check = |url| url.host_str() != Some("127.0.0.1")

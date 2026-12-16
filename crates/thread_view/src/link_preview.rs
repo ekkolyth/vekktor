@@ -22,6 +22,7 @@ use protocol::Role;
 use crate::ThreadView;
 use crate::attachment_preview::image_format;
 use crate::file_link::{Segment, open_external_link, segments};
+use crate::preview_http::PreviewHttp;
 
 /// How long one request, page or image, may take.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
@@ -445,7 +446,7 @@ impl ThreadView {
                 return;
             };
             self.loading_previews += 1;
-            let http = cx.http_client();
+            let http = cx.default_global::<PreviewHttp>().0.clone();
             let executor = cx.background_executor().clone();
             let host_check = self.host_check;
             let task = cx.background_spawn(load_preview(http, executor, host_check, link.clone()));

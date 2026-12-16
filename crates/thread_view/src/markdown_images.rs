@@ -5,6 +5,7 @@ use gpui_kit::{App, AppContext as _, Image, ImageSource, SharedUri};
 use http_client::Url;
 
 use crate::link_preview::{HostCheck, load_image};
+use crate::preview_http::PreviewHttp;
 
 enum ImageLoad {
     Loading,
@@ -61,7 +62,7 @@ impl MarkdownImages {
         let Some(url) = url else {
             return;
         };
-        let http = cx.http_client();
+        let http = cx.default_global::<PreviewHttp>().0.clone();
         let executor = cx.background_executor().clone();
         let load =
             cx.background_spawn(async move { load_image(&http, &executor, host_check, url).await });
