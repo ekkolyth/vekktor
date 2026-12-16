@@ -5,6 +5,8 @@ mod file_link;
 mod file_viewer;
 mod link_preview;
 mod message_row;
+mod question_card;
+mod question_rows;
 mod secret_card;
 mod subagent_card;
 mod tool_step;
