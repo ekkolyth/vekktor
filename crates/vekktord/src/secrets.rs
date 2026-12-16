@@ -240,9 +240,21 @@ async fn checkpoint_wal() -> laravel::Result<()> {
     }
 }
 
+/// Checkpoints the log once the outermost transaction has committed, or now when none is open.
+/// A checkpoint is refused inside a caller's transaction, where the rows are not yet gone.
+async fn checkpoint_after_commit(thread_id: Ulid) -> laravel::Result<()> {
+    laravel::db::after_commit(async move || {
+        if let Err(error) = checkpoint_wal().await {
+            tracing::error!(%thread_id, %error, "failed to checkpoint the database log");
+        }
+        Ok(())
+    })
+    .await
+}
+
 /// Clears the thread's secret files and checkpoints the log once the outermost transaction has
-/// committed, or now when none is open. `finish`, `revoke_thread` and `delete_owner` can run
-/// inside a caller's transaction, where a checkpoint is refused and the rows are not yet gone.
+/// committed, or now when none is open. `finish` and `revoke_thread` can run inside a caller's
+/// transaction, where a checkpoint is refused and the rows are not yet gone.
 pub async fn scrub_after_commit(thread_id: Ulid) -> laravel::Result<()> {
     laravel::db::after_commit(async move || {
         if let Err(error) = clear_files(&crate::git::runner_home(), thread_id) {
@@ -256,13 +268,15 @@ pub async fn scrub_after_commit(thread_id: Ulid) -> laravel::Result<()> {
     .await
 }
 
-/// Deletes the owner's rows, in the caller's transaction, then scrubs after it commits.
+/// Deletes the owner's rows, in the caller's transaction, then checkpoints after it commits. The
+/// files stay: the turn may still be running and use other answered secrets' files, and `finish`
+/// clears the folder.
 pub async fn delete_owner(thread_id: Ulid, owner_id: Ulid) -> laravel::Result<()> {
     SecretValue::query()
         .filter(SecretValue::owner_id.eq(owner_id))
         .delete()
         .await?;
-    scrub_after_commit(thread_id).await
+    checkpoint_after_commit(thread_id).await
 }
 
 /// The row, whatever its turn; callers check `turn_id`.

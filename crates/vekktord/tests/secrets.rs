@@ -432,6 +432,45 @@ async fn declining_tells_the_agent_not_to_ask_again(app: Application) -> laravel
 }
 
 #[laravel::test(app = support::in_temp_home)]
+async fn declining_one_secret_keeps_the_files_of_an_answered_one_in_the_running_turn(
+    app: Application,
+) -> laravel::Result<()> {
+    let _queue = queue::fake();
+    let token = support::token().await;
+    let (thread, answered) = idle_thread(&app, &token).await?;
+    answer(&app, &token, &answered).await;
+    let path = app::secrets::secret_file(
+        thread.id,
+        &app::secrets::reference(answered.id, "FLY_TOKEN"),
+    )
+    .await
+    .expect("a file");
+    let open_id = app::secrets::request(
+        thread.id,
+        serde_json::from_value(serde_json::json!({
+            "label": "Other token", "reason": "Deploy", "fields": [{ "name": "OTHER", "label": "Token" }]
+        }))?,
+    )
+    .await
+    .expect("request");
+
+    app.post(&format!("/api/secrets/{open_id}/decline"))
+        .client(&token)
+        .json(&protocol::CommandOnly {
+            command_id: support::command_id(),
+        })
+        .await
+        .assert_no_content();
+
+    assert!(
+        path.exists(),
+        "the answered secret's file stays for the running turn"
+    );
+    assert!(rows(open_id).await?.is_empty());
+    Ok(())
+}
+
+#[laravel::test(app = support::in_temp_home)]
 async fn an_oversized_answer_is_refused_without_echoing_it(
     app: Application,
 ) -> laravel::Result<()> {
