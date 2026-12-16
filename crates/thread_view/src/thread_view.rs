@@ -64,6 +64,8 @@ pub struct ThreadView {
     expanded: HashSet<String>,
     secret_inputs: HashMap<SecretId, SecretInputs>,
     revealed: HashSet<SecretId>,
+    /// Secrets whose answer was sent and whose card is still waiting on the runner.
+    saving: HashSet<SecretId>,
     previews: HashMap<AttachmentId, Preview>,
     /// One entry per link of a finished reply, for the life of the view.
     link_previews: HashMap<String, LinkPreview>,
@@ -121,6 +123,7 @@ impl ThreadView {
             expanded: HashSet::new(),
             secret_inputs: HashMap::new(),
             revealed: HashSet::new(),
+            saving: HashSet::new(),
             previews: HashMap::new(),
             link_previews: HashMap::new(),
             link_scanned: HashSet::new(),
@@ -371,6 +374,8 @@ impl ThreadView {
         self.secret_inputs
             .retain(|id, _| secrets.iter().any(|secret| secret.id == *id));
         self.revealed
+            .retain(|id| secrets.iter().any(|secret| secret.id == *id));
+        self.saving
             .retain(|id| secrets.iter().any(|secret| secret.id == *id));
         for secret in secrets {
             if self.secret_inputs.contains_key(&secret.id) {
@@ -646,6 +651,16 @@ pub(crate) mod tests {
         pub stream: futures::channel::mpsc::UnboundedSender<String>,
     }
 
+    /// The checklist panel reads the runner list's closed state, so the list must exist.
+    fn init_runner_list(cx: &mut App) {
+        let client_file = tempfile::tempdir().unwrap().keep().join("client.json");
+        runner_client::runner_list::RunnerList::init(
+            client_file,
+            Arc::new(|_| FakeConnector::never()),
+            cx,
+        );
+    }
+
     pub(crate) fn open_thread(cx: &mut TestAppContext) -> Fixture {
         open_thread_with(cx, sample_value("message-page.json"), |_| {})
     }
@@ -664,6 +679,7 @@ pub(crate) mod tests {
             gpui_kit::init(cx);
             thread_list::init(cx);
             crate::init(cx);
+            init_runner_list(cx);
         });
         let frozen: protocol::MessagePage = sample("message-page.json");
         let thread = frozen.messages[0].thread_id;
@@ -1351,6 +1367,7 @@ pub(crate) mod tests {
             gpui_kit::init(cx);
             thread_list::init(cx);
             crate::init(cx);
+            init_runner_list(cx);
         });
         let page: protocol::MessagePage = sample("message-page.json");
         let thread = page.messages[0].thread_id;
@@ -1485,6 +1502,116 @@ pub(crate) mod tests {
             .find(|r| r.0.ends_with("/decline"))
             .expect("decline sent");
         assert!(serde_json::from_slice::<protocol::CommandOnly>(&body).is_ok());
+    }
+
+    fn fill_and_save(fixture: &Fixture, secret: &protocol::Secret, cx: &mut TestAppContext) {
+        let field = &secret.fields[0];
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(format!("secret-field-{}-{}", secret.id.0, field.name), cx);
+            window.input("sk_test_123", cx);
+            window.click(format!("secret-save-{}", secret.id.0), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+
+    fn painted_now(window: AnyWindowHandle, cx: &mut TestAppContext) -> Vec<String> {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            painted(window)
+        })
+        .unwrap()
+    }
+
+    #[gpui_kit::test]
+    fn saving_shows_waiting_for_the_runner_until_the_secret_leaves(cx: &mut TestAppContext) {
+        let secret = fixture_secret();
+        let fixture = open_with_secret_routes(cx, &secret);
+        fill_and_save(&fixture, &secret, cx);
+        assert!(
+            painted_now(fixture.window, cx)
+                .iter()
+                .any(|t| t == "Waiting for the runner")
+        );
+        cx.update_window(fixture.window, |_, window, _| {
+            let save = window.find(format!("secret-save-{}", secret.id.0));
+            assert_eq!(save.disabled(), Some(true));
+            let decline = window.find(format!("secret-decline-{}", secret.id.0));
+            assert_eq!(decline.disabled(), Some(true));
+        })
+        .unwrap();
+
+        let mut saved = secret.clone();
+        saved.status = protocol::SecretStatus::Saved;
+        push(&fixture, 90_341, protocol::Entity::Secret(saved), cx);
+        let text = painted_now(fixture.window, cx);
+        assert!(
+            !text.iter().any(|t| t == "Waiting for the runner"),
+            "{text:?}"
+        );
+        assert!(!text.contains(&secret.label), "{text:?}");
+    }
+
+    #[gpui_kit::test]
+    fn a_failed_save_clears_waiting(cx: &mut TestAppContext) {
+        let secret = fixture_secret();
+        let fixture = open_thread_with(cx, sample_value("message-page.json"), |daemon| {
+            daemon.respond(
+                &format!("POST /api/secrets/{}/answer", secret.id.0),
+                409,
+                sample_value("command-error.json"),
+            );
+        });
+        fill_and_save(&fixture, &secret, cx);
+        assert!(
+            !painted_now(fixture.window, cx)
+                .iter()
+                .any(|t| t == "Waiting for the runner")
+        );
+        cx.update_window(fixture.window, |_, window, cx| {
+            assert_eq!(window.notifications(cx).len(), 1);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_secret_error_shows_as_an_alert(cx: &mut TestAppContext) {
+        let secret = fixture_secret();
+        let fixture = open_with_secret_routes(cx, &secret);
+        let mut failed = secret.clone();
+        failed.error = Some("The runner couldn't write the file.".into());
+        push(&fixture, 90_342, protocol::Entity::Secret(failed), cx);
+        assert!(
+            painted_now(fixture.window, cx)
+                .iter()
+                .any(|t| t == "The runner couldn't write the file.")
+        );
+    }
+
+    #[gpui_kit::test]
+    fn offline_disables_save(cx: &mut TestAppContext) {
+        let secret = fixture_secret();
+        let fixture = open_with_secret_routes(cx, &secret);
+        let field = secret.fields[0].clone();
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(format!("secret-field-{}-{}", secret.id.0, field.name), cx);
+            window.input("sk_test_123", cx);
+            window.render_frame(cx);
+            let save = window.find(format!("secret-save-{}", secret.id.0));
+            assert_ne!(save.disabled(), Some(true), "online, a filled card saves");
+        })
+        .unwrap();
+        drop(fixture.stream);
+        cx.run_until_parked();
+        let text = painted_now(fixture.window, cx);
+        assert!(text.iter().any(|t| t == "Runner offline"), "{text:?}");
+        cx.update_window(fixture.window, |_, window, _| {
+            let save = window.find(format!("secret-save-{}", secret.id.0));
+            assert_eq!(save.disabled(), Some(true));
+        })
+        .unwrap();
     }
 
     fn limited_turn(resets_at: Option<&str>) -> protocol::Turn {
