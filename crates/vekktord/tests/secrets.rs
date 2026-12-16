@@ -537,3 +537,25 @@ async fn an_oversized_answer_is_refused_without_echoing_it(
     assert!(is_empty_or_missing(&secrets_folder(thread.id)));
     Ok(())
 }
+
+#[laravel::test(app = support::in_temp_home)]
+async fn recovering_a_running_turn_at_start_keeps_legacy_values_redacted(
+    app: Application,
+) -> laravel::Result<()> {
+    let _queue = queue::fake();
+    let token = support::token().await;
+    let (thread, _) = pending_secret(&app, &token).await?;
+    let home = app::git::runner_home();
+    let legacy = app::secrets::folder(&home, thread.id).join(Ulid::new().to_string());
+    std::fs::create_dir_all(&legacy)?;
+    std::fs::write(legacy.join("FLY_TOKEN"), "fo1_legacy_value")?;
+
+    app::daemon::start_up(&home).await?;
+
+    assert_eq!(
+        app::secrets::redactions(thread.id).await?,
+        ["fo1_legacy_value"]
+    );
+    assert!(is_empty_or_missing(&app::secrets::folder(&home, thread.id)));
+    Ok(())
+}

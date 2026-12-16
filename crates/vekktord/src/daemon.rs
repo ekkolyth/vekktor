@@ -184,6 +184,15 @@ impl Supervisor {
     }
 }
 
+/// The boot steps that follow the migration. Recovery ends turns, which clears secret files, so
+/// the legacy files are imported as redactions first.
+pub async fn start_up(home: &Path) -> laravel::Result<()> {
+    crate::worktrees::finish_removals().await?;
+    crate::secrets::reset_files_at_start(home).await?;
+    crate::turns::recover().await?;
+    Ok(())
+}
+
 /// Migrates, recovers what a dead runner left, then runs `serve` and `queue:work` until `stop`,
 /// restarting either when it dies. Returns the process exit code.
 pub async fn run(home: &Path, exe: &Path, stop: impl Future<Output = ()>) -> laravel::Result<u8> {
@@ -202,9 +211,7 @@ pub async fn run(home: &Path, exe: &Path, stop: impl Future<Output = ()>) -> lar
         .run()
         .await?
         .ensure_successful()?;
-    crate::worktrees::finish_removals().await?;
-    crate::turns::recover().await?;
-    crate::secrets::reset_files_at_start(home).await?;
+    start_up(home).await?;
     install_codex(home).await?;
 
     let supervisor = Supervisor {
