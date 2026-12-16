@@ -57,16 +57,17 @@ struct ClaudeOption {
     preview: Option<String>,
 }
 
-/// The questions of an `AskUserQuestion` input; Claude questions use their text as id and are
-/// never secret.
+/// The questions of an `AskUserQuestion` input; Claude questions use their index as id, since the
+/// text may quote a secret the id would carry into storage, and are never secret.
 pub fn claude_questions(input: &Value) -> Option<Vec<AskedQuestion>> {
     let input = ClaudeInput::deserialize(input).ok()?;
     Some(
         input
             .questions
             .into_iter()
-            .map(|question| AskedQuestion {
-                id: question.question.clone(),
+            .enumerate()
+            .map(|(index, question)| AskedQuestion {
+                id: index.to_string(),
                 question: question.question,
                 header: question.header,
                 multi_select: question.multi_select,
@@ -190,13 +191,10 @@ mod tests {
     #[test]
     fn claude_answers_key_by_question_text_and_join_labels() {
         let questions = vec![
-            question("Which framework?", "Which framework?", &["React"]),
-            question("Which features?", "Which features?", &["Auth", "Billing"]),
+            question("0", "Which framework?", &["React"]),
+            question("1", "Which features?", &["Auth", "Billing"]),
         ];
-        let answers = [
-            answer("Which framework?", &["React"]),
-            answer("Which features?", &["Auth", "Billing"]),
-        ];
+        let answers = [answer("0", &["React"]), answer("1", &["Auth", "Billing"])];
         assert_eq!(
             Value::Object(claude_answers(&questions, &answers)),
             json!({"Which framework?": "React", "Which features?": "Auth, Billing"})
@@ -206,9 +204,9 @@ mod tests {
     #[test]
     fn claude_answers_keep_dashes_and_curly_quotes() {
         let text = "Use \u{201c}strict\u{201d} mode \u{2014} yes or no?";
-        let questions = vec![question(text, text, &["yes", "no"])];
+        let questions = vec![question("0", text, &["yes", "no"])];
         assert_eq!(
-            Value::Object(claude_answers(&questions, &[answer(text, &["yes"])])),
+            Value::Object(claude_answers(&questions, &[answer("0", &["yes"])])),
             json!({ text: "yes" })
         );
     }
@@ -256,7 +254,7 @@ mod tests {
         assert_eq!(
             questions,
             vec![AskedQuestion {
-                id: "Which framework?".into(),
+                id: "0".into(),
                 question: "Which framework?".into(),
                 header: "Framework".into(),
                 multi_select: true,
@@ -276,6 +274,20 @@ mod tests {
             }]
         );
         assert_eq!(claude_questions(&json!({})), None);
+    }
+
+    #[test]
+    fn claude_question_ids_are_indices_not_text() {
+        let input = json!({"questions": [
+            {"question": "Keep ghp_secret?", "header": "A", "options": []},
+            {"question": "Which?", "header": "B", "options": []},
+        ]});
+        let ids: Vec<String> = claude_questions(&input)
+            .unwrap()
+            .into_iter()
+            .map(|asked| asked.id)
+            .collect();
+        assert_eq!(ids, ["0", "1"]);
     }
 
     #[test]

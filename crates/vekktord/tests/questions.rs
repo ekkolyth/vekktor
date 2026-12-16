@@ -187,6 +187,49 @@ async fn a_question_quoting_an_answered_secret_is_stored_redacted(
 }
 
 #[laravel::test(app = support::in_temp_home)]
+async fn a_claude_question_quoting_an_answered_secret_stores_it_nowhere(
+    app: Application,
+) -> laravel::Result<()> {
+    let _queue = queue::fake();
+    let token = support::token().await;
+    let id = chat(&app, &token).await;
+    let turn = turns(id).await?.remove(0);
+    set_status(&turn, TurnStatus::Running).await?;
+    app::secrets::store_values(
+        id.0,
+        laravel::str::Ulid::new(),
+        Some(turn.id),
+        &std::collections::BTreeMap::from([("TOKEN".to_owned(), "ghp_live_value".to_owned())]),
+    )
+    .await?;
+    app::secrets::delete_for_turn(turn.id).await?;
+
+    let input = serde_json::json!({"questions": [{
+        "question": "Keep ghp_live_value?",
+        "header": "Token",
+        "options": [{"label": "yes", "description": "use ghp_live_value"}],
+    }]});
+    let asked = providers::questions::claude_questions(&input).unwrap();
+    let question_id = app::questions::open(id.0, turn.id, &request(asked)).await?;
+
+    let stored = Question::find(question_id).await?.unwrap();
+    assert_eq!(stored.questions.0[0].id, "0");
+    assert!(
+        !serde_json::to_string(&stored.questions.0)
+            .unwrap()
+            .contains("ghp_live_value")
+    );
+    for (_, row) in support::changes("question").await {
+        assert!(
+            !serde_json::to_string(&row)
+                .unwrap()
+                .contains("ghp_live_value")
+        );
+    }
+    Ok(())
+}
+
+#[laravel::test(app = support::in_temp_home)]
 async fn answering_stores_the_answers(app: Application) -> laravel::Result<()> {
     let _queue = queue::fake();
     let token = support::token().await;
