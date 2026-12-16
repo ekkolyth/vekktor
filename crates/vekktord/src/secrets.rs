@@ -304,8 +304,8 @@ pub async fn read_value(
 }
 
 /// Every value the thread was given, to be cut from what its turns store. The model keeps a value
-/// in its session after the `SecretValue` row is gone, so these outlive the turn; `revoke_thread`
-/// and the thread's deletion remove them.
+/// in its session after the `SecretValue` row is gone, so these outlive the turn and archiving;
+/// only the thread's deletion removes them.
 pub async fn redactions(thread_id: Ulid) -> laravel::Result<Vec<String>> {
     Ok(Redaction::query()
         .filter(Redaction::thread_id.eq(thread_id))
@@ -680,8 +680,9 @@ pub async fn decline(secret_id: SecretId, command_id: CommandId) -> laravel::Res
     Ok(())
 }
 
-/// Closes every request of the thread and deletes its delivered values and redactions. Rows stay,
-/// marked removed.
+/// Closes every request of the thread and deletes its delivered values. Rows stay, marked removed.
+/// The redactions stay too: the model keeps the values in its session, and sending a message
+/// unarchives the thread.
 pub async fn revoke_thread(thread_id: Ulid) -> laravel::Result<()> {
     Box::pin(db::transaction_with_attempts(WRITE_ATTEMPTS, async |_tx| {
         let open = Secret::query()
@@ -698,10 +699,6 @@ pub async fn revoke_thread(thread_id: Ulid) -> laravel::Result<()> {
         }
         SecretValue::query()
             .filter(SecretValue::thread_id.eq(thread_id))
-            .delete()
-            .await?;
-        Redaction::query()
-            .filter(Redaction::thread_id.eq(thread_id))
             .delete()
             .await?;
         questions::forget_answered_secrets(thread_id).await?;

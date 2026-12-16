@@ -317,7 +317,7 @@ async fn a_cancelled_continue_does_nothing_when_it_wakes(app: Application) -> la
 }
 
 #[laravel::test(app = support::in_temp_home)]
-async fn archiving_deletes_the_threads_redactions(app: Application) -> laravel::Result<()> {
+async fn archiving_keeps_the_threads_redactions(app: Application) -> laravel::Result<()> {
     let _queue = queue::fake();
     let token = support::token().await;
     let id = chat(&app, &token).await;
@@ -344,7 +344,7 @@ async fn archiving_deletes_the_threads_redactions(app: Application) -> laravel::
         .await
         .assert_no_content();
 
-    assert!(app::secrets::redactions(id.0).await?.is_empty());
+    assert_eq!(app::secrets::redactions(id.0).await?, ["v"]);
     assert_eq!(app::secrets::redactions(other.0).await?, ["v"]);
     Ok(())
 }

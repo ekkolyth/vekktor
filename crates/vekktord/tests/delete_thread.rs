@@ -141,6 +141,14 @@ async fn cleanup_removes_rows_and_folders_then_the_thread(app: Application) -> l
     for folder in ["chats", "attachments", "secrets"] {
         std::fs::create_dir_all(home.join(folder).join(id.0.to_string()))?;
     }
+    app::secrets::store_values(
+        id.0,
+        laravel::str::Ulid::new(),
+        None,
+        &std::collections::BTreeMap::from([("K".to_owned(), "v".to_owned())]),
+    )
+    .await?;
+    assert_eq!(app::secrets::redactions(id.0).await?, ["v"]);
     let mut thread = Thread::find(id.0).await?.unwrap();
     laravel::model::update!(thread {
         deleted_at: Some(laravel::now().timestamp())
@@ -208,6 +216,7 @@ async fn cleanup_removes_rows_and_folders_then_the_thread(app: Application) -> l
             .await?,
         0
     );
+    assert!(app::secrets::redactions(id.0).await?.is_empty());
     for folder in ["chats", "attachments", "secrets"] {
         assert!(!home.join(folder).join(id.0.to_string()).exists());
     }

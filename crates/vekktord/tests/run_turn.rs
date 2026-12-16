@@ -1212,6 +1212,62 @@ async fn a_value_from_an_earlier_turn_stays_redacted(app: Application) -> larave
 }
 
 #[laravel::test(app = support::in_temp_home)]
+async fn a_value_stays_redacted_after_the_thread_is_archived_and_used_again(
+    app: Application,
+) -> laravel::Result<()> {
+    let _queue = queue::fake();
+    let (thread, turn) = pending_chat("use the token").await?;
+    seed_secret(&thread, &turn).await?;
+    app::secrets::delete_for_turn(turn.id).await?;
+    app::thread_lifecycle::update(
+        ThreadId(thread.id),
+        protocol::UpdateThread {
+            command_id: support::command_id(),
+            action: protocol::ThreadAction::Archive,
+        },
+    )
+    .await?;
+    app::threads::send(
+        ThreadId(thread.id),
+        protocol::SendMessage {
+            command_id: support::command_id(),
+            content: "again".into(),
+            model: "claude-sonnet-5-5".into(),
+            attachment_ids: vec![],
+        },
+    )
+    .await?;
+    assert!(
+        Thread::find(thread.id)
+            .await?
+            .unwrap()
+            .archived_at
+            .is_none()
+    );
+    let later = Turn::query()
+        .filter(Turn::thread_id.eq(thread.id) & Turn::id.ne(turn.id))
+        .first()
+        .await?
+        .unwrap();
+    with_fake(
+        &app,
+        &scripted(vec![
+            ProviderEvent::Text("it is ghp_live_value".into()),
+            ProviderEvent::Completed,
+        ]),
+    );
+
+    app.job(RunTurn {
+        turn_id: TurnId(later.id),
+    })
+    .await
+    .assert_succeeded();
+
+    assert_eq!(reply_of(later.id).await?.content, "it is [redacted]");
+    Ok(())
+}
+
+#[laravel::test(app = support::in_temp_home)]
 async fn a_value_deleted_mid_turn_stays_redacted(app: Application) -> laravel::Result<()> {
     let _queue = queue::fake();
     let (thread, turn) = pending_chat("use the token").await?;
