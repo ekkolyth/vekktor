@@ -5,7 +5,7 @@ id: 43
 :
 
 event: change
-data: {"type":"change","data":{"sequence":44,"op":"upsert","entity":"message","entity_id":"01JF0000000000000000000006","row":{"entity":"message","row":{"id":"01JF0000000000000000000006","thread_id":"01JF0000000000000000000003","turn_id":"01JF0000000000000000000004","role":"assistant","content":"The redirect now keeps the original path. Updating the tests next.","thinking":null,"streaming":true,"events_truncated":false,"error":null,"created_at":"2026-12-04T10:00:01Z"}},"occurred_at":"2026-12-04T10:06:02Z"}}
+data: {"type":"change","data":{"sequence":44,"op":"upsert","entity":"message","entity_id":"01JF0000000000000000000006","row":{"entity":"message","row":{"id":"01JF0000000000000000000006","thread_id":"01JF0000000000000000000003","turn_id":"01JF0000000000000000000004","role":"assistant","content":"The redirect now keeps the original path. Updating the tests next.","thinking":null,"streaming":true,"events_truncated":false,"error":null,"hidden":false,"created_at":"2026-12-04T10:00:01Z"}},"occurred_at":"2026-12-04T10:06:02Z"}}
 id: 44
 
 event: change

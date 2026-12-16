@@ -7,6 +7,7 @@ use laravel::http::sse::{Event, EventStream};
 use protocol::{Change, StreamFrame};
 
 use crate::changes;
+use crate::jobs::RefreshPrLinks;
 
 const POLL: Duration = Duration::from_millis(50);
 const BATCH: u64 = 500;
@@ -18,6 +19,10 @@ pub struct StreamQuery {
 }
 
 pub async fn stream(Query(query): Query<StreamQuery>) -> laravel::Result<EventStream> {
+    // an outage of the jobs table must not refuse the stream
+    if let Err(error) = (RefreshPrLinks { thread_id: None }).dispatch().await {
+        tracing::error!(%error, "failed to queue pr link refresh");
+    }
     if changes::needs_snapshot(query.after).await? {
         let event = frame_event(&StreamFrame::SnapshotRequired)?;
         return Ok(EventStream::new(stream::iter([event])).without_end_event());

@@ -12,3 +12,10 @@ pub struct Vktr {
     #[env("VKTR_BIN", default = "vktr")]
     pub bin: String,
 }
+
+/// The GitHub CLI the PR probe runs; tests point it at a missing binary.
+#[derive(Debug, Clone, Section)]
+pub struct Gh {
+    #[env("GH_BIN", default = "gh")]
+    pub bin: String,
+}

@@ -9,10 +9,15 @@ use crate::{
     ChecklistTurn, ProcessIdentity, Prompt, Provider, ProviderEvent, Session, SessionConfig,
     messages::{AGENT_EXITED, AGENT_OVERSIZED_FRAME, AGENT_STOPPED_RESPONDING, FAILED_TO_RUN_TURN},
     process,
+    questions::{
+        self, AskHandler, AskReply, AskRequest, DISMISSED_MESSAGE, QUESTION_INVALID,
+        QUESTIONS_UNAVAILABLE, UNANSWERED_CAPABILITY,
+    },
     skills::{self, CLAUDE_ROOT},
 };
 use claude_agent_sdk::{
-    Error, HookEvent, HookMatcher, Message, Options, PermissionMode, Query, hooks::HookCallback,
+    CanUseTool, Error, HookEvent, HookMatcher, Message, Options, PermissionMode, PermissionResult,
+    Query, ToolPermissionContext, UserMessage, hooks::HookCallback, message::SystemMessage,
 };
 use futures::{
     FutureExt as _, StreamExt as _,
@@ -27,7 +32,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -95,8 +100,43 @@ struct HookTurn {
 
 type HookTurnSlot = Arc<Mutex<Option<HookTurn>>>;
 
+const ASK_USER_QUESTION: &str = "AskUserQuestion";
+
+/// What `can_use_tool` reads of the turn that streams: the CLI calls it out of band.
+#[derive(Default)]
+struct Questions {
+    handler: Mutex<Option<Arc<dyn AskHandler>>>,
+    /// questions the handler has not answered yet; the CLI is silent while it waits
+    open: AtomicUsize,
+    /// from the latest `system/init`
+    capabilities: Mutex<Vec<String>>,
+}
+
+impl Questions {
+    fn clear_handler(&self) {
+        *self.handler.lock().expect("questions lock") = None;
+    }
+}
+
+/// Counts a question as open until it is dropped, including when the request is cancelled.
+struct OpenQuestion<'a>(&'a AtomicUsize);
+
+impl<'a> OpenQuestion<'a> {
+    fn new(open: &'a AtomicUsize) -> Self {
+        open.fetch_add(1, Ordering::SeqCst);
+        Self(open)
+    }
+}
+
+impl Drop for OpenQuestion<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 struct ClaudeSession {
     hook_turn: HookTurnSlot,
+    questions: Arc<Questions>,
     /// `None` when the CLI exited before it answered `initialize`
     query: Option<Query>,
     messages: Arc<tokio::sync::Mutex<Messages>>,
@@ -137,6 +177,7 @@ impl ClaudeSession {
         );
         let ring = Arc::clone(&stderr);
         let hook_turn = HookTurnSlot::default();
+        let questions = Arc::new(Questions::default());
         let options = Options {
             cli_path: bin,
             cwd: config.cwd,
@@ -149,7 +190,7 @@ impl ClaudeSession {
                 "headers": {"Authorization": format!("Bearer {}", config.mcp.bearer)},
             }}})),
             hooks: checklist_hooks(&hook_turn),
-            can_use_tool: None,
+            can_use_tool: Some(can_use_tool(&questions)),
             // without the first, the first request goes out before the MCP servers connect and
             // Claude Code reports them as disconnected
             env: [
@@ -192,6 +233,7 @@ impl ClaudeSession {
         };
         Ok(Self {
             hook_turn,
+            questions,
             shared: Arc::new(Shared {
                 reusable: AtomicBool::new(query.is_some()),
                 turn: Mutex::new(None),
@@ -203,6 +245,22 @@ impl ClaudeSession {
             stall,
             skills_root,
         })
+    }
+
+    /// The skills scan reads the disk, so it runs off the async threads.
+    async fn build_user_message(
+        &self,
+        prompt: Prompt,
+        context: String,
+    ) -> Result<Result<UserMessage, &'static str>, tokio::task::JoinError> {
+        let skills_root = self.skills_root.clone();
+        tokio::task::spawn_blocking(move || {
+            let skills = skills_root
+                .map(|root| skills::scan(&root))
+                .unwrap_or_default();
+            prompt::user_message(&prompt, &skills, &context)
+        })
+        .await
     }
 
     fn failed_stream(&self, message: String) -> BoxStream<'static, ProviderEvent> {
@@ -219,20 +277,14 @@ impl Session for ClaudeSession {
             let Some(query) = &self.query else {
                 return Ok(self.failed_stream(stderr_tail_or(&self.stderr, AGENT_EXITED)));
             };
-            let skills_root = self.skills_root.clone();
             let context = prompt
                 .checklist
                 .as_ref()
                 .map(|turn| checklist_context(&turn.state))
                 .unwrap_or_default();
             let checklist_turn = prompt.checklist.clone();
-            let built = tokio::task::spawn_blocking(move || {
-                let skills = skills_root
-                    .map(|root| skills::scan(&root))
-                    .unwrap_or_default();
-                prompt::user_message(&prompt, &skills, &context)
-            })
-            .await?;
+            *self.questions.handler.lock().expect("questions lock") = prompt.questions.clone();
+            let built = self.build_user_message(prompt, context).await?;
             let message = match built {
                 Ok(message) => message,
                 Err(failure) => return Ok(self.failed_stream(failure.to_owned())),
@@ -265,6 +317,7 @@ impl Session for ClaudeSession {
                 control,
                 shared: Arc::clone(&self.shared),
                 stderr: Arc::clone(&self.stderr),
+                questions: Arc::clone(&self.questions),
             };
             Ok(stream::unfold(turn, |mut turn| async move {
                 loop {
@@ -302,6 +355,27 @@ impl Session for ClaudeSession {
                 Some(query) => Ok(query.interrupt().await?),
                 None => Ok(()),
             }
+        }
+        .boxed()
+    }
+
+    fn steer(&mut self, prompt: Prompt) -> BoxFuture<'_, anyhow::Result<()>> {
+        async move {
+            let Some(query) = &self.query else {
+                anyhow::bail!("the agent has exited");
+            };
+            // between turns the CLI would start a reply nobody reads
+            if self.shared.turn.lock().expect("turn lock").is_none() {
+                anyhow::bail!("no reply is streaming");
+            }
+            let message = self
+                .build_user_message(prompt, String::new())
+                .await?
+                .map_err(anyhow::Error::msg)?;
+            // the CLI may have written its result before this lands, leaving a reply on the
+            // pipe that the next turn would read as its own
+            self.shared.reusable.store(false, Ordering::SeqCst);
+            Ok(query.send(message).await?)
         }
         .boxed()
     }
@@ -346,6 +420,7 @@ struct Turn {
     control: Arc<TurnControl>,
     shared: Arc<Shared>,
     stderr: StderrTail,
+    questions: Arc<Questions>,
 }
 
 enum Step {
@@ -377,6 +452,8 @@ impl Turn {
                 }
                 self.finish(ProviderEvent::Interrupted, false);
             }
+            // the CLI waits on the user's answer, so its silence is not a stall
+            Step::Silent if self.questions.open.load(Ordering::SeqCst) > 0 => {}
             Step::Silent => {
                 process::kill_group(self.control.group);
                 self.finish(
@@ -402,6 +479,13 @@ impl Turn {
                 self.finish(ProviderEvent::Failed(failure), false);
             }
             Step::Frame(Some(Ok(message))) => {
+                if let Message::System(SystemMessage::Init(init)) = &message {
+                    *self
+                        .questions
+                        .capabilities
+                        .lock()
+                        .expect("capabilities lock") = init.capabilities.clone();
+                }
                 let had_tasks = self.normalizer.has_tasks();
                 if let Some(checklist) = &mut self.checklist {
                     let updates = checklist.accept(&message);
@@ -441,6 +525,7 @@ impl Turn {
             self.shared.reusable.store(false, Ordering::SeqCst);
         }
         *self.shared.turn.lock().expect("turn lock") = None;
+        self.questions.clear_handler();
         if let Some(checklist) = &mut self.checklist {
             checklist.end();
         }
@@ -453,11 +538,81 @@ impl Drop for Turn {
         if !self.done {
             self.shared.reusable.store(false, Ordering::SeqCst);
             *self.shared.turn.lock().expect("turn lock") = None;
+            self.questions.clear_handler();
             if let Some(checklist) = &mut self.checklist {
                 checklist.end();
             }
         }
     }
+}
+
+fn can_use_tool(questions: &Arc<Questions>) -> CanUseTool {
+    let questions = Arc::clone(questions);
+    Arc::new(move |tool_name, input, context| {
+        let questions = Arc::clone(&questions);
+        async move { decide(&questions, tool_name, input, context).await }.boxed()
+    })
+}
+
+async fn decide(
+    questions: &Questions,
+    tool_name: String,
+    input: Value,
+    context: ToolPermissionContext,
+) -> anyhow::Result<PermissionResult> {
+    if tool_name != ASK_USER_QUESTION {
+        return Ok(PermissionResult::Allow {
+            updated_input: None,
+        });
+    }
+    let deny = |message: &str| PermissionResult::Deny {
+        message: message.to_owned(),
+        interrupt: false,
+    };
+    let handler = questions.handler.lock().expect("questions lock").clone();
+    let Some(handler) = handler else {
+        return Ok(deny(QUESTIONS_UNAVAILABLE));
+    };
+    let Some(asked) = questions::claude_questions(&input) else {
+        return Ok(deny(QUESTION_INVALID));
+    };
+    let reply = {
+        let _open = OpenQuestion::new(&questions.open);
+        handler
+            .ask(AskRequest {
+                tool_use_id: context.tool_use_id.unwrap_or_default(),
+                questions: asked.clone(),
+            })
+            .await
+    };
+    let mut updated = input;
+    match reply {
+        AskReply::Answered(answers) => {
+            updated["answers"] = Value::Object(questions::claude_answers(&asked, &answers));
+        }
+        AskReply::Dismissed | AskReply::Expired => {
+            let can_leave_unanswered = questions
+                .capabilities
+                .lock()
+                .expect("capabilities lock")
+                .iter()
+                .any(|capability| capability == UNANSWERED_CAPABILITY);
+            if !can_leave_unanswered {
+                return Ok(deny(DISMISSED_MESSAGE));
+            }
+            let dismissed = |value: Value| {
+                asked
+                    .iter()
+                    .map(|question| (question.question.clone(), value.clone()))
+                    .collect::<serde_json::Map<_, _>>()
+            };
+            updated["answers"] = Value::Object(dismissed(json!(DISMISSED_MESSAGE)));
+            updated["annotations"] = Value::Object(dismissed(json!({"unanswered": "dismissed"})));
+        }
+    }
+    Ok(PermissionResult::Allow {
+        updated_input: Some(updated),
+    })
 }
 
 fn is_end(event: &ProviderEvent) -> bool {

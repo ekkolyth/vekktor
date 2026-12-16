@@ -29,6 +29,13 @@ pub struct RequestSecretField {
     pub placeholder: Option<String>,
 }
 
+#[derive(Debug, serde::Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+#[serde(deny_unknown_fields)]
+pub struct SecretFileArgs {
+    pub reference: String,
+}
+
 /// Who called: resolved from the bearer before rmcp sees the request.
 #[derive(Clone)]
 pub struct McpCaller {
@@ -59,7 +66,7 @@ impl Default for SecretTools {
 impl SecretTools {
     #[tool(
         name = "request_secret",
-        description = "Ask the user for a credential (token, key, password) in a private card in this thread. Never ask for one in chat. Returns at once with status pending: end your turn and wait. A follow-up message gives a file path per field; read the value from that file inside the command that needs it, and never print it."
+        description = "Ask the user for a credential (token, key, password) in a private card in this thread. Never ask for one in chat. Returns at once with status pending: end your turn and wait. A follow-up message gives a reference per field; call secret_file to get a file; read the value from that file inside the command that needs it, and never print it."
     )]
     async fn request_secret(
         &self,
@@ -84,6 +91,40 @@ impl SecretTools {
             Ok(secret_id) => CallToolResult::success(vec![ContentBlock::text(
                 serde_json::json!({ "status": "pending", "secretId": secret_id.to_string() })
                     .to_string(),
+            )]),
+            Err(message) => CallToolResult::error(vec![ContentBlock::text(message)]),
+        })
+    }
+
+    #[tool(
+        name = "secret_file",
+        description = "Write a secret to a file only you can read, from a reference a request_secret follow-up gave. Returns {\"path\": ...}. Read the file inside the command that needs it and never print it; the file is deleted when your turn ends."
+    )]
+    async fn secret_file(
+        &self,
+        Parameters(args): Parameters<SecretFileArgs>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<CallToolResult, rmcp::ErrorData> {
+        let caller = parts
+            .extensions
+            .get::<McpCaller>()
+            .cloned()
+            .ok_or_else(|| rmcp::ErrorData::invalid_request("missing caller", None))?;
+        let outcome = caller
+            .context
+            .scope(crate::secrets::try_secret_file(
+                caller.thread_id,
+                &args.reference,
+                async || {},
+            ))
+            .await
+            .map_err(|error| {
+                tracing::error!(thread_id = %caller.thread_id, error = %error, "failed to read secret value");
+                rmcp::ErrorData::internal_error("internal error", None)
+            })?;
+        Ok(match outcome {
+            Ok(path) => CallToolResult::success(vec![ContentBlock::text(
+                serde_json::json!({ "path": path }).to_string(),
             )]),
             Err(message) => CallToolResult::error(vec![ContentBlock::text(message)]),
         })

@@ -2,6 +2,7 @@
 // the console so logs and panics stay visible.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod assets;
 mod keymap;
 
 use std::path::PathBuf;
@@ -15,8 +16,9 @@ use runner_client::runner_list::{RunnerList, client_file_path};
 use runner_client::{Connector, RunnerConfig, RunnerKind};
 
 fn main() {
-    // The full Lucide catalog: the views use icons outside Kit's default bundle.
-    let app = gpui_kit::application().with_assets(gpui_kit::assets::AllAssets);
+    // The full Lucide catalog (the views use icons outside Kit's default bundle) plus the
+    // harness logos.
+    let app = gpui_kit::application().with_assets(assets::VekktorAssets);
     // macOS keeps the app running when its last window closes; clicking the dock icon
     // then reopens the workspace. GPUI calls this only when no window is visible.
     app.on_reopen(open_main_window);

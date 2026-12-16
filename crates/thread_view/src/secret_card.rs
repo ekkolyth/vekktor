@@ -1,17 +1,22 @@
 use std::collections::BTreeMap;
 
-use gpui_kit::base::TestTextExt as _;
+use gpui_kit::base::{TestSupportExt as _, TestTextExt as _};
+use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::form::Field;
 use gpui_kit::component::group_box::{GroupBox, GroupBoxVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::label::Label;
-use gpui_kit::component::{Disableable as _, h_flex, v_flex};
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::{Disableable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, App, Context, Entity, IntoElement as _, ParentElement as _, SharedString,
-    Styled as _, Window, prelude::FluentBuilder as _,
+    AnyElement, App, Context, Entity, InteractiveElement as _, IntoElement as _,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
+    prelude::FluentBuilder as _,
 };
 use protocol::{Secret, SecretId};
+use runner_client::ConnectionState;
 use runner_client::commands::{AnswerSecretCmd, DeclineSecret};
 
 use crate::{ThreadView, send};
@@ -47,6 +52,8 @@ pub(crate) fn render(
         )
     });
     let host = web_host(secret.url.as_deref());
+    let saving = view.saving.contains(&id);
+    let offline = view.runner.read(cx).state() != ConnectionState::Connected;
 
     let reveal_view = entity.clone();
     let save_view = entity.clone();
@@ -58,7 +65,7 @@ pub(crate) fn render(
             Button::new(SharedString::from(format!("secret-save-{}", id.0)))
                 .primary()
                 .label("Save")
-                .disabled(any_empty)
+                .disabled(any_empty || saving || offline)
                 .on_click(move |_, window, cx| {
                     save_view.update(cx, |view, cx| view.save_secret(id, window, cx))
                 }),
@@ -66,10 +73,20 @@ pub(crate) fn render(
         .child(
             Button::new(SharedString::from(format!("secret-decline-{}", id.0)))
                 .label("Decline")
+                .disabled(saving)
                 .on_click(move |_, window, cx| {
                     send(&decline_runner, DeclineSecret::new(id), window, cx)
                 }),
         )
+        .when(saving, |footer| {
+            footer.child(
+                div()
+                    .id(SharedString::from(format!("secret-waiting-{}", id.0)))
+                    .aria_label("Waiting for the runner")
+                    .test_support()
+                    .child(Spinner::new()),
+            )
+        })
         .when_some(host.zip(secret.url.clone()), |footer, (host, url)| {
             let label = format!("Open {host}");
             footer.child(
@@ -101,6 +118,13 @@ pub(crate) fn render(
                 .child(Label::new(
                     "The agent's commands can read this from a file on the runner. It never appears in chat.",
                 ))
+                .when(offline, |card| card.child(Label::new("Runner offline")))
+                .when_some(secret.error.clone(), |card, error| {
+                    card.child(
+                        Alert::error(SharedString::from(format!("secret-error-{}", id.0)), error.clone())
+                            .test_text(error),
+                    )
+                })
                 .child(footer),
         )
         .into_any_element()
@@ -142,7 +166,25 @@ impl ThreadView {
             .iter()
             .map(|(_, input)| input.clone())
             .collect();
-        send(&self.runner, AnswerSecretCmd::new(id, values), window, cx);
+        let request = self.runner.update(cx, |runner, cx| {
+            runner.send(AnswerSecretCmd::new(id, values), cx)
+        });
+        self.saving.insert(id);
+        cx.spawn_in(window, async move |this, cx| {
+            if let Err(error) = request.await {
+                // the window may have closed while the command ran
+                cx.update(|window, cx| {
+                    this.update(cx, |view, cx| {
+                        view.saving.remove(&id);
+                        cx.notify();
+                    })
+                    .ok();
+                    window.push_notification(Notification::error(error.user_message()), cx);
+                })
+                .ok();
+            }
+        })
+        .detach();
         for input in inputs {
             input.update(cx, |input, cx| input.set_value("", window, cx));
         }

@@ -1,9 +1,12 @@
 pub mod attachments;
 pub mod changes;
+pub mod files;
 pub mod mcp;
 pub mod pair;
+pub mod pr_links;
 pub mod projects;
 pub mod providers;
+pub mod questions;
 pub mod queued;
 pub mod secrets;
 pub mod snapshot;

@@ -1,15 +1,18 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures::StreamExt as _;
+use futures::channel::oneshot;
 use laravel::db::{self, Json};
 use laravel::model::{create, update};
 use laravel::str::Ulid;
 use laravel::time::SignedDuration;
-use protocol::{Entity, ThreadId, TurnId};
+use protocol::{Entity, EntityKind, ThreadId, TurnId};
 use providers::checklist::instructions::checklist_instructions;
-use providers::{ChecklistTurn, McpConfig, ProcessIdentity, Prompt, SessionConfig};
+use providers::questions::AskReply;
+use providers::{ChecklistTurn, McpConfig, ProcessIdentity, Prompt, Session, SessionConfig};
 
 use crate::attachments;
 use crate::changes;
@@ -18,10 +21,11 @@ use crate::commands::WRITE_ATTEMPTS;
 use crate::git;
 use crate::jobs::{GenerateTitle, RunTurn, dispatch_held_turns};
 use crate::models::{
-    ChecklistRow, Message, Provider, ProviderTask, ProviderTaskKind, ProviderTaskStatus, Role,
-    SetupStatus, Thread, Turn, TurnStatus, Worktree,
+    Attachment, ChecklistRow, Message, Provider, ProviderTask, ProviderTaskKind,
+    ProviderTaskStatus, QueuedMessage, Role, SetupStatus, Thread, Turn, TurnStatus, Worktree,
 };
 use crate::providers_runtime::ProviderFactory;
+use crate::questions;
 use crate::secrets;
 use crate::threads::{self, SETUP_FAILED, TurnEnd};
 use crate::turn_writer::{Coalescer, TurnWriter};
@@ -63,13 +67,14 @@ pub async fn run(turn_id: TurnId, factory: &ProviderFactory) -> laravel::Result<
             return threads::finish_turn(turn, failed(PROVIDER_FAILED)).await;
         }
     };
-    let mut writer = match TurnWriter::new(&turn, &thread, assistant_message) {
-        Ok(writer) => writer,
+    let redactions = match secrets::redactions(thread.id).await {
+        Ok(redactions) => redactions,
         Err(error) => {
-            tracing::error!(turn_id = %turn.id, error = %error, "failed to read secret values");
+            tracing::error!(turn_id = %turn.id, error = %error, "failed to load redactions");
             return threads::finish_turn(turn, failed(PROVIDER_FAILED)).await;
         }
     };
+    let mut writer = TurnWriter::new(&turn, &thread, assistant_message, redactions);
     let writer_id = laravel::str::ulid().to_string();
     let (thread_key, turn_key) = (ThreadId(thread.id), TurnId(turn.id));
     let opened = db::transaction_with_attempts(WRITE_ATTEMPTS, async |_tx| {
@@ -97,6 +102,7 @@ pub async fn run(turn_id: TurnId, factory: &ProviderFactory) -> laravel::Result<
             thread_instructions: thread_instructions(thread.id),
             state,
         }),
+        questions: None,
     };
     let end = match drive(
         &turn,
@@ -235,10 +241,12 @@ async fn drive(
     thread: &Thread,
     worktree: Option<&Worktree>,
     capability: &str,
-    prompt: Prompt,
+    mut prompt: Prompt,
     writer: &mut TurnWriter,
     factory: &ProviderFactory,
 ) -> laravel::Result<TurnEnd> {
+    let (asker, mut asks) = questions::asker();
+    prompt.questions = Some(Arc::new(asker));
     let config = session_config(turn, thread, worktree, capability).await?;
     let provider = factory.provider(thread.provider.into());
     let mut lease = match factory
@@ -265,6 +273,10 @@ async fn drive(
     let mut coalescer = Coalescer::new(SignedDuration::from_millis(WRITE_INTERVAL_MS));
     let mut interrupt_checks = tokio::time::interval(INTERRUPT_CHECK);
     let mut interrupted = false;
+    let mut delivered: HashSet<Ulid> = HashSet::new();
+    // open questions the provider is waiting on; dropping a sender answers it `Expired`
+    let mut waiting: Vec<(Ulid, oneshot::Sender<AskReply>)> = Vec::new();
+    let mut asks_open = true;
     let end = loop {
         laravel::task::select! {
             event = events.next() => {
@@ -278,12 +290,37 @@ async fn drive(
                     coalescer.mark(laravel::now().timestamp());
                 }
             }
+            asked = asks.next(), if asks_open => match asked {
+                Some((request, reply)) => {
+                    let question_id = questions::open(thread.id, turn.id, &request).await?;
+                    if interrupted {
+                        // the reply is stopping; the question stays open for a later answer
+                        let _ = reply.send(AskReply::Expired);
+                    } else {
+                        waiting.push((question_id, reply));
+                    }
+                }
+                // every asker is gone (Claude clears its handler in `close_turn`); without
+                // this the arm would return `None` on every poll and spin the worker
+                None => asks_open = false,
+            },
             _ = interrupt_checks.tick() => {
                 if !interrupted && Turn::find_or_fail(turn.id).await?.interrupt_requested {
                     interrupted = true;
+                    // unblocks a provider parked in its ask callback; the rows stay Open
+                    for (_, reply) in waiting.drain(..) {
+                        let _ = reply.send(AskReply::Expired);
+                    }
                     if let Err(error) = lease.interrupt().await {
                         tracing::warn!(turn_id = %turn.id, error = %error, "failed to interrupt provider");
                     }
+                }
+                // a stopping reply takes nothing more; `finish` returns the steers to the queue
+                if !interrupted {
+                    deliver_steers(turn, thread, &mut **lease, &mut delivered).await?;
+                    settle_questions(&mut waiting).await?;
+                    // a value handed over now must be known before the reply's next event
+                    writer.reload_redactions().await?;
                 }
             }
         }
@@ -295,6 +332,118 @@ async fn drive(
     drop(events);
     drop(lease);
     Ok(end)
+}
+
+/// Hands each settled question's reply to the provider waiting on it. An answer the provider no
+/// longer waits for stays undelivered, so the next turn carries it.
+async fn settle_questions(
+    waiting: &mut Vec<(Ulid, oneshot::Sender<AskReply>)>,
+) -> laravel::Result<()> {
+    let mut still_open = Vec::with_capacity(waiting.len());
+    for (question_id, reply) in waiting.drain(..) {
+        match questions::settle(question_id).await? {
+            None => still_open.push((question_id, reply)),
+            Some(settled) => {
+                let answered = matches!(settled, AskReply::Answered(_));
+                if reply.send(settled).is_ok() && answered {
+                    questions::mark_delivered(question_id).await?;
+                }
+            }
+        }
+    }
+    *waiting = still_open;
+    Ok(())
+}
+
+/// Writes the queued messages marked for this turn into the running provider, oldest first.
+/// A delivered one becomes a user message; one the provider refuses goes back to the queue.
+async fn deliver_steers(
+    turn: &Turn,
+    thread: &Thread,
+    session: &mut dyn Session,
+    delivered: &mut HashSet<Ulid>,
+) -> laravel::Result<()> {
+    let steered = QueuedMessage::query()
+        .filter(QueuedMessage::thread_id.eq(thread.id) & QueuedMessage::turn_id.eq(Some(turn.id)))
+        .order_by(QueuedMessage::created_at.asc())
+        .order_by(QueuedMessage::id.asc())
+        .get()
+        .await?;
+    for queued in steered {
+        if !delivered.insert(queued.id) {
+            continue;
+        }
+        let attachments = Attachment::query()
+            .filter(Attachment::queued_message_id.eq(queued.id))
+            .order_by(Attachment::created_at.asc())
+            .order_by(Attachment::id.asc())
+            .get()
+            .await?;
+        let (attachment_text, images, files) = attachments::prompt_parts_of(&attachments);
+        let prompt = Prompt {
+            text: queued.content.clone(),
+            attachment_text,
+            images,
+            files,
+            checklist: None,
+            questions: None,
+        };
+        match session.steer(prompt).await {
+            Ok(()) => record_delivery(thread.id, turn.id, queued, &attachments).await?,
+            Err(error) => {
+                tracing::warn!(turn_id = %turn.id, error = %error, "failed to steer provider");
+                // steerable again: the user may mark it once more in this turn
+                delivered.remove(&queued.id);
+                release_steer(queued).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn record_delivery(
+    thread_id: Ulid,
+    turn_id: Ulid,
+    queued: QueuedMessage,
+    attachments: &[Attachment],
+) -> laravel::Result<()> {
+    db::transaction_with_attempts(WRITE_ATTEMPTS, async |_tx| {
+        let now = stored_precision(laravel::now().timestamp());
+        let message = create!(Message {
+            thread_id,
+            role: Role::User,
+            content: queued.content.as_str(),
+            streaming: false,
+            events_truncated: false,
+            created_at: now,
+        })
+        .await?;
+        changes::record(Entity::Message((&message).into())).await?;
+        for attachment in attachments {
+            let mut attachment = attachment.clone();
+            attachments::claim(&mut attachment, Some(message.id), None).await?;
+        }
+        let queued_id = queued.id.to_string();
+        // a follow-up steered into this turn gives it the values it carried
+        secrets::bind_queued(queued.id, turn_id).await?;
+        queued.clone().delete().await?;
+        changes::record_delete(EntityKind::QueuedMessage, &queued_id).await?;
+        let mut thread = Thread::find_or_fail(thread_id).await?;
+        update!(thread {
+            archived_at: None,
+            last_message_at: now,
+        })
+        .await?;
+        changes::record(Entity::Thread((&thread).into())).await?;
+        Ok(())
+    })
+    .await
+}
+
+async fn release_steer(mut queued: QueuedMessage) -> laravel::Result<()> {
+    update!(queued { turn_id: None }).await?;
+    changes::record(Entity::QueuedMessage((&queued).into())).await?;
+    Ok(())
 }
 
 async fn session_config(
@@ -325,7 +474,7 @@ async fn session_config(
         }
     };
     // the sandbox drops a readable path that doesn't exist
-    secrets::vault().create_folder(thread.id)?;
+    secrets::create_folder(&home, thread.id)?;
     let instructions = [
         thread_instructions(thread.id),
         checklist_instructions(thread.provider.into()),

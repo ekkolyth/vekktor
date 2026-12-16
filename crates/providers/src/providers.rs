@@ -8,6 +8,7 @@ pub mod fake;
 pub mod limits;
 pub mod messages;
 pub mod process;
+pub mod questions;
 mod registry;
 pub mod skills;
 mod snapshot;
@@ -43,6 +44,8 @@ pub struct Prompt {
     pub images: Vec<PathBuf>,
     pub files: Vec<PathBuf>,
     pub checklist: Option<ChecklistTurn>,
+    /// `None` refuses the questions the agent asks
+    pub questions: Option<Arc<dyn questions::AskHandler>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -111,6 +114,8 @@ pub trait Session: Send {
         prompt: Prompt,
     ) -> BoxFuture<'_, anyhow::Result<BoxStream<'static, ProviderEvent>>>;
     fn interrupt(&mut self) -> BoxFuture<'_, anyhow::Result<()>>;
+    /// writes `prompt` into the running turn as another user message
+    fn steer(&mut self, prompt: Prompt) -> BoxFuture<'_, anyhow::Result<()>>;
     fn close(self: Box<Self>) -> BoxFuture<'static, ()>;
     /// false after a stall, an exit, an oversized frame or an interrupt that stopped the lineage
     fn is_reusable(&self) -> bool;

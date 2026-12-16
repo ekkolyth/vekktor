@@ -17,6 +17,8 @@ pub struct Message {
     #[default]
     pub events_truncated: bool,
     pub error: Option<String>,
+    #[default]
+    pub hidden: bool,
     pub created_at: Timestamp,
 }
 
@@ -32,6 +34,7 @@ impl From<&Message> for protocol::Message {
             streaming: message.streaming,
             events_truncated: message.events_truncated,
             error: message.error.clone(),
+            hidden: message.hidden,
             created_at: message.created_at,
         }
     }

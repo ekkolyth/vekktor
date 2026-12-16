@@ -3,7 +3,7 @@ mod support;
 use std::sync::Arc;
 
 use app::jobs::RunTurn;
-use app::models::{Message, Thread, ToolEvent, Turn, TurnStatus};
+use app::models::{Message, QueuedMessage, Role, Thread, ToolEvent, Turn, TurnStatus};
 use app::providers_runtime::ProviderFactory;
 use app::turn_writer::Coalescer;
 use codex_app_server::generated::servernotification::ServerNotification;
@@ -104,6 +104,29 @@ async fn pending_chat(content: &str) -> laravel::Result<(Thread, Turn)> {
         .await?
         .unwrap();
     Ok((thread, turn))
+}
+
+/// A value the turn received, as an answered secret leaves it.
+async fn seed_secret(thread: &Thread, turn: &Turn) -> laravel::Result<()> {
+    store_token(thread.id, turn.id).await
+}
+
+async fn store_token(
+    thread_id: laravel::str::Ulid,
+    turn_id: laravel::str::Ulid,
+) -> laravel::Result<()> {
+    app::secrets::store_values(
+        thread_id,
+        laravel::str::Ulid::new(),
+        Some(turn_id),
+        &std::collections::BTreeMap::from([("TOKEN".to_owned(), "ghp_live_value".to_owned())]),
+    )
+    .await
+}
+
+async fn assert_no_secret_values() -> laravel::Result<()> {
+    assert_eq!(app::models::SecretValue::query().count().await?, 0);
+    Ok(())
 }
 
 fn with_fake(app: &Application, fake: &Arc<FakeProvider>) {
@@ -374,6 +397,170 @@ async fn a_finished_setup_dispatches_its_waiting_turns(_app: Application) -> lar
     app::worktrees::mark(seeded.worktree.id, app::models::SetupStatus::Ready, None).await?;
 
     queue.assert_pushed_where::<RunTurn>(|job| job.turn_id.0 == turn.id);
+    Ok(())
+}
+
+#[laravel::test(app = support::in_temp_home)]
+async fn a_steered_message_reaches_the_running_turn(app: Application) -> laravel::Result<()> {
+    let _queue = queue::fake();
+    let fake = FakeProvider::new(protocol::Provider::Claude);
+    fake.script_until_steer(
+        vec![ProviderEvent::Text("working".into())],
+        vec![ProviderEvent::Completed],
+    );
+    with_fake(&app, &fake);
+    let (thread, turn) = pending_chat("go").await?;
+    let queued = laravel::model::create!(QueuedMessage {
+        thread_id: thread.id,
+        content: "also this",
+        model: thread.model.as_str(),
+        send_now_requested: false,
+        created_at: laravel::now().timestamp(),
+    })
+    .await?;
+    let (id, queued_id) = (turn.id, queued.id);
+    let steer = laravel::task::spawn(async move {
+        until_reply_reads(id, "working").await?;
+        let mut queued = QueuedMessage::find(queued_id).await?.unwrap();
+        laravel::model::update!(queued { turn_id: Some(id) }).await?;
+        Ok::<_, laravel::Error>(())
+    });
+
+    app.job(RunTurn {
+        turn_id: TurnId(id),
+    })
+    .await
+    .assert_succeeded();
+    steer.await??;
+
+    assert_eq!(fake.steers()[0].text, "also this");
+    assert!(QueuedMessage::find(queued_id).await?.is_none());
+    assert!(
+        Message::query()
+            .filter(Message::content.eq("also this") & Message::role.eq(Role::User))
+            .first()
+            .await?
+            .is_some()
+    );
+    assert_eq!(Turn::find(id).await?.unwrap().status, TurnStatus::Completed);
+    Ok(())
+}
+
+#[laravel::test(app = support::in_temp_home)]
+async fn a_refused_steer_can_be_steered_again_in_the_same_turn(
+    app: Application,
+) -> laravel::Result<()> {
+    let _queue = queue::fake();
+    let fake = FakeProvider::new(protocol::Provider::Claude);
+    fake.script_until_steer(
+        vec![ProviderEvent::Text("working".into())],
+        vec![ProviderEvent::Completed],
+    );
+    fake.refuse_next_steer();
+    with_fake(&app, &fake);
+    let (thread, turn) = pending_chat("go").await?;
+    let queued = laravel::model::create!(QueuedMessage {
+        thread_id: thread.id,
+        content: "also this",
+        model: thread.model.as_str(),
+        send_now_requested: false,
+        created_at: laravel::now().timestamp(),
+    })
+    .await?;
+    let (id, queued_id) = (turn.id, queued.id);
+    let steer = laravel::task::spawn({
+        let fake = Arc::clone(&fake);
+        async move {
+            until_reply_reads(id, "working").await?;
+            let mut queued = QueuedMessage::find(queued_id).await?.unwrap();
+            laravel::model::update!(queued { turn_id: Some(id) }).await?;
+            // the refusal puts it back in the queue, and the user steers it again
+            until(|| async { Ok(fake.steers().len() == 1) }).await?;
+            until(|| async {
+                Ok(QueuedMessage::find(queued_id)
+                    .await?
+                    .is_some_and(|queued| queued.turn_id.is_none()))
+            })
+            .await?;
+            let mut queued = QueuedMessage::find(queued_id).await?.unwrap();
+            laravel::model::update!(queued { turn_id: Some(id) }).await?;
+            Ok::<_, laravel::Error>(())
+        }
+    });
+
+    let job = app.job(RunTurn {
+        turn_id: TurnId(id),
+    });
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(20), job)
+        .await
+        .expect("the second steer was never delivered");
+    outcome.assert_succeeded();
+    steer.await??;
+
+    assert_eq!(fake.steers().len(), 2);
+    assert!(QueuedMessage::find(queued_id).await?.is_none());
+    Ok(())
+}
+
+#[laravel::test(app = support::in_temp_home)]
+async fn a_steer_marked_on_an_interrupted_turn_stays_queued(
+    app: Application,
+) -> laravel::Result<()> {
+    let _queue = queue::fake();
+    let fake = FakeProvider::new(protocol::Provider::Claude);
+    fake.script_until_interrupt(
+        vec![ProviderEvent::Text("working".into())],
+        vec![ProviderEvent::Completed],
+    );
+    with_fake(&app, &fake);
+    let (thread, turn) = pending_chat("go").await?;
+    let queued = laravel::model::create!(QueuedMessage {
+        thread_id: thread.id,
+        content: "also this",
+        model: thread.model.as_str(),
+        send_now_requested: false,
+        created_at: laravel::now().timestamp(),
+    })
+    .await?;
+    let (id, queued_id) = (turn.id, queued.id);
+    let flag = laravel::task::spawn(async move {
+        until_reply_reads(id, "working").await?;
+        let mut turn = Turn::find(id).await?.unwrap();
+        let mut queued = QueuedMessage::find(queued_id).await?.unwrap();
+        laravel::model::update!(turn {
+            interrupt_requested: true
+        })
+        .await?;
+        laravel::model::update!(queued { turn_id: Some(id) }).await?;
+        Ok::<_, laravel::Error>(())
+    });
+
+    app.job(RunTurn {
+        turn_id: TurnId(id),
+    })
+    .await
+    .assert_succeeded();
+    flag.await??;
+
+    assert_eq!(
+        Turn::find(id).await?.unwrap().status,
+        TurnStatus::Interrupted
+    );
+    assert!(
+        fake.steers().is_empty(),
+        "nothing is written to a stopping provider"
+    );
+    let row = QueuedMessage::find(queued_id)
+        .await?
+        .expect("the row stays queued");
+    assert_eq!(row.turn_id, None);
+    assert!(
+        Message::query()
+            .filter(Message::content.eq("also this") & Message::role.eq(Role::User))
+            .first()
+            .await?
+            .is_none()
+    );
     Ok(())
 }
 
@@ -741,12 +928,7 @@ async fn secret_values_never_reach_stored_output(app: Application) -> laravel::R
         provider: app::models::Provider::Codex
     })
     .await?;
-    let vault = app::secrets::Vault::new(laravel::config().app.base_path.clone());
-    vault.write(
-        thread.id,
-        laravel::str::Ulid::new(),
-        &std::collections::BTreeMap::from([("TOKEN".to_owned(), "ghp_live_value".to_owned())]),
-    )?;
+    seed_secret(&thread, &turn).await?;
     let fake = FakeProvider::new(Provider::Claude);
     let plan = plan("use ghp_live_value");
     fake.script_from(move |prompt| {
@@ -814,6 +996,7 @@ async fn secret_values_never_reach_stored_output(app: Application) -> laravel::R
                 .contains("ghp_live_value")
         );
     }
+    assert_no_secret_values().await?;
     Ok(())
 }
 
@@ -821,12 +1004,7 @@ async fn secret_values_never_reach_stored_output(app: Application) -> laravel::R
 async fn capped_tool_output_keeps_no_fragment_of_a_value(app: Application) -> laravel::Result<()> {
     let _queue = queue::fake();
     let (thread, turn) = pending_chat("use the token").await?;
-    let vault = app::secrets::Vault::new(laravel::config().app.base_path.clone());
-    vault.write(
-        thread.id,
-        laravel::str::Ulid::new(),
-        &std::collections::BTreeMap::from([("TOKEN".to_owned(), "ghp_live_value".to_owned())]),
-    )?;
+    seed_secret(&thread, &turn).await?;
     // over the output cap, so the middle cut lands inside some copy of the value
     let output = "ghp_live_value ".repeat(3000);
     let fake = scripted(vec![
@@ -864,6 +1042,7 @@ async fn capped_tool_output_keeps_no_fragment_of_a_value(app: Application) -> la
             .all(|word| "[redacted]".contains(word)),
         "nothing but redactions, possibly cut, on either side of the cut"
     );
+    assert_no_secret_values().await?;
     Ok(())
 }
 
@@ -895,25 +1074,38 @@ fn checklist_events(prompt: &providers::Prompt, plan: &ServerNotification) -> Ve
         .collect()
 }
 
-/// Holds the scripted stream open after `before` until the turn is interrupted, running
-/// `between` against the thread first, then plays `after`.
-async fn run_with_vault_change(
+/// Holds the scripted stream open after `before` until a message is steered into the turn,
+/// running `between` first, then plays `after`.
+async fn run_with_value_change<Fut>(
     app: &Application,
+    thread: &Thread,
     turn_id: laravel::str::Ulid,
     before: Vec<ProviderEvent>,
     after: Vec<ProviderEvent>,
-    between: impl FnOnce() -> laravel::Result<()> + Send + 'static,
-) -> laravel::Result<()> {
+    between: impl FnOnce() -> Fut + Send + 'static,
+) -> laravel::Result<()>
+where
+    Fut: std::future::Future<Output = laravel::Result<()>> + Send + 'static,
+{
     let fake = FakeProvider::new(Provider::Claude);
-    fake.script_until_interrupt(before, after);
+    fake.script_until_steer(before, after);
     with_fake(app, &fake);
+    let queued = laravel::model::create!(QueuedMessage {
+        thread_id: thread.id,
+        content: "carry on",
+        model: thread.model.as_str(),
+        send_now_requested: false,
+        created_at: laravel::now().timestamp(),
+    })
+    .await?;
+    let queued_id = queued.id;
     let change = laravel::task::spawn(async move {
-        // `before` is flushed on its own before the vault changes
+        // `before` is flushed on its own before the stored values change
         until_reply_reads(turn_id, "working").await?;
-        between()?;
-        let mut turn = Turn::find(turn_id).await?.unwrap();
-        laravel::model::update!(turn {
-            interrupt_requested: true
+        between().await?;
+        let mut queued = QueuedMessage::find(queued_id).await?.unwrap();
+        laravel::model::update!(queued {
+            turn_id: Some(turn_id)
         })
         .await?;
         Ok::<_, laravel::Error>(())
@@ -965,26 +1157,133 @@ async fn reply_of(turn_id: laravel::str::Ulid) -> laravel::Result<Message> {
 }
 
 #[laravel::test(app = support::in_temp_home)]
-async fn a_value_revoked_mid_turn_stays_redacted(app: Application) -> laravel::Result<()> {
+async fn a_value_from_an_earlier_turn_stays_redacted(app: Application) -> laravel::Result<()> {
     let _queue = queue::fake();
     let (thread, turn) = pending_chat("use the token").await?;
-    let vault = app::secrets::Vault::new(laravel::config().app.base_path.clone());
-    vault.write(
-        thread.id,
-        laravel::str::Ulid::new(),
-        &std::collections::BTreeMap::from([("TOKEN".to_owned(), "ghp_live_value".to_owned())]),
-    )?;
-    let thread_id = thread.id;
+    seed_secret(&thread, &turn).await?;
+    // the turn that received the value ended, and its rows went with it
+    app::secrets::delete_for_turn(turn.id).await?;
+    assert_no_secret_values().await?;
+    let fake = scripted(vec![
+        ProviderEvent::Text("it is ghp_live_value".into()),
+        ProviderEvent::ToolStarted(ToolStart {
+            tool_id: "t".into(),
+            name: "Bash".into(),
+            preview: Some("echo ghp_live_value".into()),
+            task_native_id: None,
+        }),
+        ProviderEvent::ToolCompleted {
+            tool_id: "t".into(),
+            output: Some("ghp_live_value".into()),
+        },
+        ProviderEvent::Completed,
+    ]);
+    with_fake(&app, &fake);
 
-    run_with_vault_change(
+    app.job(RunTurn {
+        turn_id: TurnId(turn.id),
+    })
+    .await
+    .assert_succeeded();
+
+    let reply = reply_of(turn.id).await?;
+    assert_eq!(reply.content, "it is [redacted]");
+    let tool = ToolEvent::query()
+        .filter(ToolEvent::message_id.eq(reply.id))
+        .first()
+        .await?
+        .unwrap();
+    assert_eq!(
+        (tool.preview.as_deref(), tool.output.as_deref()),
+        (Some("echo [redacted]"), Some("[redacted]"))
+    );
+    for (_, row) in support::changes("message")
+        .await
+        .into_iter()
+        .chain(support::changes("tool_event").await)
+    {
+        assert!(
+            !serde_json::to_string(&row)
+                .unwrap()
+                .contains("ghp_live_value")
+        );
+    }
+    Ok(())
+}
+
+#[laravel::test(app = support::in_temp_home)]
+async fn a_value_stays_redacted_after_the_thread_is_archived_and_used_again(
+    app: Application,
+) -> laravel::Result<()> {
+    let _queue = queue::fake();
+    let (thread, turn) = pending_chat("use the token").await?;
+    seed_secret(&thread, &turn).await?;
+    app::secrets::delete_for_turn(turn.id).await?;
+    app::thread_lifecycle::update(
+        ThreadId(thread.id),
+        protocol::UpdateThread {
+            command_id: support::command_id(),
+            action: protocol::ThreadAction::Archive,
+        },
+    )
+    .await?;
+    app::threads::send(
+        ThreadId(thread.id),
+        protocol::SendMessage {
+            command_id: support::command_id(),
+            content: "again".into(),
+            model: "claude-sonnet-5-5".into(),
+            attachment_ids: vec![],
+        },
+    )
+    .await?;
+    assert!(
+        Thread::find(thread.id)
+            .await?
+            .unwrap()
+            .archived_at
+            .is_none()
+    );
+    let later = Turn::query()
+        .filter(Turn::thread_id.eq(thread.id) & Turn::id.ne(turn.id))
+        .first()
+        .await?
+        .unwrap();
+    with_fake(
         &app,
+        &scripted(vec![
+            ProviderEvent::Text("it is ghp_live_value".into()),
+            ProviderEvent::Completed,
+        ]),
+    );
+
+    app.job(RunTurn {
+        turn_id: TurnId(later.id),
+    })
+    .await
+    .assert_succeeded();
+
+    assert_eq!(reply_of(later.id).await?.content, "it is [redacted]");
+    Ok(())
+}
+
+#[laravel::test(app = support::in_temp_home)]
+async fn a_value_deleted_mid_turn_stays_redacted(app: Application) -> laravel::Result<()> {
+    let _queue = queue::fake();
+    let (thread, turn) = pending_chat("use the token").await?;
+    seed_secret(&thread, &turn).await?;
+    let turn_id = turn.id;
+
+    run_with_value_change(
+        &app,
+        &thread,
         turn.id,
         vec![ProviderEvent::Text("working".into())],
         vec![
             ProviderEvent::Text("it is ghp_live_value".into()),
             ProviderEvent::Completed,
         ],
-        move || Ok(vault.revoke(thread_id)?),
+        move || app::secrets::delete_for_turn(turn_id),
     )
     .await?;
 
@@ -1005,30 +1304,21 @@ async fn a_value_answered_mid_turn_is_redacted_from_later_writes(
 ) -> laravel::Result<()> {
     let _queue = queue::fake();
     let (thread, turn) = pending_chat("use the token").await?;
-    let vault = app::secrets::Vault::new(laravel::config().app.base_path.clone());
-    let thread_id = thread.id;
+    let (thread_id, turn_id) = (thread.id, turn.id);
 
-    run_with_vault_change(
+    run_with_value_change(
         &app,
+        &thread,
         turn.id,
         vec![ProviderEvent::Text("working".into())],
         vec![
             ProviderEvent::Text("it is ghp_live_value".into()),
             ProviderEvent::Completed,
         ],
-        move || {
-            vault.write(
-                thread_id,
-                laravel::str::Ulid::new(),
-                &std::collections::BTreeMap::from([(
-                    "TOKEN".to_owned(),
-                    "ghp_live_value".to_owned(),
-                )]),
-            )?;
-            Ok(())
-        },
+        move || store_token(thread_id, turn_id),
     )
     .await?;
+    assert_no_secret_values().await?;
 
     let contents: Vec<String> = support::changes("message")
         .await
@@ -1040,9 +1330,56 @@ async fn a_value_answered_mid_turn_is_redacted_from_later_writes(
         .collect();
     assert!(
         contents.iter().any(|content| content == "working"),
-        "the first flush lands before the vault is written: {contents:?}"
+        "the first flush lands before the value is stored: {contents:?}"
     );
     assert_eq!(reply_of(turn.id).await?.content, "it is [redacted]");
+    Ok(())
+}
+
+#[laravel::test(app = support::in_temp_home)]
+async fn a_value_answered_mid_turn_is_cut_from_output_before_the_size_cap(
+    app: Application,
+) -> laravel::Result<()> {
+    let _queue = queue::fake();
+    let (thread, turn) = pending_chat("use the token").await?;
+    let (thread_id, turn_id) = (thread.id, turn.id);
+    // the cap keeps this many bytes at each end; the value straddles the end of the head
+    let kept = (providers::limits::MAX_OUTPUT_BYTES - "\n… [truncated] …\n".len()) / 2;
+    let output = format!(
+        "{}ghp_live_value{}",
+        "a".repeat(kept - 5),
+        "b".repeat(40_000)
+    );
+
+    run_with_value_change(
+        &app,
+        &thread,
+        turn.id,
+        vec![ProviderEvent::Text("working".into())],
+        vec![
+            ProviderEvent::ToolStarted(ToolStart {
+                tool_id: "t".into(),
+                name: "Bash".into(),
+                preview: None,
+                task_native_id: None,
+            }),
+            ProviderEvent::ToolCompleted {
+                tool_id: "t".into(),
+                output: Some(output),
+            },
+            ProviderEvent::Completed,
+        ],
+        move || store_token(thread_id, turn_id),
+    )
+    .await?;
+
+    let tool = ToolEvent::query()
+        .filter(ToolEvent::message_id.eq(reply_of(turn.id).await?.id))
+        .first()
+        .await?
+        .unwrap();
+    let stored = tool.output.unwrap();
+    assert!(!stored.contains("ghp_"), "a piece of the value was stored");
     Ok(())
 }
 
@@ -1052,12 +1389,7 @@ async fn a_failed_turn_keeps_secret_values_out_of_its_error(
 ) -> laravel::Result<()> {
     let _queue = queue::fake();
     let (thread, turn) = pending_chat("use the token").await?;
-    let vault = app::secrets::Vault::new(laravel::config().app.base_path.clone());
-    vault.write(
-        thread.id,
-        laravel::str::Ulid::new(),
-        &std::collections::BTreeMap::from([("TOKEN".to_owned(), "ghp_live_value".to_owned())]),
-    )?;
+    seed_secret(&thread, &turn).await?;
     let fake = scripted(vec![ProviderEvent::Failed(
         "auth failed for ghp_live_value".into(),
     )]);
@@ -1071,6 +1403,7 @@ async fn a_failed_turn_keeps_secret_values_out_of_its_error(
 
     let turn = Turn::find(turn.id).await?.unwrap();
     assert_eq!(turn.error.as_deref(), Some("auth failed for [redacted]"));
+    assert_no_secret_values().await?;
     Ok(())
 }
 
@@ -1080,65 +1413,82 @@ async fn a_value_answered_after_the_last_write_stays_out_of_the_error(
 ) -> laravel::Result<()> {
     let _queue = queue::fake();
     let (thread, turn) = pending_chat("use the token").await?;
-    let vault = app::secrets::Vault::new(laravel::config().app.base_path.clone());
-    let thread_id = thread.id;
-    let fake = FakeProvider::new(Provider::Claude);
-    // answered once the writer exists, and nothing is written before the turn fails
-    fake.script_from(move |_| {
-        vault
-            .write(
-                thread_id,
-                laravel::str::Ulid::new(),
-                &std::collections::BTreeMap::from([(
-                    "TOKEN".to_owned(),
-                    "ghp_live_value".to_owned(),
-                )]),
-            )
-            .unwrap();
+    let (thread_id, turn_id) = (thread.id, turn.id);
+
+    // answered once the first write has landed, and nothing is written before the turn fails
+    run_with_value_change(
+        &app,
+        &thread,
+        turn.id,
+        vec![ProviderEvent::Text("working".into())],
         vec![ProviderEvent::Failed(
             "auth failed for ghp_live_value".into(),
-        )]
-    });
-    with_fake(&app, &fake);
-
-    app.job(RunTurn {
-        turn_id: TurnId(turn.id),
-    })
-    .await
-    .assert_succeeded();
+        )],
+        move || store_token(thread_id, turn_id),
+    )
+    .await?;
 
     let turn = Turn::find(turn.id).await?.unwrap();
     assert_eq!(turn.error.as_deref(), Some("auth failed for [redacted]"));
+    assert_no_secret_values().await?;
     Ok(())
 }
 
 #[laravel::test(app = support::in_temp_home)]
-async fn a_failed_last_write_fails_the_turn(app: Application) -> laravel::Result<()> {
+async fn redaction_covers_events_recorded_late_in_the_turn(
+    app: Application,
+) -> laravel::Result<()> {
     let _queue = queue::fake();
-    let (thread, turn) = pending_chat("hello").await?;
-    let folder = laravel::config()
-        .app
-        .base_path
-        .join("secrets")
-        .join(thread.id.to_string());
-    let fake = FakeProvider::new(Provider::Claude);
-    // a field that can't be read fails the write that reloads the vault
-    fake.script_from(move |_| {
-        std::fs::create_dir_all(folder.join("request").join("TOKEN")).unwrap();
-        vec![ProviderEvent::Text("done".into()), ProviderEvent::Completed]
-    });
-    with_fake(&app, &fake);
+    let (thread, turn) = pending_chat("use the token").await?;
+    seed_secret(&thread, &turn).await?;
+    let turn_id = turn.id;
 
-    app.job(RunTurn {
-        turn_id: TurnId(turn.id),
-    })
-    .await
-    .assert_succeeded();
+    // the row is gone mid-turn, and the value is still echoed afterwards
+    run_with_value_change(
+        &app,
+        &thread,
+        turn.id,
+        vec![ProviderEvent::Text("working".into())],
+        vec![
+            ProviderEvent::Text("token ghp_live_value".into()),
+            ProviderEvent::ToolStarted(ToolStart {
+                tool_id: "t".into(),
+                name: "Bash".into(),
+                preview: None,
+                task_native_id: None,
+            }),
+            ProviderEvent::ToolCompleted {
+                tool_id: "t".into(),
+                output: Some("ghp_live_value".into()),
+            },
+            ProviderEvent::Failed("auth failed for ghp_live_value".into()),
+        ],
+        move || app::secrets::delete_for_turn(turn_id),
+    )
+    .await?;
 
-    let turn = Turn::find(turn.id).await?.unwrap();
+    let reply = reply_of(turn.id).await?;
+    assert_eq!(reply.content, "token [redacted]");
+    let tool = ToolEvent::query()
+        .filter(ToolEvent::message_id.eq(reply.id))
+        .first()
+        .await?
+        .unwrap();
+    assert_eq!(tool.output.as_deref(), Some("[redacted]"));
     assert_eq!(
-        (turn.status, turn.error.as_deref()),
-        (TurnStatus::Failed, Some("Failed to run provider."))
+        Turn::find(turn.id).await?.unwrap().error.as_deref(),
+        Some("auth failed for [redacted]")
     );
+    for entity in ["message", "tool_event", "turn"] {
+        for (_, row) in support::changes(entity).await {
+            assert!(
+                !serde_json::to_string(&row)
+                    .unwrap()
+                    .contains("ghp_live_value"),
+                "{entity}"
+            );
+        }
+    }
+    assert_no_secret_values().await?;
     Ok(())
 }

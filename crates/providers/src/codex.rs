@@ -2,14 +2,16 @@ use crate::{
     ProcessIdentity, Prompt, Provider, ProviderEvent, Session, SessionConfig,
     messages::{AGENT_EXITED, AGENT_OVERSIZED_FRAME, AGENT_STOPPED_RESPONDING},
     process,
+    questions::{self, AskHandler, AskReply, AskRequest, DISMISSED_MESSAGE, INVALID_PARAMS},
     skills::{self, CODEX_ROOT},
 };
 use anyhow::Context as _;
 use codex_app_server::{
-    CodexClient, RequestError,
+    CodexClient, RequestError, ServerRequest,
     generated::{
         clientrequest::{LocalImageUserInputType, SkillUserInputType, UserInput},
         servernotification::ServerNotification,
+        serverrequest::ToolRequestUserInputParams,
     },
     params,
 };
@@ -18,6 +20,7 @@ use futures::{
     future::BoxFuture,
     stream::{self, BoxStream, FuturesUnordered},
 };
+use protocol::AskedQuestion;
 use serde_json::Value;
 use std::{
     collections::VecDeque,
@@ -146,6 +149,7 @@ impl Session for CodexSession {
             })
             .await?;
             let checklist = prompt.checklist.clone();
+            let handler = prompt.questions.clone();
             let mut input = vec![params::text(prompt.text + &prompt.attachment_text)];
             input.extend(
                 prompt
@@ -213,8 +217,11 @@ impl Session for CodexSession {
             let start = turn.start();
             let mut run = Run {
                 notifications: client.notifications().boxed(),
+                server_requests: client.server_requests().boxed(),
                 client: Some(Arc::new(client)),
                 requests: FuturesUnordered::new(),
+                asks: FuturesUnordered::new(),
+                handler,
                 turn,
                 pending: VecDeque::new(),
                 stall: self.stall,
@@ -252,6 +259,10 @@ impl Session for CodexSession {
         .boxed()
     }
 
+    fn steer(&mut self, _prompt: Prompt) -> BoxFuture<'_, anyhow::Result<()>> {
+        async { Err(anyhow::anyhow!("steer is not supported")) }.boxed()
+    }
+
     fn close(self: Box<Self>) -> BoxFuture<'static, ()> {
         // the running turn's stream sees app-server exit and shuts its client down
         process::kill_group(
@@ -279,6 +290,10 @@ struct Run {
     client: Option<Arc<CodexClient>>,
     notifications: BoxStream<'static, ServerNotification>,
     requests: FuturesUnordered<BoxFuture<'static, Reply>>,
+    server_requests: BoxStream<'static, ServerRequest>,
+    /// the questions Codex waits on, with what the reply needs
+    asks: FuturesUnordered<BoxFuture<'static, Asked>>,
+    handler: Option<Arc<dyn AskHandler>>,
     turn: CodexTurn,
     pending: VecDeque<ProviderEvent>,
     stall: Duration,
@@ -289,11 +304,15 @@ struct Run {
     done: bool,
 }
 
+type Asked = (Value, Vec<AskedQuestion>, AskReply);
+
 enum Step {
     Interrupt,
     Silent,
     Notification(Option<ServerNotification>),
     Reply(Reply),
+    Question(ServerRequest),
+    Answer(Asked),
 }
 
 impl Run {
@@ -301,12 +320,25 @@ impl Run {
         let step = tokio::select! {
             biased;
             () = self.wake.notified() => Step::Interrupt,
-            step = timeout(self.stall, next_input(&mut self.notifications, &mut self.requests)) => {
-                step.unwrap_or(Step::Silent)
-            }
+            step = timeout(self.stall, next_input(
+                &mut self.notifications,
+                &mut self.requests,
+                &mut self.server_requests,
+                &mut self.asks,
+            )) => step.unwrap_or(Step::Silent),
         };
         let now = jiff::Timestamp::now();
         let out = match step {
+            Step::Question(request) => {
+                self.ask(request);
+                return;
+            }
+            Step::Answer((id, asked, reply)) => {
+                self.answer(&id, &asked, reply);
+                return;
+            }
+            // Codex waits on the user's answer, so its silence is not a stall
+            Step::Silent if !self.asks.is_empty() => return,
             Step::Interrupt => self.turn.interrupt(now),
             Step::Silent => self.turn.fail(AGENT_STOPPED_RESPONDING.to_owned(), now),
             Step::Notification(Some(frame)) => self.turn.notification(&frame, now),
@@ -324,6 +356,41 @@ impl Run {
         self.dispatch(out);
         if self.turn.finished() {
             self.shut_down().await;
+        }
+    }
+
+    fn ask(&mut self, request: ServerRequest) {
+        let params = serde_json::from_value::<ToolRequestUserInputParams>(request.params).ok();
+        let (Some(handler), Some(params)) = (self.handler.clone(), params) else {
+            self.respond_error(&request.id, "questions are not available");
+            return;
+        };
+        let asked = questions::codex_questions(&params);
+        let reply = handler.ask(AskRequest {
+            tool_use_id: params.item_id,
+            questions: asked.clone(),
+        });
+        self.asks
+            .push(async move { (request.id, asked, reply.await) }.boxed());
+    }
+
+    fn answer(&self, id: &Value, asked: &[AskedQuestion], reply: AskReply) {
+        match (reply, &self.client) {
+            (AskReply::Answered(answers), Some(client)) => {
+                let result = questions::codex_result(asked, &answers);
+                if let Err(error) = client.respond(id, result) {
+                    tracing::warn!(%error, "failed to answer codex question");
+                }
+            }
+            _ => self.respond_error(id, DISMISSED_MESSAGE),
+        }
+    }
+
+    fn respond_error(&self, id: &Value, message: &str) {
+        if let Some(client) = &self.client
+            && let Err(error) = client.respond_error(id, INVALID_PARAMS, message)
+        {
+            tracing::warn!(%error, "failed to refuse codex question");
         }
     }
 
@@ -364,6 +431,7 @@ impl Run {
     async fn shut_down(&mut self) {
         self.done = true;
         self.requests = FuturesUnordered::new();
+        self.asks = FuturesUnordered::new();
         if let Some(client) = self.client.take()
             && let Ok(client) = Arc::try_unwrap(client)
         {
@@ -409,9 +477,13 @@ async fn exit_message(client: Option<Arc<CodexClient>>) -> String {
 async fn next_input(
     notifications: &mut BoxStream<'static, ServerNotification>,
     requests: &mut FuturesUnordered<BoxFuture<'static, Reply>>,
+    server_requests: &mut BoxStream<'static, ServerRequest>,
+    asks: &mut FuturesUnordered<BoxFuture<'static, Asked>>,
 ) -> Step {
     tokio::select! {
         frame = notifications.next() => Step::Notification(frame),
         Some(reply) = requests.next(), if !requests.is_empty() => Step::Reply(reply),
+        Some(request) = server_requests.next() => Step::Question(request),
+        Some(asked) = asks.next(), if !asks.is_empty() => Step::Answer(asked),
     }
 }

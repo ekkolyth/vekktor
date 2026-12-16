@@ -3,9 +3,10 @@ use std::collections::{HashMap, HashSet};
 use gpui_kit::{Context, EventEmitter};
 use protocol::{
     Attachment, Change, ChangeOp, Checklist, ChecklistAgentRun, ChecklistTask, Entity, EntityKind,
-    Message, MessageId, MessagePage, Project, ProjectId, ProviderStatus, ProviderTask,
-    ProviderTaskId, QueuedMessage, QueuedMessageId, Secret, SecretId, SecretStatus, Snapshot,
-    Thread, ThreadId, ToolEvent, Turn, TurnId, Worktree, WorktreeId,
+    Message, MessageId, MessagePage, PrLink, PrLinkId, Project, ProjectId, ProviderStatus,
+    ProviderTask, ProviderTaskId, Question, QuestionId, QuestionStatus, QueuedMessage,
+    QueuedMessageId, Secret, SecretId, SecretStatus, Snapshot, Thread, ThreadId, ToolEvent, Turn,
+    TurnId, Worktree, WorktreeId,
 };
 
 use crate::ConnectionState;
@@ -23,6 +24,11 @@ pub struct RunnerStore {
     turns: HashMap<TurnId, Turn>,
     queued: HashMap<QueuedMessageId, QueuedMessage>,
     secrets: HashMap<SecretId, Secret>,
+    /// Open questions come from the snapshot, settled ones from message pages.
+    questions: HashMap<QuestionId, Question>,
+    pr_links: HashMap<PrLinkId, PrLink>,
+    /// Attachments staged for a queued message, which has no transcript entry yet.
+    queued_attachments: HashMap<QueuedMessageId, Vec<Attachment>>,
     providers: HashMap<protocol::Provider, ProviderStatus>,
     provider_tasks: HashMap<ProviderTaskId, ProviderTask>,
     checklists: HashMap<String, Checklist>,
@@ -72,7 +78,7 @@ impl Transcript {
     /// A row already here came from a change applied while the page was in flight, so it
     /// is newer than the page's copy and wins.
     fn merge_page(&mut self, page: MessagePage) {
-        for message in page.messages {
+        for message in page.messages.into_iter().filter(|message| !message.hidden) {
             if let Err(ix) = self
                 .messages
                 .binary_search_by_key(&message.id, |row| row.id)
@@ -177,6 +183,25 @@ impl RunnerStore {
             .into_iter()
             .map(|row| (row.id, row))
             .collect();
+        self.questions = snapshot
+            .open_questions
+            .into_iter()
+            .map(|row| (row.id, row))
+            .collect();
+        self.pr_links = snapshot
+            .pr_links
+            .into_iter()
+            .map(|row| (row.id, row))
+            .collect();
+        self.queued_attachments.clear();
+        for attachment in snapshot.queued_attachments {
+            if let Some(queued) = attachment.queued_message_id {
+                self.queued_attachments
+                    .entry(queued)
+                    .or_default()
+                    .push(attachment);
+            }
+        }
         self.providers = snapshot
             .providers
             .into_iter()
@@ -212,6 +237,12 @@ impl RunnerStore {
             self.checklists
                 .entry(checklist.id.clone())
                 .or_insert(checklist);
+        }
+        for row in page.questions.drain(..) {
+            self.questions.entry(row.id).or_insert(row);
+        }
+        for turn in page.turns.drain(..) {
+            self.turns.entry(turn.id).or_insert(turn);
         }
         let transcript = self.transcripts.entry(thread).or_default();
         transcript.merge_page(page);
@@ -275,6 +306,16 @@ impl RunnerStore {
                 self.secrets.insert(secret.id, secret);
                 cx.emit(StoreEvent::ThreadUpdated(thread));
             }
+            Entity::Question(question) => {
+                let thread = question.thread_id;
+                self.questions.insert(question.id, question);
+                cx.emit(StoreEvent::ThreadUpdated(thread));
+            }
+            Entity::PrLink(link) => {
+                let thread = link.thread_id;
+                self.pr_links.insert(link.id, link);
+                cx.emit(StoreEvent::ThreadUpdated(thread));
+            }
             Entity::Checklist(checklist) => {
                 let thread = checklist.thread_id;
                 self.checklists.insert(checklist.id.clone(), checklist);
@@ -324,6 +365,9 @@ impl RunnerStore {
         replaying: Option<ThreadId>,
         cx: &mut Context<Self>,
     ) {
+        if let Entity::Attachment(attachment) = &row {
+            self.stage_or_unstage_attachment(attachment, cx);
+        }
         let message_id = match &row {
             Entity::Message(message) => {
                 return self.upsert_message(message.clone(), replaying.is_none(), cx);
@@ -340,7 +384,32 @@ impl RunnerStore {
         self.upsert_entry(message_id, row, replaying, cx);
     }
 
+    /// An attachment with no message is staged for a queued message; once it carries a
+    /// message id the queued message was sent, so it leaves the staged lists.
+    fn stage_or_unstage_attachment(&mut self, attachment: &Attachment, cx: &mut Context<Self>) {
+        match (attachment.message_id, attachment.queued_message_id) {
+            (None, Some(queued)) => {
+                push_if_absent(
+                    self.queued_attachments.entry(queued).or_default(),
+                    attachment.clone(),
+                    |row| row.id,
+                );
+                cx.emit(StoreEvent::ThreadUpdated(attachment.thread_id));
+            }
+            (Some(_), _) => {
+                for rows in self.queued_attachments.values_mut() {
+                    rows.retain(|row| row.id != attachment.id);
+                }
+                self.queued_attachments.retain(|_, rows| !rows.is_empty());
+            }
+            (None, None) => {}
+        }
+    }
+
     fn upsert_message(&mut self, message: Message, hold: bool, cx: &mut Context<Self>) {
+        if message.hidden {
+            return;
+        }
         let thread = message.thread_id;
         let Some(transcript) = self.transcripts.get_mut(&thread) else {
             return;
@@ -426,7 +495,16 @@ impl RunnerStore {
                 .and_then(|id| self.turns.remove(&id))
                 .map(|row| row.thread_id),
             EntityKind::QueuedMessage => parse(id)
-                .and_then(|id| self.queued.remove(&id))
+                .and_then(|id| {
+                    self.queued_attachments.remove(&id);
+                    self.queued.remove(&id)
+                })
+                .map(|row| row.thread_id),
+            EntityKind::Question => parse(id)
+                .and_then(|id| self.questions.remove(&id))
+                .map(|row| row.thread_id),
+            EntityKind::PrLink => parse(id)
+                .and_then(|id| self.pr_links.remove(&id))
                 .map(|row| row.thread_id),
             EntityKind::Secret => parse(id)
                 .and_then(|id| self.secrets.remove(&id))
@@ -497,7 +575,17 @@ impl RunnerStore {
                 self.delete_entry(cx, |transcript| {
                     remove_by(&mut transcript.attachments, |row| Some(row.id) == id)
                 });
-                None
+                self.queued_attachments
+                    .values()
+                    .flatten()
+                    .find(|row| Some(row.id) == id)
+                    .map(|row| row.thread_id)
+                    .inspect(|_| {
+                        for rows in self.queued_attachments.values_mut() {
+                            rows.retain(|row| Some(row.id) != id);
+                        }
+                        self.queued_attachments.retain(|_, rows| !rows.is_empty());
+                    })
             }
         };
         if let Some(thread) = thread {
@@ -530,6 +618,12 @@ impl RunnerStore {
         self.turns.retain(|_, row| row.thread_id != thread);
         self.queued.retain(|_, row| row.thread_id != thread);
         self.secrets.retain(|_, row| row.thread_id != thread);
+        self.questions.retain(|_, row| row.thread_id != thread);
+        self.pr_links.retain(|_, row| row.thread_id != thread);
+        for rows in self.queued_attachments.values_mut() {
+            rows.retain(|row| row.thread_id != thread);
+        }
+        self.queued_attachments.retain(|_, rows| !rows.is_empty());
         self.remove_checklists(thread);
         self.transcripts.remove(&thread);
     }
@@ -585,6 +679,14 @@ impl RunnerStore {
                 .and_then(|id| self.secrets.get(&id))
                 .cloned()
                 .map(Entity::Secret),
+            EntityKind::Question => parse(id)
+                .and_then(|id| self.questions.get(&id))
+                .cloned()
+                .map(Entity::Question),
+            EntityKind::PrLink => parse(id)
+                .and_then(|id| self.pr_links.get(&id))
+                .cloned()
+                .map(Entity::PrLink),
             EntityKind::ProviderStatus => id
                 .parse()
                 .ok()
@@ -636,6 +738,7 @@ impl RunnerStore {
                 self.transcripts
                     .values()
                     .flat_map(|transcript| transcript.attachments.values().flatten())
+                    .chain(self.queued_attachments.values().flatten())
                     .find(|row| row.id == id)
                     .cloned()
                     .map(Entity::Attachment)
@@ -709,6 +812,48 @@ impl RunnerStore {
             .collect();
         secrets.sort_by_key(|row| (row.created_at, row.id));
         secrets
+    }
+
+    /// A thread has at most one open question in practice; the oldest is the pick.
+    pub fn open_question(&self, thread_id: ThreadId) -> Option<&Question> {
+        self.questions
+            .values()
+            .filter(|row| row.thread_id == thread_id && row.status == QuestionStatus::Open)
+            .min_by_key(|row| (row.created_at, row.id))
+    }
+
+    /// Oldest first.
+    pub fn settled_questions(&self, thread_id: ThreadId) -> Vec<&Question> {
+        let mut questions: Vec<&Question> = self
+            .questions
+            .values()
+            .filter(|row| row.thread_id == thread_id && row.status != QuestionStatus::Open)
+            .collect();
+        questions.sort_by_key(|row| (row.created_at, row.id));
+        questions
+    }
+
+    /// Newest first.
+    pub fn pr_links(&self, thread_id: ThreadId) -> Vec<&PrLink> {
+        let mut links: Vec<&PrLink> = self
+            .pr_links
+            .values()
+            .filter(|row| row.thread_id == thread_id)
+            .collect();
+        links.sort_by_key(|row| std::cmp::Reverse((row.created_at, row.id)));
+        links
+    }
+
+    /// Oldest first.
+    pub fn attachments_for_queued(&self, queued_id: QueuedMessageId) -> Vec<&Attachment> {
+        self.queued_attachments
+            .get(&queued_id)
+            .map(|rows| rows.iter().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn turn(&self, turn_id: TurnId) -> Option<&Turn> {
+        self.turns.get(&turn_id)
     }
 
     pub fn provider(&self, provider: protocol::Provider) -> Option<&ProviderStatus> {
@@ -840,6 +985,202 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn questions_come_from_the_snapshot_pages_and_changes(cx: &mut TestAppContext) {
+        let snapshot: protocol::Snapshot = sample("snapshot.json");
+        let page: protocol::MessagePage = sample("message-page.json");
+        let thread = snapshot.open_questions[0].thread_id;
+        let store = cx.new(|_| RunnerStore::default());
+        store.update(cx, |store, cx| {
+            store.apply_snapshot(snapshot.clone(), cx);
+            store.apply_page(thread, page.clone(), cx);
+        });
+        store.read_with(cx, |store, _| {
+            assert_eq!(store.open_question(thread), snapshot.open_questions.first());
+            assert_eq!(
+                store.settled_questions(thread),
+                page.questions.iter().collect::<Vec<_>>()
+            );
+            assert_eq!(
+                store.pr_links(thread),
+                snapshot.pr_links.iter().collect::<Vec<_>>()
+            );
+        });
+
+        let mut answered = snapshot.open_questions[0].clone();
+        answered.status = protocol::QuestionStatus::Answered;
+        store.update(cx, |store, cx| {
+            store.apply_change(
+                protocol::Change {
+                    sequence: snapshot.sequence + 1,
+                    op: protocol::ChangeOp::Upsert,
+                    entity: protocol::EntityKind::Question,
+                    entity_id: answered.id.0.to_string(),
+                    row: Some(protocol::Entity::Question(answered.clone())),
+                    occurred_at: answered.created_at,
+                },
+                cx,
+            );
+            let mut delete: protocol::Change = sample("change-delete.json");
+            delete.sequence = snapshot.sequence + 2;
+            delete.entity = protocol::EntityKind::PrLink;
+            delete.entity_id = snapshot.pr_links[0].id.0.to_string();
+            store.apply_change(delete, cx);
+        });
+        store.read_with(cx, |store, _| {
+            assert_eq!(store.open_question(thread), None);
+            assert!(store.settled_questions(thread).contains(&&answered));
+            assert!(store.pr_links(thread).is_empty());
+        });
+    }
+
+    /// The page's turn and attachment use fresh ids: the shared samples give the snapshot
+    /// and the page conflicting rows under the same ids, and a held row wins over a page row.
+    #[gpui_kit::test]
+    fn pages_bring_turns_and_hidden_messages_are_dropped(cx: &mut TestAppContext) {
+        let snapshot: protocol::Snapshot = sample("snapshot.json");
+        let mut page: protocol::MessagePage = sample("message-page.json");
+        let thread = page.messages[0].thread_id;
+        let mut page_turn = page.turns[0].clone();
+        page_turn.id = protocol::TurnId(ulid::Ulid::new());
+        page.turns = vec![page_turn.clone()];
+        let mut hidden = page.messages[0].clone();
+        hidden.id = protocol::MessageId(ulid::Ulid::new());
+        hidden.hidden = true;
+        page.messages.push(hidden.clone());
+        let store = cx.new(|_| RunnerStore::default());
+        store.update(cx, |store, cx| {
+            store.apply_snapshot(snapshot.clone(), cx);
+            store.apply_page(thread, page.clone(), cx);
+        });
+        store.read_with(cx, |store, _| {
+            assert_eq!(store.turn(page_turn.id), Some(&page_turn));
+            let transcript = store.transcript(thread).unwrap();
+            assert!(transcript.messages.iter().all(|message| !message.hidden));
+            assert!(
+                transcript
+                    .messages
+                    .iter()
+                    .any(|message| message.id == page.messages[0].id)
+            );
+        });
+
+        let mut streamed = hidden;
+        streamed.id = protocol::MessageId(ulid::Ulid::new());
+        store.update(cx, |store, cx| {
+            store.apply_change(
+                protocol::Change {
+                    sequence: snapshot.sequence + 1,
+                    op: protocol::ChangeOp::Upsert,
+                    entity: protocol::EntityKind::Message,
+                    entity_id: streamed.id.0.to_string(),
+                    row: Some(protocol::Entity::Message(streamed.clone())),
+                    occurred_at: streamed.created_at,
+                },
+                cx,
+            );
+        });
+        store.read_with(cx, |store, _| {
+            let transcript = store.transcript(thread).unwrap();
+            assert!(
+                transcript
+                    .messages
+                    .iter()
+                    .all(|message| message.id != streamed.id)
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn queued_attachments_stay_staged_until_the_message_is_sent(cx: &mut TestAppContext) {
+        let snapshot: protocol::Snapshot = sample("snapshot.json");
+        let staged = snapshot.queued_attachments[0].clone();
+        let queued = staged.queued_message_id.unwrap();
+        let thread = staged.thread_id;
+        let store = cx.new(|_| RunnerStore::default());
+        store.update(cx, |store, cx| store.apply_snapshot(snapshot.clone(), cx));
+        store.read_with(cx, |store, _| {
+            assert_eq!(store.attachments_for_queued(queued), vec![&staged]);
+        });
+
+        let mut second = staged.clone();
+        second.id = protocol::AttachmentId(ulid::Ulid::new());
+        let attachment_change = |sequence, row: &protocol::Attachment| protocol::Change {
+            sequence,
+            op: protocol::ChangeOp::Upsert,
+            entity: protocol::EntityKind::Attachment,
+            entity_id: row.id.0.to_string(),
+            row: Some(protocol::Entity::Attachment(row.clone())),
+            occurred_at: row.created_at,
+        };
+        store.update(cx, |store, cx| {
+            store.apply_change(attachment_change(snapshot.sequence + 1, &second), cx);
+        });
+        store.read_with(cx, |store, _| {
+            assert_eq!(store.attachments_for_queued(queued), vec![&staged, &second]);
+        });
+
+        let mut sent = staged;
+        sent.message_id = Some(protocol::MessageId(ulid::Ulid::new()));
+        store.update(cx, |store, cx| {
+            store.apply_change(attachment_change(snapshot.sequence + 2, &sent), cx);
+        });
+        store.read_with(cx, |store, _| {
+            assert_eq!(store.attachments_for_queued(queued), vec![&second]);
+        });
+
+        let mut delete: protocol::Change = sample("change-delete.json");
+        delete.sequence = snapshot.sequence + 3;
+        delete.entity = protocol::EntityKind::QueuedMessage;
+        delete.entity_id = queued.0.to_string();
+        store.update(cx, |store, cx| store.apply_change(delete, cx));
+        store.read_with(cx, |store, _| {
+            assert!(store.attachments_for_queued(queued).is_empty());
+            assert!(store.queued_for(thread).iter().all(|row| row.id != queued));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn deleting_a_staged_attachment_removes_it_from_its_queued_message(cx: &mut TestAppContext) {
+        let snapshot: protocol::Snapshot = sample("snapshot.json");
+        let staged = snapshot.queued_attachments[0].clone();
+        let queued = staged.queued_message_id.unwrap();
+        let store = cx.new(|_| RunnerStore::default());
+        let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let _subscription = cx.update(|cx| {
+            let events = events.clone();
+            cx.subscribe(&store, move |_, event: &StoreEvent, _| {
+                events.borrow_mut().push(event.clone())
+            })
+        });
+        store.update(cx, |store, cx| store.apply_snapshot(snapshot.clone(), cx));
+        store.read_with(cx, |store, _| {
+            assert!(
+                store
+                    .entity(protocol::EntityKind::Attachment, &staged.id.0.to_string())
+                    .is_some()
+            );
+        });
+
+        events.borrow_mut().clear();
+        let mut delete: protocol::Change = sample("change-delete.json");
+        delete.sequence = snapshot.sequence + 1;
+        delete.entity = protocol::EntityKind::Attachment;
+        delete.entity_id = staged.id.0.to_string();
+        store.update(cx, |store, cx| store.apply_change(delete, cx));
+        cx.run_until_parked();
+
+        store.read_with(cx, |store, _| {
+            assert!(store.attachments_for_queued(queued).is_empty());
+        });
+        assert!(
+            events
+                .borrow()
+                .iter()
+                .any(|event| matches!(event, StoreEvent::ThreadUpdated(thread) if *thread == staged.thread_id))
+        );
+    }
+
+    #[gpui_kit::test]
     fn message_changes_emit_entry_events_for_a_loaded_transcript(cx: &mut TestAppContext) {
         let page: protocol::MessagePage = sample("message-page.json");
         let first = page
@@ -945,6 +1286,9 @@ mod tests {
                 assert!(store.latest_turn(thread.id).is_none());
                 assert!(store.queued_for(thread.id).is_empty());
                 assert!(store.pending_secrets(thread.id).is_empty());
+                assert!(store.open_question(thread.id).is_none());
+                assert!(store.settled_questions(thread.id).is_empty());
+                assert!(store.pr_links(thread.id).is_empty());
                 assert!(store.checklist_for(thread.id).is_none());
                 assert!(store.transcript(thread.id).is_none());
             });

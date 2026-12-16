@@ -1,0 +1,3 @@
+{"type":"system","subtype":"init","session_id":"s","capabilities":[]}
+{"type":"control_request","request_id":"cli_q","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"question":"Which framework?","header":"Framework","multiSelect":false,"options":[{"label":"React","description":"UI"},{"label":"Vue","description":"Views"}]}]},"permission_suggestions":null,"tool_use_id":"toolu_q"}}
+{"type":"result","subtype":"success","is_error":false,"result":"done","session_id":"s"}

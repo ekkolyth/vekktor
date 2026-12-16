@@ -25,6 +25,16 @@ const STDERR_LINES_KEPT: usize = 20;
 const STDERR_TAIL_CHARS: usize = 2_000;
 /// JSON-RPC's code for a method the receiver doesn't implement.
 const METHOD_NOT_FOUND: i64 = -32601;
+/// The server request the caller answers; every other one is refused.
+pub const REQUEST_USER_INPUT: &str = "item/tool/requestUserInput";
+
+/// A request Codex sends and waits on.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ServerRequest {
+    pub id: Value,
+    pub method: String,
+    pub params: Value,
+}
 
 /// A JSON-RPC error reply.
 #[derive(Debug, thiserror::Error)]
@@ -78,6 +88,8 @@ struct Shared {
     stderr_lines: Mutex<VecDeque<String>>,
     /// The writer's queue; `None` once stdin is closed. Replies to Codex's own requests use it too.
     lines: Mutex<Option<mpsc::UnboundedSender<String>>>,
+    /// Set by `server_requests`; until then, and once its stream is dropped, requests are refused.
+    requests: Mutex<Option<mpsc::UnboundedSender<ServerRequest>>>,
 }
 
 impl Shared {
@@ -156,6 +168,7 @@ impl CodexClient {
             kill: Notify::new(),
             stderr_lines: Mutex::new(VecDeque::new()),
             lines: Mutex::new(Some(lines_sender)),
+            requests: Mutex::new(None),
         });
         let (notification_sender, notification_receiver) = mpsc::unbounded();
         let (exit_sender, exit_receiver) = watch::channel(None);
@@ -239,6 +252,26 @@ impl CodexClient {
             .expect("notifications lock")
             .take()
             .unwrap_or_else(|| mpsc::unbounded().1)
+    }
+
+    /// Requests Codex waits on. Only the first call gets them; later calls get an empty stream.
+    pub fn server_requests(&self) -> impl Stream<Item = ServerRequest> + use<> {
+        let mut requests = self.shared.requests.lock().expect("requests lock");
+        if requests.is_some() {
+            return mpsc::unbounded().1;
+        }
+        let (sender, receiver) = mpsc::unbounded();
+        *requests = Some(sender);
+        receiver
+    }
+
+    pub fn respond(&self, id: &Value, result: Value) -> anyhow::Result<()> {
+        self.send_line(json!({ "id": id, "result": result }).to_string())
+    }
+
+    pub fn respond_error(&self, id: &Value, code: i64, message: &str) -> anyhow::Result<()> {
+        let error = json!({ "code": code, "message": message });
+        self.send_line(json!({ "id": id, "error": error }).to_string())
     }
 
     pub fn stderr_tail(&self) -> String {
@@ -364,6 +397,22 @@ fn handle_frame(
     let method = frame.get("method").and_then(Value::as_str);
     match (frame.get("id"), method) {
         (Some(id), Some(method)) => {
+            if method == REQUEST_USER_INPUT {
+                let request = ServerRequest {
+                    id: id.clone(),
+                    method: method.to_owned(),
+                    params: frame.get("params").cloned().unwrap_or(Value::Null),
+                };
+                let forwarded = shared
+                    .requests
+                    .lock()
+                    .expect("requests lock")
+                    .as_ref()
+                    .is_some_and(|sender| sender.unbounded_send(request).is_ok());
+                if forwarded {
+                    return;
+                }
+            }
             // Codex waits for an answer, so refuse at once rather than leave the turn to stall
             tracing::warn!(method, "codex server request refused");
             let reply = json!({

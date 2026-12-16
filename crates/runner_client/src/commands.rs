@@ -4,12 +4,14 @@
 
 use std::collections::BTreeMap;
 
+use http_client::Url;
 use http_client::http::Method;
 use protocol::{
-    AnswerSecret, AttachmentId, CommandId, CommandOnly, CreateProject, CreateThread, MessageId,
-    MessagePage, Pair, PairResponse, ProjectId, Provider, ProviderTaskId, QueuedMessageId,
-    RespondProviderTask, SecretId, Snapshot, ThreadAction, ThreadId, UpdateProject, UpdateQueued,
-    UpdateThread, WorktreeChoice, WorktreeId,
+    AddPrLink, AnswerQuestion, AnswerSecret, AttachmentId, CommandId, CommandOnly, CreateProject,
+    CreateThread, FileContent, MessageId, MessagePage, Pair, PairResponse, PrLinkId, ProjectId,
+    Provider, ProviderTaskId, QuestionAnswer, QuestionId, QueuedMessageId, RespondProviderTask,
+    SecretId, Snapshot, ThreadAction, ThreadId, UpdateProject, UpdateQueued, UpdateThread,
+    WorktreeChoice, WorktreeId,
 };
 use serde::{
     Serialize,
@@ -56,6 +58,28 @@ impl Command for GetMessages {
             Some(before) => format!("/threads/{}/messages?before={}", self.thread_id.0, before.0),
             None => format!("/threads/{}/messages", self.thread_id.0),
         }
+    }
+}
+
+#[derive(Serialize)]
+pub struct ReadFile {
+    #[serde(skip)]
+    pub thread_id: ThreadId,
+    #[serde(skip)]
+    pub path: String,
+}
+
+impl Command for ReadFile {
+    type Response = FileContent;
+    const METHOD: Method = Method::GET;
+    fn path(&self) -> String {
+        let mut url = Url::parse("http://runner/").expect("static base url");
+        url.query_pairs_mut().append_pair("path", &self.path);
+        format!(
+            "/threads/{}/file?{}",
+            self.thread_id.0,
+            url.query().unwrap_or_default()
+        )
     }
 }
 
@@ -118,6 +142,15 @@ command_only_route!(RemoveQueued, queued_id: QueuedMessageId, DELETE, |id| {
 command_only_route!(SendQueuedNow, queued_id: QueuedMessageId, POST, |id| {
     format!("/queued/{}/send-now", id.0)
 });
+command_only_route!(SteerQueued, queued_id: QueuedMessageId, POST, |id| {
+    format!("/queued/{}/steer", id.0)
+});
+command_only_route!(StartEditQueued, queued_id: QueuedMessageId, POST, |id| {
+    format!("/queued/{}/edit", id.0)
+});
+command_only_route!(CancelEditQueued, queued_id: QueuedMessageId, POST, |id| {
+    format!("/queued/{}/edit/cancel", id.0)
+});
 command_only_route!(DeleteProject, project_id: ProjectId, DELETE, |id| format!(
     "/projects/{}",
     id.0
@@ -133,6 +166,12 @@ command_only_route!(DeclineSecret, secret_id: SecretId, POST, |id| format!(
     "/secrets/{}/decline",
     id.0
 ));
+command_only_route!(DismissQuestion, question_id: QuestionId, POST, |id| {
+    format!("/questions/{}/dismiss", id.0)
+});
+command_only_route!(ResumeQuestion, question_id: QuestionId, POST, |id| {
+    format!("/questions/{}/resume", id.0)
+});
 command_only_route!(StartSignIn, provider: Provider, POST, |provider| format!(
     "/providers/{}/sign-in",
     provider.as_str()
@@ -148,6 +187,38 @@ command_only_route!(RefreshUsage, provider: Provider, POST, |provider| format!(
 command_only_route!(CancelProviderTask, task_id: ProviderTaskId, POST, |id| {
     format!("/provider-tasks/{}/cancel", id.0)
 });
+command_only_route!(RemovePrLink, pr_link_id: PrLinkId, DELETE, |id| format!(
+    "/pr-links/{}",
+    id.0
+));
+
+#[derive(Serialize)]
+pub struct AddPrLinkCmd {
+    #[serde(skip)]
+    pub thread_id: ThreadId,
+    #[serde(flatten)]
+    pub body: AddPrLink,
+}
+
+impl AddPrLinkCmd {
+    pub fn new(thread_id: ThreadId, url: String) -> Self {
+        Self {
+            thread_id,
+            body: AddPrLink {
+                command_id: CommandId::new(),
+                url,
+            },
+        }
+    }
+}
+
+impl Command for AddPrLinkCmd {
+    type Response = IgnoredAny;
+    const METHOD: Method = Method::POST;
+    fn path(&self) -> String {
+        format!("/threads/{}/pr-links", self.thread_id.0)
+    }
+}
 
 #[derive(Serialize)]
 pub struct CreateThreadCmd {
@@ -379,6 +450,34 @@ impl Command for AnswerSecretCmd {
 }
 
 #[derive(Serialize)]
+pub struct AnswerQuestionCmd {
+    #[serde(skip)]
+    pub question_id: QuestionId,
+    #[serde(flatten)]
+    pub body: AnswerQuestion,
+}
+
+impl AnswerQuestionCmd {
+    pub fn new(question_id: QuestionId, answers: Vec<QuestionAnswer>) -> Self {
+        Self {
+            question_id,
+            body: AnswerQuestion {
+                command_id: CommandId::new(),
+                answers,
+            },
+        }
+    }
+}
+
+impl Command for AnswerQuestionCmd {
+    type Response = IgnoredAny;
+    const METHOD: Method = Method::POST;
+    fn path(&self) -> String {
+        format!("/questions/{}/answer", self.question_id.0)
+    }
+}
+
+#[derive(Serialize)]
 pub struct RespondProviderTaskCmd {
     #[serde(skip)]
     pub task_id: ProviderTaskId,
@@ -412,10 +511,25 @@ mod tests {
     use crate::test_support::{sample, sample_value};
 
     #[test]
+    fn read_file_encodes_the_path_in_the_query() {
+        let thread_id = protocol::ThreadId(ulid::Ulid::nil());
+        let command = ReadFile {
+            thread_id,
+            path: "src/a b#?.rs".into(),
+        };
+        assert_eq!(ReadFile::METHOD, Method::GET);
+        assert_eq!(
+            command.path(),
+            format!("/threads/{}/file?path=src%2Fa+b%23%3F.rs", thread_id.0)
+        );
+    }
+
+    #[test]
     fn every_read_model_sample_decodes() {
         let _: protocol::Snapshot = sample("snapshot.json");
         let _: protocol::MessagePage = sample("message-page.json");
         let _: protocol::CommandError = sample("command-error.json");
+        let _: protocol::FileContent = sample("file-content.json");
         let _: protocol::PairResponse = sample("pair-response.json");
         let _: protocol::StreamFrame = sample("stream-frame-change.json");
         let _: protocol::StreamFrame = sample("stream-frame-snapshot-required.json");
@@ -443,12 +557,18 @@ mod tests {
                 .iter()
                 .all(|provider| provider.get("pinned_version").is_some())
         );
+        for field in ["open_questions", "pr_links", "queued_attachments"] {
+            assert!(snapshot[field].is_array(), "snapshot.json has no {field}");
+        }
         let page = sample_value("message-page.json");
         for field in ["checklist", "checklist_tasks", "checklist_agent_runs"] {
             assert!(
                 page.get(field).is_some(),
                 "message-page.json has no {field}"
             );
+        }
+        for field in ["questions", "turns"] {
+            assert!(page[field].is_array(), "message-page.json has no {field}");
         }
     }
 
@@ -534,10 +654,24 @@ mod tests {
             },
         );
         check(
+            "answer-question.json",
+            &AnswerQuestionCmd {
+                question_id: protocol::QuestionId(id),
+                body: sample("answer-question.json"),
+            },
+        );
+        check(
             "respond-provider-task.json",
             &RespondProviderTaskCmd {
                 task_id: protocol::ProviderTaskId(id),
                 body: sample("respond-provider-task.json"),
+            },
+        );
+        check(
+            "add-pr-link.json",
+            &AddPrLinkCmd {
+                thread_id,
+                body: sample("add-pr-link.json"),
             },
         );
         check(
@@ -565,6 +699,27 @@ mod tests {
         check(
             "command-only.json",
             &SendQueuedNow {
+                queued_id: protocol::QueuedMessageId(id),
+                body: only(),
+            },
+        );
+        check(
+            "command-only.json",
+            &SteerQueued {
+                queued_id: protocol::QueuedMessageId(id),
+                body: only(),
+            },
+        );
+        check(
+            "command-only.json",
+            &StartEditQueued {
+                queued_id: protocol::QueuedMessageId(id),
+                body: only(),
+            },
+        );
+        check(
+            "command-only.json",
+            &CancelEditQueued {
                 queued_id: protocol::QueuedMessageId(id),
                 body: only(),
             },
@@ -599,6 +754,20 @@ mod tests {
         );
         check(
             "command-only.json",
+            &DismissQuestion {
+                question_id: protocol::QuestionId(id),
+                body: only(),
+            },
+        );
+        check(
+            "command-only.json",
+            &ResumeQuestion {
+                question_id: protocol::QuestionId(id),
+                body: only(),
+            },
+        );
+        check(
+            "command-only.json",
             &StartSignIn {
                 provider: protocol::Provider::Codex,
                 body: only(),
@@ -622,6 +791,13 @@ mod tests {
             "command-only.json",
             &CancelProviderTask {
                 task_id: protocol::ProviderTaskId(id),
+                body: only(),
+            },
+        );
+        check(
+            "command-only.json",
+            &RemovePrLink {
+                pr_link_id: protocol::PrLinkId(id),
                 body: only(),
             },
         );
@@ -664,5 +840,57 @@ mod tests {
             format!("/projects/{}", ulid::Ulid::nil())
         );
         assert_eq!(<DeleteProject as Command>::METHOD, Method::DELETE);
+    }
+
+    #[test]
+    fn question_paths() {
+        let question_id = protocol::QuestionId(ulid::Ulid::nil());
+        let id = ulid::Ulid::nil();
+        let answer = AnswerQuestionCmd::new(question_id, vec![]);
+        assert_eq!(<AnswerQuestionCmd as Command>::METHOD, Method::POST);
+        assert_eq!(answer.path(), format!("/questions/{id}/answer"));
+        assert_eq!(
+            DismissQuestion::new(question_id).path(),
+            format!("/questions/{id}/dismiss")
+        );
+        assert_eq!(
+            ResumeQuestion::new(question_id).path(),
+            format!("/questions/{id}/resume")
+        );
+    }
+
+    #[test]
+    fn queued_steer_and_edit_paths() {
+        let queued_id = protocol::QueuedMessageId(ulid::Ulid::nil());
+        let id = ulid::Ulid::nil();
+        assert_eq!(
+            SteerQueued::new(queued_id).path(),
+            format!("/queued/{id}/steer")
+        );
+        assert_eq!(
+            StartEditQueued::new(queued_id).path(),
+            format!("/queued/{id}/edit")
+        );
+        assert_eq!(
+            CancelEditQueued::new(queued_id).path(),
+            format!("/queued/{id}/edit/cancel")
+        );
+        assert_eq!(<SteerQueued as Command>::METHOD, Method::POST);
+        assert_eq!(<StartEditQueued as Command>::METHOD, Method::POST);
+        assert_eq!(<CancelEditQueued as Command>::METHOD, Method::POST);
+    }
+
+    #[test]
+    fn pr_link_paths() {
+        let id = ulid::Ulid::nil();
+        assert_eq!(
+            AddPrLinkCmd::new(protocol::ThreadId(id), String::new()).path(),
+            format!("/threads/{id}/pr-links")
+        );
+        assert_eq!(
+            RemovePrLink::new(protocol::PrLinkId(id)).path(),
+            format!("/pr-links/{id}")
+        );
+        assert_eq!(<RemovePrLink as Command>::METHOD, Method::DELETE);
     }
 }

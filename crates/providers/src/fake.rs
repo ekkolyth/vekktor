@@ -1,4 +1,7 @@
-use crate::{ProcessIdentity, Prompt, Provider, ProviderEvent, Session, SessionConfig};
+use crate::{
+    ProcessIdentity, Prompt, Provider, ProviderEvent, Session, SessionConfig,
+    questions::{AskReply, AskRequest},
+};
 use futures::{
     FutureExt as _, StreamExt as _,
     future::{self, BoxFuture},
@@ -16,6 +19,19 @@ enum Script {
         before: Vec<ProviderEvent>,
         after: Vec<ProviderEvent>,
     },
+    UntilSteer {
+        before: Vec<ProviderEvent>,
+        after: Vec<ProviderEvent>,
+    },
+    Ask {
+        before: Vec<ProviderEvent>,
+        request: AskRequest,
+        after: Vec<ProviderEvent>,
+    },
+    AskAfterInterrupt {
+        request: AskRequest,
+        after: Vec<ProviderEvent>,
+    },
     FromPrompt(Box<dyn FnOnce(&Prompt) -> Vec<ProviderEvent> + Send>),
 }
 
@@ -26,6 +42,9 @@ struct State {
     retire: bool,
     process_group_id: Option<ProcessIdentity>,
     sends: Vec<Prompt>,
+    steers: Vec<Prompt>,
+    refused_steers: usize,
+    asks: Vec<AskReply>,
     opened: Vec<SessionConfig>,
     interrupts: usize,
     closed: usize,
@@ -59,6 +78,51 @@ impl FakeProvider {
         self.state()
             .scripts
             .push_back(Script::UntilInterrupt { before, after });
+    }
+
+    /// Emits `before`, holds the stream open until `steer()`, then emits `after`.
+    pub fn script_until_steer(&self, before: Vec<ProviderEvent>, after: Vec<ProviderEvent>) {
+        self.state()
+            .scripts
+            .push_back(Script::UntilSteer { before, after });
+    }
+
+    /// Emits `before`, asks the prompt's handler `request` (`Expired` when it has none), records
+    /// the reply, then emits `after`.
+    pub fn script_ask(
+        &self,
+        before: Vec<ProviderEvent>,
+        request: AskRequest,
+        after: Vec<ProviderEvent>,
+    ) {
+        self.state().scripts.push_back(Script::Ask {
+            before,
+            request,
+            after,
+        });
+    }
+
+    /// Holds the stream open until `interrupt()`, then asks the prompt's handler `request`
+    /// (`Expired` when it has none), records the reply, and emits `after`.
+    pub fn script_ask_after_interrupt(&self, request: AskRequest, after: Vec<ProviderEvent>) {
+        self.state()
+            .scripts
+            .push_back(Script::AskAfterInterrupt { request, after });
+    }
+
+    /// The replies to the questions the scripts asked, oldest first.
+    pub fn asks(&self) -> Vec<AskReply> {
+        self.state().asks.clone()
+    }
+
+    /// The next `steer` fails; the prompt is still recorded.
+    pub fn refuse_next_steer(&self) {
+        self.state().refused_steers += 1;
+    }
+
+    /// The prompts written into a running turn, oldest first.
+    pub fn steers(&self) -> Vec<Prompt> {
+        self.state().steers.clone()
     }
 
     /// The events of the next `send`, built from its prompt, for events that carry ids the
@@ -117,6 +181,7 @@ impl Provider for FakeProvider {
                     state: Arc::clone(&self.state),
                     reusable: true,
                     interrupt: None,
+                    steer: None,
                 }) as Box<dyn Session>)
             }
         };
@@ -129,6 +194,8 @@ struct FakeSession {
     reusable: bool,
     /// fired by `interrupt()` for the stream a `script_until_interrupt` script opened
     interrupt: Option<Arc<Notify>>,
+    /// fired by `steer()` for the stream a `script_until_steer` script opened
+    steer: Option<Arc<Notify>>,
 }
 
 impl FakeSession {
@@ -153,6 +220,51 @@ impl Session for FakeSession {
         let events = match script {
             None => stream::iter([ProviderEvent::Completed]).boxed(),
             Some(Script::Events(events)) => stream::iter(events).boxed(),
+            Some(Script::UntilSteer { before, after }) => {
+                let notify = Arc::new(Notify::new());
+                self.steer = Some(Arc::clone(&notify));
+                let held = stream::once(async move {
+                    notify.notified().await;
+                    stream::iter(after)
+                })
+                .flatten();
+                stream::iter(before).chain(held).boxed()
+            }
+            Some(Script::Ask {
+                before,
+                request,
+                after,
+            }) => {
+                let handler = prompt.questions.clone();
+                let state = Arc::clone(&self.state);
+                let asked = stream::once(async move {
+                    let reply = match handler {
+                        Some(handler) => handler.ask(request).await,
+                        None => AskReply::Expired,
+                    };
+                    state.lock().expect("fake provider lock").asks.push(reply);
+                    stream::iter(after)
+                })
+                .flatten();
+                stream::iter(before).chain(asked).boxed()
+            }
+            Some(Script::AskAfterInterrupt { request, after }) => {
+                let notify = Arc::new(Notify::new());
+                self.interrupt = Some(Arc::clone(&notify));
+                let handler = prompt.questions.clone();
+                let state = Arc::clone(&self.state);
+                stream::once(async move {
+                    notify.notified().await;
+                    let reply = match handler {
+                        Some(handler) => handler.ask(request).await,
+                        None => AskReply::Expired,
+                    };
+                    state.lock().expect("fake provider lock").asks.push(reply);
+                    stream::iter(after)
+                })
+                .flatten()
+                .boxed()
+            }
             Some(Script::FromPrompt(events)) => stream::iter(events(&prompt)).boxed(),
             Some(Script::UntilInterrupt { before, after }) => {
                 let notify = Arc::new(Notify::new());
@@ -171,6 +283,21 @@ impl Session for FakeSession {
     fn interrupt(&mut self) -> BoxFuture<'_, anyhow::Result<()>> {
         self.state().interrupts += 1;
         if let Some(notify) = &self.interrupt {
+            notify.notify_one();
+        }
+        future::ready(Ok(())).boxed()
+    }
+
+    fn steer(&mut self, prompt: Prompt) -> BoxFuture<'_, anyhow::Result<()>> {
+        {
+            let mut state = self.state();
+            state.steers.push(prompt);
+            if state.refused_steers > 0 {
+                state.refused_steers -= 1;
+                return future::ready(Err(anyhow::anyhow!("steer refused"))).boxed();
+            }
+        }
+        if let Some(notify) = &self.steer {
             notify.notify_one();
         }
         future::ready(Ok(())).boxed()

@@ -2,7 +2,7 @@ mod support;
 
 use support::Client;
 
-use app::models::{Message, Thread, Turn};
+use app::models::{Message, PrLink, PrState, Question, QuestionStatus, Thread, Turn};
 use app::session_cleanup::delete_claude_session_in;
 use app::workflows::DeleteThread;
 use laravel::queue;
@@ -141,9 +141,43 @@ async fn cleanup_removes_rows_and_folders_then_the_thread(app: Application) -> l
     for folder in ["chats", "attachments", "secrets"] {
         std::fs::create_dir_all(home.join(folder).join(id.0.to_string()))?;
     }
+    app::secrets::store_values(
+        id.0,
+        laravel::str::Ulid::new(),
+        None,
+        &std::collections::BTreeMap::from([("K".to_owned(), "v".to_owned())]),
+    )
+    .await?;
+    assert_eq!(app::secrets::redactions(id.0).await?, ["v"]);
     let mut thread = Thread::find(id.0).await?.unwrap();
     laravel::model::update!(thread {
         deleted_at: Some(laravel::now().timestamp())
+    })
+    .await?;
+
+    let turn = Turn::query()
+        .filter(Turn::thread_id.eq(id.0))
+        .first()
+        .await?
+        .unwrap();
+    laravel::model::create!(Question {
+        thread_id: id.0,
+        turn_id: turn.id,
+        tool_use_id: "toolu_01",
+        questions: laravel::db::Json(Vec::new()),
+        status: QuestionStatus::Open,
+        answers: laravel::db::Json(Vec::new()),
+        created_at: laravel::now().timestamp(),
+    })
+    .await?;
+    laravel::model::create!(PrLink {
+        thread_id: id.0,
+        repo: "ekkolyth/ekko-os",
+        number: 240,
+        url: "https://github.com/ekkolyth/ekko-os/pull/240",
+        state: PrState::Open,
+        created_at: laravel::now().timestamp(),
+        updated_at: laravel::now().timestamp(),
     })
     .await?;
 
@@ -168,6 +202,21 @@ async fn cleanup_removes_rows_and_folders_then_the_thread(app: Application) -> l
             .await?,
         0
     );
+    assert_eq!(
+        Question::query()
+            .filter(Question::thread_id.eq(id.0))
+            .count()
+            .await?,
+        0
+    );
+    assert_eq!(
+        PrLink::query()
+            .filter(PrLink::thread_id.eq(id.0))
+            .count()
+            .await?,
+        0
+    );
+    assert!(app::secrets::redactions(id.0).await?.is_empty());
     for folder in ["chats", "attachments", "secrets"] {
         assert!(!home.join(folder).join(id.0.to_string()).exists());
     }

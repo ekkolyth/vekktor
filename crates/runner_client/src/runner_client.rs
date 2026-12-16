@@ -722,6 +722,36 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    async fn read_file_decodes_the_file_content_sample(cx: &mut TestAppContext) {
+        let daemon = FakeDaemon::paired_with(sample_value("snapshot.json"));
+        let _stream = daemon.open_stream();
+        daemon.respond(
+            &format!("GET /api/threads/{THREAD}/file?path=src%2Fmain.rs"),
+            200,
+            sample_value("file-content.json"),
+        );
+        let runner = connect(
+            &daemon,
+            FakeConnector::with(vec![Ok(4000)], vec!["pairing".into()]),
+            cx,
+        );
+        let thread_id = protocol::ThreadId(THREAD.parse().unwrap());
+        let file = runner
+            .update(cx, |runner, cx| {
+                runner.send(
+                    commands::ReadFile {
+                        thread_id,
+                        path: "src/main.rs".into(),
+                    },
+                    cx,
+                )
+            })
+            .await
+            .expect("file");
+        assert_eq!(file, sample::<protocol::FileContent>("file-content.json"));
+    }
+
+    #[gpui_kit::test]
     async fn send_posts_the_body_with_the_session_token(cx: &mut TestAppContext) {
         let daemon = FakeDaemon::paired_with(sample_value("snapshot.json"));
         let _stream = daemon.open_stream();

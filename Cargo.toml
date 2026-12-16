@@ -43,7 +43,7 @@ jiff = { version = "1", features = ["serde"] }
 laravel-rust = { version = "0.2", features = ["database-sqlite"] }
 libc = "0.2"
 log = "0.4"
-lsp-types = { version = "0.97.0", features = ["proposed"] }
+mime_guess = "2"
 mimalloc = "0.1"
 prettyplease = "0.2"
 platform = { path = "crates/platform" }
@@ -51,6 +51,8 @@ protocol = { path = "crates/protocol" }
 providers = { path = "crates/providers" }
 rand = "0.9"
 regex = "1"
+# The fork gpui-pre-reqwest-client is built on; its `ReqwestClient` only accepts this `Client`.
+reqwest = { package = "gpui-pre-reqwest", version = "=0.12.15", default-features = false, features = ["http2", "macos-system-configuration", "rustls-tls-native-roots", "socks", "stream"] }
 rmcp = { version = "3.12", features = ["server", "macros", "transport-streamable-http-server"] }
 runner_client = { path = "crates/runner_client" }
 sandbox = { path = "crates/sandbox" }

@@ -1,6 +1,8 @@
 use futures::StreamExt;
 use providers::{
-    McpConfig, Prompt, Provider, ProviderEvent, SessionConfig, claude::ClaudeProvider,
+    McpConfig, Prompt, Provider, ProviderEvent, SessionConfig,
+    claude::ClaudeProvider,
+    questions::{AskHandler, AskReply},
 };
 use std::{
     ffi::OsString,
@@ -8,6 +10,9 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+#[path = "support/ask.rs"]
+mod ask;
+use ask::Reply;
 
 struct Prefix(Vec<OsString>);
 impl sandbox::Sandbox for Prefix {
@@ -474,5 +479,250 @@ async fn a_sandbox_that_fails_at_spawn_fails_the_turn() {
     assert!(
         matches!(events.last(), Some(ProviderEvent::Failed(message)) if message.contains("symlink")),
         "{events:?}"
+    );
+}
+
+/// The user frames the stub has recorded, once `count` have arrived.
+async fn wait_for_user_frames(path: &Path, count: usize) -> Vec<serde_json::Value> {
+    for _ in 0..250 {
+        let frames: Vec<serde_json::Value> = std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .filter(|frame: &serde_json::Value| frame["type"] == "user")
+            .collect();
+        if frames.len() >= count {
+            return frames;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the stub never received {count} user frames");
+}
+
+#[tokio::test]
+async fn a_steer_writes_another_user_message_mid_turn() {
+    let report = tempfile::NamedTempFile::new().unwrap();
+    let mut session = provider(Duration::from_secs(900))
+        .open(config(files(
+            &format!("{DIR}/turn.jsonl"),
+            &format!("{DIR}/interrupt.jsonl"),
+            report.path(),
+            &["--hang"],
+        )))
+        .await
+        .unwrap();
+    let _events = session.send(prompt("first")).await.unwrap();
+    session.steer(prompt("second")).await.unwrap();
+    let users = wait_for_user_frames(report.path(), 2).await;
+    assert_eq!(users[0]["message"]["content"], "first");
+    assert_eq!(users[1]["message"]["content"], "second");
+    session.close().await;
+}
+
+#[tokio::test]
+async fn a_steered_session_is_not_reused() {
+    let report = tempfile::NamedTempFile::new().unwrap();
+    let mut session = provider(Duration::from_secs(900))
+        .open(config(files(
+            &format!("{DIR}/turn.jsonl"),
+            &format!("{DIR}/interrupt.jsonl"),
+            report.path(),
+            &[],
+        )))
+        .await
+        .unwrap();
+    let stream = session.send(prompt("first")).await.unwrap();
+    // the CLI may already have finished, leaving the steer's reply on the pipe
+    session.steer(prompt("second")).await.unwrap();
+    let events: Vec<ProviderEvent> = stream.collect().await;
+    assert!(
+        matches!(events.last(), Some(ProviderEvent::Completed)),
+        "{events:?}"
+    );
+    assert!(!session.is_reusable());
+    session.close().await;
+}
+
+#[tokio::test]
+async fn a_steer_with_no_turn_streaming_is_refused() {
+    let report = tempfile::NamedTempFile::new().unwrap();
+    let mut session = provider(Duration::from_secs(900))
+        .open(config(files(
+            &format!("{DIR}/turn.jsonl"),
+            &format!("{DIR}/interrupt.jsonl"),
+            report.path(),
+            &[],
+        )))
+        .await
+        .unwrap();
+    assert!(
+        session.steer(prompt("before any turn")).await.is_err(),
+        "a steer before the first turn"
+    );
+    let events: Vec<ProviderEvent> = session.send(prompt("first")).await.unwrap().collect().await;
+    assert!(
+        matches!(events.last(), Some(ProviderEvent::Completed)),
+        "{events:?}"
+    );
+    assert!(
+        session.steer(prompt("after the turn")).await.is_err(),
+        "a steer after the turn ended"
+    );
+    let users = wait_for_user_frames(report.path(), 1).await;
+    assert_eq!(users.len(), 1, "no steer frame reached the CLI");
+    session.close().await;
+}
+
+const SYNTHETIC: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../claude_agent_sdk/testdata/synthetic"
+);
+
+fn asking(fixture: &str, handler: Option<Arc<Reply>>) -> (PathBuf, Prompt) {
+    let prompt = Prompt {
+        text: "ask".into(),
+        questions: handler.map(|handler| handler as Arc<dyn AskHandler>),
+        ..Default::default()
+    };
+    (PathBuf::from(format!("{SYNTHETIC}/{fixture}")), prompt)
+}
+
+/// Runs one turn against `turn` and returns its last event and the `control_response` bodies the
+/// stub received, in order.
+async fn ask_turn(
+    stall: Duration,
+    turn: &Path,
+    prompt: Prompt,
+) -> (ProviderEvent, Vec<serde_json::Value>) {
+    let report = tempfile::NamedTempFile::new().unwrap();
+    let mut session = provider(stall)
+        .open(config(files(
+            &turn.display().to_string(),
+            &format!("{DIR}/interrupt.jsonl"),
+            report.path(),
+            &[],
+        )))
+        .await
+        .unwrap();
+    let events: Vec<ProviderEvent> = session.send(prompt).await.unwrap().collect().await;
+    session.close().await;
+    let replies = std::fs::read_to_string(report.path())
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|frame| frame["type"] == "control_response")
+        .map(|frame| frame["response"]["response"].clone())
+        .filter(|body| body.get("behavior").is_some())
+        .collect();
+    (events.last().cloned().unwrap(), replies)
+}
+
+fn one_answer() -> AskReply {
+    AskReply::Answered(vec![protocol::QuestionAnswer {
+        question_id: "0".into(),
+        values: vec!["React".into()],
+    }])
+}
+
+fn ask_input() -> serde_json::Value {
+    serde_json::from_str::<serde_json::Value>(
+        std::fs::read_to_string(format!("{SYNTHETIC}/ask-user-question.jsonl"))
+            .unwrap()
+            .lines()
+            .nth(1)
+            .unwrap(),
+    )
+    .unwrap()["request"]["input"]
+        .clone()
+}
+
+#[tokio::test]
+async fn an_answered_question_goes_back_as_updated_input() {
+    let handler = Reply::new(one_answer());
+    let (turn, prompt) = asking("ask-user-question.jsonl", Some(Arc::clone(&handler)));
+    let (end, replies) = ask_turn(Duration::from_secs(900), &turn, prompt).await;
+    assert_eq!(end, ProviderEvent::Completed);
+    let mut updated = ask_input();
+    updated["answers"] = serde_json::json!({"Which framework?": "React"});
+    assert_eq!(
+        replies,
+        [serde_json::json!({"behavior": "allow", "updatedInput": updated})]
+    );
+    let seen = handler.seen.lock().unwrap();
+    assert_eq!(seen[0].tool_use_id, "toolu_q");
+    assert_eq!(seen[0].questions[0].id, "0");
+}
+
+#[tokio::test]
+async fn a_dismissed_question_is_denied() {
+    let (turn, prompt) = asking(
+        "ask-user-question.jsonl",
+        Some(Reply::new(AskReply::Dismissed)),
+    );
+    let (end, replies) = ask_turn(Duration::from_secs(900), &turn, prompt).await;
+    assert_eq!(end, ProviderEvent::Completed);
+    assert_eq!(
+        replies,
+        [serde_json::json!({"behavior": "deny", "message": "The user dismissed the question."})]
+    );
+}
+
+#[tokio::test]
+async fn a_dismissal_with_the_unanswered_capability_is_an_annotated_allow() {
+    let directory = tempfile::tempdir().unwrap();
+    let fixture = std::fs::read_to_string(format!("{SYNTHETIC}/ask-user-question.jsonl"))
+        .unwrap()
+        .replace(
+            r#""capabilities":[]"#,
+            r#""capabilities":["ask_user_question_unanswered_v1"]"#,
+        );
+    let turn = directory.path().join("turn.jsonl");
+    std::fs::write(&turn, fixture).unwrap();
+    let (_, prompt) = asking(
+        "ask-user-question.jsonl",
+        Some(Reply::new(AskReply::Dismissed)),
+    );
+    let (end, replies) = ask_turn(Duration::from_secs(900), &turn, prompt).await;
+    assert_eq!(end, ProviderEvent::Completed);
+    let mut updated = ask_input();
+    updated["answers"] =
+        serde_json::json!({"Which framework?": "The user dismissed the question."});
+    updated["annotations"] = serde_json::json!({"Which framework?": {"unanswered": "dismissed"}});
+    assert_eq!(
+        replies,
+        [serde_json::json!({"behavior": "allow", "updatedInput": updated})]
+    );
+}
+
+#[tokio::test]
+async fn without_a_handler_the_question_is_refused() {
+    let (turn, prompt) = asking("ask-user-question.jsonl", None);
+    let (end, replies) = ask_turn(Duration::from_secs(900), &turn, prompt).await;
+    assert_eq!(end, ProviderEvent::Completed);
+    assert_eq!(
+        replies,
+        [serde_json::json!({"behavior": "deny", "message": "Questions are not available."})]
+    );
+}
+
+#[tokio::test]
+async fn an_open_question_pauses_the_stall() {
+    let handler = Reply::after(one_answer(), Duration::from_millis(600));
+    let (turn, prompt) = asking("ask-user-question.jsonl", Some(handler));
+    let (end, _) = ask_turn(Duration::from_millis(200), &turn, prompt).await;
+    assert_eq!(end, ProviderEvent::Completed);
+}
+
+#[tokio::test]
+async fn other_tools_are_allowed_unchanged() {
+    let (turn, prompt) = asking("can-use-tool.jsonl", None);
+    let (end, replies) = ask_turn(Duration::from_secs(900), &turn, prompt).await;
+    assert_eq!(end, ProviderEvent::Completed);
+    assert_eq!(
+        replies,
+        [
+            serde_json::json!({"behavior": "allow", "updatedInput": {"command": "ls"}}),
+            serde_json::json!({"behavior": "allow", "updatedInput": {"command": "rm -rf /"}}),
+        ]
     );
 }

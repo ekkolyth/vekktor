@@ -12,11 +12,14 @@ use crate::changes;
 use crate::checklist::{self, RootOutcome};
 use crate::commands::{self, WRITE_ATTEMPTS};
 use crate::errors::{ApiError, NOT_FOUND_FALLBACK};
-use crate::jobs::RunTurn;
+use crate::jobs::{RefreshPrLinks, RunTurn};
 use crate::models::{
-    self, Attachment, Message, Project, QueuedMessage, Role, SetupStatus, Task, TaskStatus, Thread,
-    ToolEvent, Turn, TurnStatus, Worktree,
+    self, Attachment, Message, Project, Question, QuestionStatus, QueuedMessage, Role, SetupStatus,
+    Task, TaskStatus, Thread, ToolEvent, Turn, TurnStatus, Worktree,
 };
+use crate::questions;
+use crate::queued::is_edit_held;
+use crate::secrets;
 use crate::worktrees::{self, REPOSITORY_NOT_READY, stored_precision};
 
 /// Matches EkkoOS `MAX_CONTENT_LENGTH`, which counts UTF-16 units (JS `.length`).
@@ -128,7 +131,15 @@ pub async fn create(input: CreateThread) -> laravel::Result<()> {
         })
         .await?;
         changes::record(Entity::Thread((&thread).into())).await?;
-        start_thread_turn(&mut thread, &message, &input.model, &attachments, None).await?;
+        start_thread_turn(
+            &mut thread,
+            &message,
+            &input.model,
+            &attachments,
+            None,
+            false,
+        )
+        .await?;
         Ok(())
     })
     .await?;
@@ -192,7 +203,7 @@ pub async fn interrupt(thread_id: ThreadId, command_id: CommandId) -> laravel::R
 }
 
 /// Only the latest turn counts: an older open turn can't exist once a newer one started.
-async fn latest_turn(thread_id: Ulid) -> laravel::Result<Option<Turn>> {
+pub async fn latest_turn(thread_id: Ulid) -> laravel::Result<Option<Turn>> {
     Turn::query()
         .filter(Turn::thread_id.eq(thread_id))
         .order_by(Turn::created_at.desc())
@@ -219,6 +230,7 @@ async fn insert_turn(
     content: &str,
     model: &str,
     attachments: &[Attachment],
+    hidden: bool,
 ) -> laravel::Result<Turn> {
     let now = now();
     let message = create!(Message {
@@ -227,6 +239,7 @@ async fn insert_turn(
         content,
         streaming: false,
         events_truncated: false,
+        hidden,
         created_at: now,
     })
     .await?;
@@ -257,10 +270,15 @@ pub async fn start_thread_turn(
     content: &str,
     model: &str,
     attachments: &[Attachment],
-    // where the attachments came from; they move onto the new message either way
-    _queued: Option<Ulid>,
+    // where the attachments and any delivered secret values came from
+    queued: Option<Ulid>,
+    // kept out of the conversation view: a late answer or a continue the user didn't type
+    hidden: bool,
 ) -> laravel::Result<Turn> {
-    let turn = insert_turn(thread.id, content, model, attachments).await?;
+    let turn = insert_turn(thread.id, content, model, attachments, hidden).await?;
+    if let Some(queued_id) = queued {
+        secrets::bind_queued(queued_id, turn.id).await?;
+    }
     if let Some(worktree_id) = thread.worktree_id {
         let mut worktree = Worktree::find_or_fail(worktree_id).await?;
         if worktree.removed_at.is_some() {
@@ -292,17 +310,23 @@ pub async fn start_thread_turn(
     Ok(turn)
 }
 
-/// `None` when a reply is running and the message waits in the queue.
+/// What `send_thread_message` did with the message.
+pub enum Sent {
+    Started(Turn),
+    /// A reply is running: the message waits in the queue under this `QueuedMessage` id.
+    Queued(Ulid),
+}
+
 pub async fn send_thread_message(
     thread: &mut Thread,
     content: &str,
     model: &str,
     attachments: &[Attachment],
-) -> laravel::Result<Option<Turn>> {
+) -> laravel::Result<Sent> {
     if active_turn(thread.id).await?.is_none() {
-        return start_thread_turn(thread, content, model, attachments, None)
+        return start_thread_turn(thread, content, model, attachments, None, false)
             .await
-            .map(Some);
+            .map(Sent::Started);
     }
     let queued = create!(QueuedMessage {
         thread_id: thread.id,
@@ -317,7 +341,7 @@ pub async fn send_thread_message(
         let mut attachment = attachment.clone();
         attachments::claim(&mut attachment, None, Some(queued.id)).await?;
     }
-    Ok(None)
+    Ok(Sent::Queued(queued.id))
 }
 
 /// `false` when no reply was running.
@@ -361,6 +385,7 @@ pub async fn finish_turn_for_writer(
 
 async fn finish(turn: Turn, end: TurnEnd, writer_id: Option<&str>) -> laravel::Result<()> {
     let turn_id = turn.id;
+    let thread_id = turn.thread_id;
     let writer_id = writer_id.map(str::to_owned);
     Box::pin(db::transaction_with_attempts(
         WRITE_ATTEMPTS,
@@ -406,6 +431,26 @@ async fn finish(turn: Turn, end: TurnEnd, writer_id: Option<&str>) -> laravel::R
             })
             .await?;
             changes::record(Entity::Turn((&turn).into())).await?;
+            // a value lives until the end of the turn that received it, whatever the end
+            secrets::delete_for_turn(turn.id).await?;
+            // best effort: a queue outage must not undo the turn's completion
+            if let Err(error) = (RefreshPrLinks {
+                thread_id: Some(ThreadId(turn.thread_id)),
+            })
+            .dispatch()
+            .await
+            {
+                tracing::error!(%error, "failed to queue pr link refresh");
+            }
+            // a steer the reply never took waits in the queue for the next turn
+            let undelivered = QueuedMessage::query()
+                .filter(QueuedMessage::turn_id.eq(Some(turn.id)))
+                .get()
+                .await?;
+            for mut queued in undelivered {
+                update!(queued { turn_id: None }).await?;
+                changes::record(Entity::QueuedMessage((&queued).into())).await?;
+            }
 
             if let Some(message_id) = turn.assistant_message_id
                 && let Some(mut assistant) = Message::find(message_id).await?
@@ -441,13 +486,16 @@ async fn finish(turn: Turn, end: TurnEnd, writer_id: Option<&str>) -> laravel::R
             if thread.deleted_at.is_some() {
                 return Ok(());
             }
-            if thread.archived_at.is_none()
-                && promote_queued(
-                    thread.id,
-                    status == TurnStatus::Interrupted || usage_limited,
-                )
-                .await?
+            let stopped = status == TurnStatus::Interrupted || usage_limited;
+            // an answer or Resume the user gave after this reply stopped goes ahead of the queue;
+            // after a stop or usage limit it stays owed until a later turn ends unstopped
+            if !stopped
+                && thread.archived_at.is_none()
+                && questions::deliver_owed(&mut thread).await?
             {
+                return Ok(());
+            }
+            if promote_unless_archived(&thread, stopped).await? {
                 return Ok(());
             }
             update!(thread {
@@ -458,7 +506,17 @@ async fn finish(turn: Turn, end: TurnEnd, writer_id: Option<&str>) -> laravel::R
             Ok(())
         },
     ))
-    .await
+    .await?;
+    // on every path: the turn may have ended elsewhere, and clearing twice is harmless
+    secrets::scrub_after_commit(thread_id).await
+}
+
+/// An archived thread never starts a turn.
+pub async fn promote_unless_archived(thread: &Thread, stopped: bool) -> laravel::Result<bool> {
+    if thread.archived_at.is_some() {
+        return Ok(false);
+    }
+    promote_queued(thread.id, stopped).await
 }
 
 /// A stopped or usage-limited reply holds the queue unless a message asked to go now.
@@ -469,12 +527,16 @@ pub async fn promote_queued(thread_id: Ulid, stopped: bool) -> laravel::Result<b
     Box::pin(db::transaction_with_attempts(
         WRITE_ATTEMPTS,
         async move |_tx| {
-            let queue = QueuedMessage::query()
+            let now = now();
+            let queue: Vec<QueuedMessage> = QueuedMessage::query()
                 .filter(QueuedMessage::thread_id.eq(thread_id))
                 .order_by(QueuedMessage::created_at.asc())
                 .order_by(QueuedMessage::id.asc())
                 .get()
-                .await?;
+                .await?
+                .into_iter()
+                .filter(|queued| queued.turn_id.is_none() && !is_edit_held(queued, now))
+                .collect();
             let next = queue
                 .iter()
                 .find(|queued| queued.send_now_requested)
@@ -495,6 +557,7 @@ pub async fn promote_queued(thread_id: Ulid, stopped: bool) -> laravel::Result<b
                 &next.model,
                 &attachments,
                 Some(next.id),
+                false,
             )
             .await?;
             let id = next.id.to_string();
@@ -515,15 +578,17 @@ pub async fn page(
     db::transaction(async move |_tx| {
         let thread = live_thread(thread_id.0).await?;
         let mut query = Message::query().filter(Message::thread_id.eq(thread.id));
+        let mut cursor = None;
         if let Some(before) = before {
-            let cursor = Message::find(before.0)
+            let found = Message::find(before.0)
                 .await?
                 .filter(|message| message.thread_id == thread.id)
                 .ok_or_else(|| ApiError::NotFound(NOT_FOUND_FALLBACK.to_owned()))?;
             query = query.filter(
-                Message::created_at.lt(cursor.created_at)
-                    | (Message::created_at.eq(cursor.created_at) & Message::id.lt(cursor.id)),
+                Message::created_at.lt(found.created_at)
+                    | (Message::created_at.eq(found.created_at) & Message::id.lt(found.id)),
             );
+            cursor = Some(found);
         }
         let mut messages = query
             .order_by(Message::created_at.desc())
@@ -557,6 +622,27 @@ pub async fn page(
                     .await?,
             )
         };
+        let mut questions_query = Question::query()
+            .filter(Question::thread_id.eq(thread.id) & Question::status.ne(QuestionStatus::Open));
+        if has_more && let Some(oldest) = messages.first() {
+            questions_query = questions_query.filter(Question::created_at.ge(oldest.created_at));
+        }
+        if let Some(cursor) = &cursor {
+            questions_query = questions_query.filter(Question::created_at.lt(cursor.created_at));
+        }
+        let questions = questions_query
+            .order_by(Question::created_at.asc())
+            .get()
+            .await?;
+        let turn_ids: Vec<Ulid> = messages
+            .iter()
+            .filter_map(|message| message.turn_id)
+            .collect();
+        let turns = Turn::query()
+            .filter(Turn::id.is_in(turn_ids))
+            .order_by(Turn::created_at.asc())
+            .get()
+            .await?;
         let (checklist, checklist_tasks, checklist_agent_runs) = match before {
             None => match checklist::view(ThreadId(thread.id)).await? {
                 Some((checklist, tasks, runs)) => (Some(checklist), tasks, runs),
@@ -569,6 +655,8 @@ pub async fn page(
             tool_events: tool_events.iter().map(Into::into).collect(),
             tasks: tasks.iter().map(Into::into).collect(),
             attachments: attachments.iter().map(Into::into).collect(),
+            questions: questions.iter().map(Into::into).collect(),
+            turns: turns.iter().map(Into::into).collect(),
             checklist,
             checklist_tasks,
             checklist_agent_runs,
