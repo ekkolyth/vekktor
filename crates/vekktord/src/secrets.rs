@@ -166,14 +166,7 @@ pub async fn store_values(
         .delete()
         .await?;
     for (field, value) in values {
-        db::table("redactions")
-            .insert_or_ignore(values! {
-                id: laravel::str::ulid(),
-                thread_id: thread_id,
-                value: value.as_str(),
-                created_at: now(),
-            })
-            .await?;
+        record_redaction(thread_id, value).await?;
         create!(SecretValue {
             thread_id,
             owner_id,
@@ -366,6 +359,57 @@ pub fn clear_all_files(home: &Path) -> std::io::Result<()> {
             clear_folder(&entry)?;
         }
     }
+    Ok(())
+}
+
+/// Daemon start: files a crash left, and the legacy files, go; the legacy values stay redacted.
+pub async fn reset_files_at_start(home: &Path) -> laravel::Result<()> {
+    import_legacy_redactions(home).await?;
+    clear_all_files(home)?;
+    Ok(())
+}
+
+/// v0.1.1 kept each answered value as `<home>/secrets/<thread>/<secret>/<field>` and read those
+/// files as the thread's redaction list, so they must reach `redactions` before they are cleared.
+/// The current layout puts files straight in the thread's folder, so only subfolders count.
+async fn import_legacy_redactions(home: &Path) -> laravel::Result<()> {
+    for thread_folder in read_dir(&home.join("secrets"))? {
+        let thread_id = thread_folder
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.parse::<Ulid>().ok());
+        let Some(thread_id) = thread_id.filter(|_| thread_folder.is_dir()) else {
+            continue;
+        };
+        if Thread::find(thread_id).await?.is_none() {
+            continue;
+        }
+        for request_folder in read_dir(&thread_folder)? {
+            if !request_folder.is_dir() {
+                continue;
+            }
+            for file in read_dir(&request_folder)? {
+                match std::fs::read_to_string(&file) {
+                    Ok(value) => record_redaction(thread_id, &value).await?,
+                    Err(error) => {
+                        tracing::warn!(%thread_id, %error, "failed to read legacy secret file");
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn record_redaction(thread_id: Ulid, value: &str) -> laravel::Result<()> {
+    db::table("redactions")
+        .insert_or_ignore(values! {
+            id: laravel::str::ulid(),
+            thread_id: thread_id,
+            value: value,
+            created_at: now(),
+        })
+        .await?;
     Ok(())
 }
 

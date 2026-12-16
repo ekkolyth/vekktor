@@ -368,6 +368,40 @@ async fn starting_clears_every_secret_file(_app: Application) -> laravel::Result
     Ok(())
 }
 
+#[laravel::test(app = support::in_temp_home)]
+async fn starting_keeps_values_from_the_legacy_layout_redacted(
+    app: Application,
+) -> laravel::Result<()> {
+    let _queue = queue::fake();
+    let token = support::token().await;
+    let (thread, _) = idle_thread(&app, &token).await?;
+    let home = app::git::runner_home();
+    let legacy = app::secrets::folder(&home, thread.id).join(Ulid::new().to_string());
+    std::fs::create_dir_all(&legacy)?;
+    std::fs::write(legacy.join("FLY_TOKEN"), "fo1_legacy_value")?;
+    std::fs::write(legacy.join("OTHER"), "second_legacy_value")?;
+    // a folder that is no thread's, and one named for a thread that is gone
+    let stray = home.join("secrets").join("not-a-thread").join("a");
+    std::fs::create_dir_all(&stray)?;
+    std::fs::write(stray.join("K"), "stray_value")?;
+    let gone = Ulid::new();
+    let gone_folder = app::secrets::folder(&home, gone).join(Ulid::new().to_string());
+    std::fs::create_dir_all(&gone_folder)?;
+    std::fs::write(gone_folder.join("K"), "gone_value")?;
+
+    app::secrets::reset_files_at_start(&home).await?;
+    // a second start finds nothing left and changes nothing
+    app::secrets::reset_files_at_start(&home).await?;
+
+    let mut values = app::secrets::redactions(thread.id).await?;
+    values.sort();
+    assert_eq!(values, ["fo1_legacy_value", "second_legacy_value"]);
+    assert!(app::secrets::redactions(gone).await?.is_empty());
+    assert!(is_empty_or_missing(&app::secrets::folder(&home, thread.id)));
+    assert!(is_empty_or_missing(&app::secrets::folder(&home, gone)));
+    Ok(())
+}
+
 #[laravel::test]
 async fn secure_delete_is_on(_app: Application) -> laravel::Result<()> {
     let setting = laravel::db::query!("SELECT secure_delete FROM pragma_secure_delete")
