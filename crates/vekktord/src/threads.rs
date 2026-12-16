@@ -12,7 +12,6 @@ use crate::changes;
 use crate::checklist::{self, RootOutcome};
 use crate::commands::{self, WRITE_ATTEMPTS};
 use crate::errors::{ApiError, NOT_FOUND_FALLBACK};
-use crate::git;
 use crate::jobs::{RefreshPrLinks, RunTurn};
 use crate::models::{
     self, Attachment, Message, Project, Question, QuestionStatus, QueuedMessage, Role, SetupStatus,
@@ -434,11 +433,15 @@ async fn finish(turn: Turn, end: TurnEnd, writer_id: Option<&str>) -> laravel::R
             changes::record(Entity::Turn((&turn).into())).await?;
             // a value lives until the end of the turn that received it, whatever the end
             secrets::delete_for_turn(turn.id).await?;
-            RefreshPrLinks {
+            // best effort: a queue outage must not undo the turn's completion
+            if let Err(error) = (RefreshPrLinks {
                 thread_id: Some(ThreadId(turn.thread_id)),
-            }
+            })
             .dispatch()
-            .await?;
+            .await
+            {
+                tracing::error!(%error, "failed to queue pr link refresh");
+            }
             // a steer the reply never took waits in the queue for the next turn
             let undelivered = QueuedMessage::query()
                 .filter(QueuedMessage::turn_id.eq(Some(turn.id)))
@@ -504,15 +507,8 @@ async fn finish(turn: Turn, end: TurnEnd, writer_id: Option<&str>) -> laravel::R
         },
     ))
     .await?;
-    // after the commit, on every path: the turn may have ended elsewhere, and clearing twice is
-    // harmless
-    if let Err(error) = secrets::clear_files(&git::runner_home(), thread_id) {
-        tracing::error!(%thread_id, %error, "failed to clear secret files");
-    }
-    if let Err(error) = secrets::checkpoint_wal().await {
-        tracing::error!(%thread_id, %error, "failed to checkpoint the database log");
-    }
-    Ok(())
+    // on every path: the turn may have ended elsewhere, and clearing twice is harmless
+    secrets::scrub_after_commit(thread_id).await
 }
 
 /// An archived thread never starts a turn.

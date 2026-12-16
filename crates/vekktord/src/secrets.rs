@@ -13,12 +13,13 @@ use crate::commands::{self, WRITE_ATTEMPTS};
 use crate::errors::ApiError;
 use crate::mcp::RequestSecretArgs;
 use crate::models::{Secret, SecretStatus, SecretValue, Thread};
+use crate::questions;
 use crate::threads::{self, Sent, live_thread};
 use crate::worktrees::stored_precision;
 
 const INVALID_REQUEST: &str = "That request isn't valid.";
 const FIELD_NAMES_UNIQUE: &str = "Field names must be unique";
-const THREAD_ARCHIVED: &str = "This thread is archived.";
+pub(crate) const THREAD_ARCHIVED: &str = "This thread is archived.";
 const NO_RUNNING_REPLY: &str = "This thread has no running reply.";
 const NO_LONGER_OPEN: &str = "This request is no longer open.";
 const FILL_EVERY_FIELD: &str = "Fill in every field.";
@@ -138,7 +139,8 @@ pub fn reference(owner_id: Ulid, field: &str) -> String {
 }
 
 /// `None` unless the scheme is `vekktor://`, the owner is a ULID and the field is
-/// `[A-Za-z0-9_]{1,32}`.
+/// `[A-Za-z0-9_]{1,32}`. Looser than `is_field_name` on purpose: a question's fields are the
+/// indexes `"0"`, `"1"`, and so on, which a name can't start with.
 pub fn parse_reference(reference: &str) -> Option<(Ulid, &str)> {
     let (owner, field) = reference.strip_prefix(REFERENCE_SCHEME)?.split_once('/')?;
     let field_ok = (1..=32).contains(&field.len())
@@ -225,20 +227,42 @@ pub async fn delete_for_turn(turn_id: Ulid) -> laravel::Result<()> {
 
 /// Run after a turn's rows are deleted and committed: the WAL keeps the deleted values' pages until
 /// a checkpoint, and `secure_delete` only scrubs the main file. Busy inside a write transaction.
-pub async fn checkpoint_wal() -> laravel::Result<()> {
-    laravel::db::query!("PRAGMA wal_checkpoint(TRUNCATE)")
-        .statement()
+async fn checkpoint_wal() -> laravel::Result<()> {
+    // a checkpoint a reader blocks is reported in the row's `busy` column, not as an error
+    let rows = laravel::db::query!("PRAGMA wal_checkpoint(TRUNCATE)")
+        .select()
         .await?;
-    Ok(())
+    match rows.first() {
+        Some(row) if row.try_get::<i64>("busy")? != 0 => Err(laravel::Error::msg(
+            "the checkpoint was blocked by a reader",
+        )),
+        _ => Ok(()),
+    }
 }
 
-/// Deletes the owner's rows, in the caller's transaction.
-pub async fn delete_owner(owner_id: Ulid) -> laravel::Result<()> {
+/// Clears the thread's secret files and checkpoints the log once the outermost transaction has
+/// committed, or now when none is open. `finish`, `revoke_thread` and `delete_owner` can run
+/// inside a caller's transaction, where a checkpoint is refused and the rows are not yet gone.
+pub async fn scrub_after_commit(thread_id: Ulid) -> laravel::Result<()> {
+    laravel::db::after_commit(async move || {
+        if let Err(error) = clear_files(&crate::git::runner_home(), thread_id) {
+            tracing::error!(%thread_id, %error, "failed to clear secret files");
+        }
+        if let Err(error) = checkpoint_wal().await {
+            tracing::error!(%thread_id, %error, "failed to checkpoint the database log");
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// Deletes the owner's rows, in the caller's transaction, then scrubs after it commits.
+pub async fn delete_owner(thread_id: Ulid, owner_id: Ulid) -> laravel::Result<()> {
     SecretValue::query()
         .filter(SecretValue::owner_id.eq(owner_id))
         .delete()
         .await?;
-    Ok(())
+    scrub_after_commit(thread_id).await
 }
 
 /// The row, whatever its turn; callers check `turn_id`.
@@ -614,7 +638,7 @@ pub async fn decline(secret_id: SecretId, command_id: CommandId) -> laravel::Res
     require_open(secret_id).await?;
     commands::once(command_id, async move {
         let (mut secret, mut thread) = require_open(secret_id).await?;
-        delete_owner(secret.id).await?;
+        delete_owner(secret.thread_id, secret.id).await?;
         update!(secret {
             status: SecretStatus::Declined
         })
@@ -652,11 +676,11 @@ pub async fn revoke_thread(thread_id: Ulid) -> laravel::Result<()> {
             .filter(SecretValue::thread_id.eq(thread_id))
             .delete()
             .await?;
+        questions::forget_answered_secrets(thread_id).await?;
         Ok(())
     }))
     .await?;
-    clear_files(&crate::git::runner_home(), thread_id)?;
-    Ok(())
+    scrub_after_commit(thread_id).await
 }
 
 #[cfg(test)]

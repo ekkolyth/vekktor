@@ -12,8 +12,8 @@ use laravel::queue;
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
 use protocol::{
-    AnswerQuestion, AskedQuestion, CommandOnly, Provider, QuestionAnswer, QuestionId, ThreadId,
-    TurnId, WorktreeChoice,
+    AnswerQuestion, AskedQuestion, CommandOnly, Provider, QuestionAnswer, QuestionId, ThreadAction,
+    ThreadId, TurnId, UpdateThread, WorktreeChoice,
 };
 use providers::ProviderEvent;
 use providers::fake::FakeProvider;
@@ -687,7 +687,7 @@ async fn an_answer_left_owed_by_a_stop_is_delivered_when_a_later_turn_ends_unsto
 }
 
 #[laravel::test(app = support::in_temp_home)]
-async fn resume_starts(app: Application) -> laravel::Result<()> {
+async fn resume_starts_a_hidden_continue_turn(app: Application) -> laravel::Result<()> {
     let _queue = queue::fake();
     let token = support::token().await;
     let (id, _, question) = stopped_with_a_queue(&app, &token, &framework()).await?;
@@ -1020,5 +1020,69 @@ async fn a_secret_answer_is_cut_from_the_reply(app: Application) -> laravel::Res
         .await?
         .unwrap();
     assert_eq!(reply.content, "token is [redacted]");
+    Ok(())
+}
+
+async fn act(app: &Application, token: &str, id: ThreadId, action: ThreadAction) -> TestResponse {
+    app.patch(&format!("/api/threads/{}", id.0))
+        .client(token)
+        .json(&UpdateThread {
+            command_id: support::command_id(),
+            action,
+        })
+        .await
+}
+
+#[laravel::test(app = support::in_temp_home)]
+async fn a_secret_answer_after_archiving_is_refused_and_stores_nothing(
+    app: Application,
+) -> laravel::Result<()> {
+    let _queue = queue::fake();
+    let token = support::token().await;
+    let secret = request(vec![asked("token", "Which token?", false, true)]);
+    let (id, _turn, question) = asking(&app, &token, &secret).await?;
+    // the turn is still running while it stops
+    act(&app, &token, id, ThreadAction::Archive)
+        .await
+        .assert_no_content();
+
+    answer_with(&app, &token, &question, vec![reply("token", &["hunter2"])])
+        .await
+        .assert_status(409);
+
+    assert!(secret_rows(&question).await?.is_empty());
+    assert_eq!(
+        Question::find(question.id).await?.unwrap().status,
+        QuestionStatus::Open
+    );
+    Ok(())
+}
+
+#[laravel::test(app = support::in_temp_home)]
+async fn archiving_drops_an_owed_secret_answer_so_no_dead_reference_is_sent(
+    app: Application,
+) -> laravel::Result<()> {
+    let _queue = queue::fake();
+    let token = support::token().await;
+    let secret = request(vec![asked("token", "Which token?", false, true)]);
+    let (id, turn, question) = asking(&app, &token, &secret).await?;
+    // answered while the asking turn still runs, so it is owed to a later turn
+    answer_with(&app, &token, &question, vec![reply("token", &["hunter2"])])
+        .await
+        .assert_no_content();
+    act(&app, &token, id, ThreadAction::Archive)
+        .await
+        .assert_no_content();
+    finish(&turn, TurnEnd::Interrupted).await?;
+    act(&app, &token, id, ThreadAction::Unarchive)
+        .await
+        .assert_no_content();
+    send(&app, &token, id, "next").await;
+    let next = turns(id).await?.pop().unwrap();
+    set_status(&next, TurnStatus::Running).await?;
+
+    finish(&next, TurnEnd::Completed).await?;
+
+    assert_eq!(turns(id).await?.len(), 2, "no hidden late-answer turn");
     Ok(())
 }

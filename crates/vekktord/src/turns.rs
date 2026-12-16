@@ -319,6 +319,8 @@ async fn drive(
                 if !interrupted {
                     deliver_steers(turn, thread, &mut **lease, &mut delivered).await?;
                     settle_questions(&mut waiting).await?;
+                    // a value handed over now must be known before the reply's next event
+                    writer.reload_redactions().await?;
                 }
             }
         }
@@ -390,6 +392,8 @@ async fn deliver_steers(
             Ok(()) => record_delivery(thread.id, turn.id, queued, &attachments).await?,
             Err(error) => {
                 tracing::warn!(turn_id = %turn.id, error = %error, "failed to steer provider");
+                // steerable again: the user may mark it once more in this turn
+                delivered.remove(&queued.id);
                 release_steer(queued).await?;
             }
         }

@@ -230,6 +230,13 @@ pub async fn refresh_open() -> laravel::Result<()> {
         .get()
         .await?
     {
+        // a deleted thread's links stay until its paged delete purges them
+        if Thread::find(link.thread_id)
+            .await?
+            .is_none_or(|thread| thread.deleted_at.is_some())
+        {
+            continue;
+        }
         let number = link.number.to_string();
         let args = [
             "pr",
@@ -243,7 +250,9 @@ pub async fn refresh_open() -> laravel::Result<()> {
         let Some(output) = gh(&git::runner_home(), &args).await else {
             continue;
         };
-        let Ok(viewed) = serde_json::from_str::<GhViewed>(&output) else {
+        let Ok(viewed) = serde_json::from_str::<GhViewed>(&output)
+            .inspect_err(|error| tracing::info!(error = %error, "gh pr view output unreadable"))
+        else {
             continue;
         };
         upsert(

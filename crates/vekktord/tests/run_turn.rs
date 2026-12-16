@@ -447,6 +447,62 @@ async fn a_steered_message_reaches_the_running_turn(app: Application) -> laravel
 }
 
 #[laravel::test(app = support::in_temp_home)]
+async fn a_refused_steer_can_be_steered_again_in_the_same_turn(
+    app: Application,
+) -> laravel::Result<()> {
+    let _queue = queue::fake();
+    let fake = FakeProvider::new(protocol::Provider::Claude);
+    fake.script_until_steer(
+        vec![ProviderEvent::Text("working".into())],
+        vec![ProviderEvent::Completed],
+    );
+    fake.refuse_next_steer();
+    with_fake(&app, &fake);
+    let (thread, turn) = pending_chat("go").await?;
+    let queued = laravel::model::create!(QueuedMessage {
+        thread_id: thread.id,
+        content: "also this",
+        model: thread.model.as_str(),
+        send_now_requested: false,
+        created_at: laravel::now().timestamp(),
+    })
+    .await?;
+    let (id, queued_id) = (turn.id, queued.id);
+    let steer = laravel::task::spawn({
+        let fake = Arc::clone(&fake);
+        async move {
+            until_reply_reads(id, "working").await?;
+            let mut queued = QueuedMessage::find(queued_id).await?.unwrap();
+            laravel::model::update!(queued { turn_id: Some(id) }).await?;
+            // the refusal puts it back in the queue, and the user steers it again
+            until(|| async { Ok(fake.steers().len() == 1) }).await?;
+            until(|| async {
+                Ok(QueuedMessage::find(queued_id)
+                    .await?
+                    .is_some_and(|queued| queued.turn_id.is_none()))
+            })
+            .await?;
+            let mut queued = QueuedMessage::find(queued_id).await?.unwrap();
+            laravel::model::update!(queued { turn_id: Some(id) }).await?;
+            Ok::<_, laravel::Error>(())
+        }
+    });
+
+    let job = app.job(RunTurn {
+        turn_id: TurnId(id),
+    });
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(20), job)
+        .await
+        .expect("the second steer was never delivered");
+    outcome.assert_succeeded();
+    steer.await??;
+
+    assert_eq!(fake.steers().len(), 2);
+    assert!(QueuedMessage::find(queued_id).await?.is_none());
+    Ok(())
+}
+
+#[laravel::test(app = support::in_temp_home)]
 async fn a_steer_marked_on_an_interrupted_turn_stays_queued(
     app: Application,
 ) -> laravel::Result<()> {
@@ -1020,7 +1076,7 @@ fn checklist_events(prompt: &providers::Prompt, plan: &ServerNotification) -> Ve
 
 /// Holds the scripted stream open after `before` until a message is steered into the turn,
 /// running `between` first, then plays `after`.
-async fn run_with_vault_change<Fut>(
+async fn run_with_value_change<Fut>(
     app: &Application,
     thread: &Thread,
     turn_id: laravel::str::Ulid,
@@ -1044,7 +1100,7 @@ where
     .await?;
     let queued_id = queued.id;
     let change = laravel::task::spawn(async move {
-        // `before` is flushed on its own before the vault changes
+        // `before` is flushed on its own before the stored values change
         until_reply_reads(turn_id, "working").await?;
         between().await?;
         let mut queued = QueuedMessage::find(queued_id).await?.unwrap();
@@ -1107,7 +1163,7 @@ async fn a_value_deleted_mid_turn_stays_redacted(app: Application) -> laravel::R
     seed_secret(&thread, &turn).await?;
     let turn_id = turn.id;
 
-    run_with_vault_change(
+    run_with_value_change(
         &app,
         &thread,
         turn.id,
@@ -1139,7 +1195,7 @@ async fn a_value_answered_mid_turn_is_redacted_from_later_writes(
     let (thread, turn) = pending_chat("use the token").await?;
     let (thread_id, turn_id) = (thread.id, turn.id);
 
-    run_with_vault_change(
+    run_with_value_change(
         &app,
         &thread,
         turn.id,
@@ -1163,9 +1219,56 @@ async fn a_value_answered_mid_turn_is_redacted_from_later_writes(
         .collect();
     assert!(
         contents.iter().any(|content| content == "working"),
-        "the first flush lands before the vault is written: {contents:?}"
+        "the first flush lands before the value is stored: {contents:?}"
     );
     assert_eq!(reply_of(turn.id).await?.content, "it is [redacted]");
+    Ok(())
+}
+
+#[laravel::test(app = support::in_temp_home)]
+async fn a_value_answered_mid_turn_is_cut_from_output_before_the_size_cap(
+    app: Application,
+) -> laravel::Result<()> {
+    let _queue = queue::fake();
+    let (thread, turn) = pending_chat("use the token").await?;
+    let (thread_id, turn_id) = (thread.id, turn.id);
+    // the cap keeps this many bytes at each end; the value straddles the end of the head
+    let kept = (providers::limits::MAX_OUTPUT_BYTES - "\n… [truncated] …\n".len()) / 2;
+    let output = format!(
+        "{}ghp_live_value{}",
+        "a".repeat(kept - 5),
+        "b".repeat(40_000)
+    );
+
+    run_with_value_change(
+        &app,
+        &thread,
+        turn.id,
+        vec![ProviderEvent::Text("working".into())],
+        vec![
+            ProviderEvent::ToolStarted(ToolStart {
+                tool_id: "t".into(),
+                name: "Bash".into(),
+                preview: None,
+                task_native_id: None,
+            }),
+            ProviderEvent::ToolCompleted {
+                tool_id: "t".into(),
+                output: Some(output),
+            },
+            ProviderEvent::Completed,
+        ],
+        move || store_token(thread_id, turn_id),
+    )
+    .await?;
+
+    let tool = ToolEvent::query()
+        .filter(ToolEvent::message_id.eq(reply_of(turn.id).await?.id))
+        .first()
+        .await?
+        .unwrap();
+    let stored = tool.output.unwrap();
+    assert!(!stored.contains("ghp_"), "a piece of the value was stored");
     Ok(())
 }
 
@@ -1202,7 +1305,7 @@ async fn a_value_answered_after_the_last_write_stays_out_of_the_error(
     let (thread_id, turn_id) = (thread.id, turn.id);
 
     // answered once the first write has landed, and nothing is written before the turn fails
-    run_with_vault_change(
+    run_with_value_change(
         &app,
         &thread,
         turn.id,
@@ -1230,7 +1333,7 @@ async fn redaction_covers_events_recorded_late_in_the_turn(
     let turn_id = turn.id;
 
     // the row is gone mid-turn, and the value is still echoed afterwards
-    run_with_vault_change(
+    run_with_value_change(
         &app,
         &thread,
         turn.id,

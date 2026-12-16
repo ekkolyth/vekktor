@@ -43,6 +43,7 @@ struct State {
     process_group_id: Option<ProcessIdentity>,
     sends: Vec<Prompt>,
     steers: Vec<Prompt>,
+    refused_steers: usize,
     asks: Vec<AskReply>,
     opened: Vec<SessionConfig>,
     interrupts: usize,
@@ -112,6 +113,11 @@ impl FakeProvider {
     /// The replies to the questions the scripts asked, oldest first.
     pub fn asks(&self) -> Vec<AskReply> {
         self.state().asks.clone()
+    }
+
+    /// The next `steer` fails; the prompt is still recorded.
+    pub fn refuse_next_steer(&self) {
+        self.state().refused_steers += 1;
     }
 
     /// The prompts written into a running turn, oldest first.
@@ -283,7 +289,14 @@ impl Session for FakeSession {
     }
 
     fn steer(&mut self, prompt: Prompt) -> BoxFuture<'_, anyhow::Result<()>> {
-        self.state().steers.push(prompt);
+        {
+            let mut state = self.state();
+            state.steers.push(prompt);
+            if state.refused_steers > 0 {
+                state.refused_steers -= 1;
+                return future::ready(Err(anyhow::anyhow!("steer refused"))).boxed();
+            }
+        }
         if let Some(notify) = &self.steer {
             notify.notify_one();
         }

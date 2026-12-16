@@ -241,11 +241,60 @@ async fn rows_and_files_are_gone_after_the_turn_finishes(app: Application) -> la
     Ok(())
 }
 
-/// The test database runs inside one transaction that never commits, so the log can't be observed
-/// there. This runs the statement on a WAL file of its own, set up as the daemon sets up its
-/// connection. The statement is the one in `secrets::checkpoint_wal`.
+#[laravel::test(app = support::in_temp_home)]
+async fn a_turn_ended_inside_a_transaction_clears_its_files_when_that_commits(
+    app: Application,
+) -> laravel::Result<()> {
+    let _queue = queue::fake();
+    let token = support::token().await;
+    let (thread, secret) = idle_thread(&app, &token).await?;
+    answer(&app, &token, &secret).await;
+    let turn = app::threads::active_turn(thread.id).await?.unwrap();
+    let path =
+        app::secrets::secret_file(thread.id, &app::secrets::reference(secret.id, "FLY_TOKEN"))
+            .await
+            .expect("a file");
+
+    laravel::db::transaction(async |_tx| {
+        app::threads::finish_turn(turn, TurnEnd::Completed).await?;
+        assert!(path.exists(), "the clear waits for the outer commit");
+        Ok(())
+    })
+    .await?;
+
+    assert!(!path.exists());
+    Ok(())
+}
+
+#[laravel::test(app = support::in_temp_home)]
+async fn archiving_clears_the_files_when_the_outer_transaction_commits(
+    app: Application,
+) -> laravel::Result<()> {
+    let _queue = queue::fake();
+    let token = support::token().await;
+    let (thread, secret) = idle_thread(&app, &token).await?;
+    answer(&app, &token, &secret).await;
+    let path =
+        app::secrets::secret_file(thread.id, &app::secrets::reference(secret.id, "FLY_TOKEN"))
+            .await
+            .expect("a file");
+
+    laravel::db::transaction(async |_tx| {
+        app::secrets::revoke_thread(thread.id).await?;
+        assert!(path.exists(), "the clear waits for the outer commit");
+        Ok(())
+    })
+    .await?;
+
+    assert!(!path.exists());
+    Ok(())
+}
+
+/// Documents SQLite's behavior only: `TRUNCATE` empties a log that holds deleted pages. The test
+/// database runs inside one transaction that never commits, so `secrets::checkpoint_wal` can't
+/// be observed through it, and nothing here proves the daemon calls it.
 #[tokio::test]
-async fn the_wal_checkpoint_empties_the_log() {
+async fn sqlite_truncate_checkpoint_empties_the_log() {
     use laravel::db::sqlx::{ConnectOptions as _, Connection as _, SqliteConnection, sqlite::*};
     let file =
         std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{}.sqlite", Ulid::new()));

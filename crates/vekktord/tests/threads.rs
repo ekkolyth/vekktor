@@ -502,6 +502,30 @@ async fn message_pages_hold_fifty_and_page_backwards(app: Application) -> larave
         .await?;
     }
 
+    // settled questions on each side of the page boundary, and one exactly on it
+    let turn = app::models::Turn::query()
+        .filter(app::models::Turn::thread_id.eq(thread_id.0))
+        .first()
+        .await?
+        .unwrap();
+    let mut question_ids = Vec::new();
+    for offset in [0, 1, 2] {
+        let question = laravel::model::create!(app::models::Question {
+            thread_id: thread_id.0,
+            turn_id: turn.id,
+            tool_use_id: format!("toolu_{offset}"),
+            questions: laravel::db::Json(Vec::new()),
+            status: app::models::QuestionStatus::Answered,
+            answers: laravel::db::Json(Vec::new()),
+            created_at: start + laravel::time::SignedDuration::from_secs(offset),
+        })
+        .await?;
+        question_ids.push(question.id);
+    }
+    let [before_the_page, on_the_boundary, inside_the_page] = question_ids[..] else {
+        unreachable!()
+    };
+
     let first: protocol::MessagePage = serde_json::from_value(
         app.get(&format!("/api/threads/{}/messages", thread_id.0))
             .client(&token)
@@ -510,6 +534,15 @@ async fn message_pages_hold_fifty_and_page_backwards(app: Application) -> larave
     )
     .expect("MessagePage");
     assert_eq!((first.messages.len(), first.has_more), (50, true));
+    assert_eq!(
+        first
+            .questions
+            .iter()
+            .map(|question| question.id.0)
+            .collect::<Vec<_>>(),
+        vec![on_the_boundary, inside_the_page],
+        "the first page takes questions from its oldest message on"
+    );
     assert_eq!(first.messages.last().unwrap().content, "message 50");
     assert_eq!(first.messages[0].content, "message 1");
 
@@ -526,6 +559,15 @@ async fn message_pages_hold_fifty_and_page_backwards(app: Application) -> larave
     .expect("MessagePage");
     assert_eq!((older.messages.len(), older.has_more), (1, false));
     assert_eq!(older.messages[0].content, "first");
+    assert_eq!(
+        older
+            .questions
+            .iter()
+            .map(|question| question.id.0)
+            .collect::<Vec<_>>(),
+        vec![before_the_page],
+        "the older page stops short of the cursor message's time"
+    );
     assert!(
         older.checklist.is_none()
             && older.checklist_tasks.is_empty()

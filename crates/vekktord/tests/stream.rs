@@ -151,6 +151,14 @@ async fn a_deleted_threads_rows_leave_the_snapshot_with_it(
         snapshot.pending_secrets.is_empty(),
         "the deleted thread's secret request is not sent"
     );
+    assert!(
+        snapshot.open_questions.is_empty(),
+        "the deleted thread's open question is not sent"
+    );
+    assert!(
+        snapshot.pr_links.is_empty(),
+        "the deleted thread's pull request link is not sent"
+    );
     assert_eq!(
         snapshot.worktrees,
         vec![protocol::Worktree::from(&seeded.worktree)]

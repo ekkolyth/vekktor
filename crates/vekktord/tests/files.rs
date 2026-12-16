@@ -155,3 +155,34 @@ async fn missing_binary_and_large_files(app: Application) -> laravel::Result<()>
     assert_eq!(file.content.len(), app::files::FILE_READ_LIMIT - 1);
     Ok(())
 }
+
+/// Opening a named pipe for reading waits for a writer, so a pipe in the worktree must be refused
+/// before it is opened. The read runs on its own thread so a hang fails the test instead of
+/// stalling it.
+#[cfg(unix)]
+#[test]
+fn a_named_pipe_in_the_worktree_is_refused_without_opening_it() {
+    let root = tempfile::tempdir().expect("temp dir");
+    let pipe = root.path().join("pipe");
+    let path = std::ffi::CString::new(pipe.to_str().expect("utf-8 path")).expect("no NUL");
+    // SAFETY: `path` is a NUL-terminated string that outlives the call.
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let worktree = root.path().to_owned();
+    std::thread::spawn(move || {
+        let _ = sender.send(app::files::read_worktree_file(Some(&worktree), "pipe"));
+    });
+
+    let outcome = receiver.recv_timeout(std::time::Duration::from_secs(2));
+
+    // a hung reader is released by a writer, so it doesn't outlive the test; read and write
+    // together never waits for the other end
+    drop(
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&pipe),
+    );
+    let result = outcome.expect("the read hung waiting for a pipe writer");
+    assert!(matches!(result, Err(app::errors::ApiError::Binary(_))));
+}

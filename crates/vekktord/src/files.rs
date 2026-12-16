@@ -28,10 +28,14 @@ pub fn read_worktree_file(
         return Err(outside());
     }
     let binary = || ApiError::Binary(BINARY.to_owned());
-    let file = std::fs::File::open(&resolved).map_err(|_| binary())?;
-    if !file.metadata().map_err(|_| binary())?.is_file() {
+    // checked before opening: opening a named pipe waits for a writer
+    if !std::fs::metadata(&resolved)
+        .map_err(|_| binary())?
+        .is_file()
+    {
         return Err(binary());
     }
+    let file = std::fs::File::open(&resolved).map_err(|_| binary())?;
     let mut bytes = Vec::new();
     file.take(FILE_READ_LIMIT as u64 + 1)
         .read_to_end(&mut bytes)

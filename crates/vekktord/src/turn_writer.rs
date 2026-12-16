@@ -245,16 +245,23 @@ impl TurnWriter {
             .map(|task| task.id)
     }
 
-    /// Writes every changed row, with its change row, in one transaction. Rows are re-read
-    /// inside it, so a retried transaction writes the same values again.
-    pub async fn flush(&mut self) -> laravel::Result<()> {
-        // reloaded every time, even with nothing to write: a value answered mid-turn must be cut
-        // from the rest of the reply and from the error a failed turn stores
+    /// Picks up the values stored since the last load. The size caps cut text through the middle,
+    /// so a value must be known before the next event is applied, not only at the next flush.
+    pub async fn reload_redactions(&mut self) -> laravel::Result<()> {
         for value in secrets::redactions(self.thread_id).await? {
             if !self.redactions.contains(&value) {
                 self.redactions.push(value);
             }
         }
+        Ok(())
+    }
+
+    /// Writes every changed row, with its change row, in one transaction. Rows are re-read
+    /// inside it, so a retried transaction writes the same values again.
+    pub async fn flush(&mut self) -> laravel::Result<()> {
+        // reloaded every time, even with nothing to write: a value answered mid-turn must be cut
+        // from the rest of the reply and from the error a failed turn stores
+        self.reload_redactions().await?;
         if !self.is_dirty() {
             return Ok(());
         }

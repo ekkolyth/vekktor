@@ -119,7 +119,7 @@ impl SecretTools {
             ))
             .await
             .map_err(|error| {
-                tracing::error!(thread_id = %caller.thread_id, error = %error, "failed to write secret file");
+                tracing::error!(thread_id = %caller.thread_id, error = %error, "failed to read secret value");
                 rmcp::ErrorData::internal_error("internal error", None)
             })?;
         Ok(match outcome {

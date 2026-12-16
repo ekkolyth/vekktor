@@ -187,6 +187,29 @@ async fn refresh_updates_open_links_only(_app: Application) -> laravel::Result<(
     Ok(())
 }
 
+#[laravel::test(app = support::with_gh)]
+async fn refresh_skips_a_deleted_threads_links(_app: Application) -> laravel::Result<()> {
+    let seeded = support::seed().await?;
+    let mut thread = seeded.thread.clone();
+    laravel::model::update!(thread {
+        deleted_at: Some(laravel::now().timestamp())
+    })
+    .await?;
+    let processes = process::fake().with(
+        "gh pr view 240 --repo ekkolyth/ekko-os --json state",
+        r#"{"state":"CLOSED"}"#,
+    );
+
+    app::pr_links::refresh_open().await?;
+
+    processes.assert_ran_times("gh pr view 240 --repo ekkolyth/ekko-os --json state", 0);
+    assert_eq!(
+        PrLink::find_or_fail(seeded.pr_link.id).await?.state,
+        PrState::Open
+    );
+    Ok(())
+}
+
 #[laravel::test]
 async fn a_missing_gh_is_skipped(_app: Application) -> laravel::Result<()> {
     // The default test app sets GH_BIN to a missing binary, so this spawns nothing real.

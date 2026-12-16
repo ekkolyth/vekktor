@@ -115,7 +115,7 @@ pub async fn mark_delivered(question_id: Ulid) -> laravel::Result<()> {
         if turn_is_active(&question).await? {
             secrets::bind_owner(question.id, question.turn_id).await?;
         } else {
-            secrets::delete_owner(question.id).await?;
+            secrets::delete_owner(question.thread_id, question.id).await?;
         }
         update!(question {
             delivered_at: Some(now())
@@ -205,6 +205,10 @@ pub async fn answer(id: QuestionId, input: AnswerQuestion) -> laravel::Result<()
         if question.status != QuestionStatus::Open {
             return Ok(());
         }
+        // archiving revoked the thread's values; a later answer would store one nobody clears
+        if thread.archived_at.is_some() {
+            return Err(ApiError::Conflict(secrets::THREAD_ARCHIVED.to_owned()).into());
+        }
         validate(&question.questions.0, &answers)?;
         let mut stored = answers;
         let mut secrets = BTreeMap::new();
@@ -251,7 +255,7 @@ pub async fn dismiss(id: QuestionId, command_id: CommandId) -> laravel::Result<(
         if question.status != QuestionStatus::Open {
             return Ok(());
         }
-        secrets::delete_owner(question.id).await?;
+        secrets::delete_owner(question.thread_id, question.id).await?;
         update!(question {
             status: QuestionStatus::Dismissed,
             delivered_at: Some(now()),
@@ -272,7 +276,7 @@ pub async fn resume(id: QuestionId, command_id: CommandId) -> laravel::Result<()
         if question.status != QuestionStatus::Open || turn_is_active(&question).await? {
             return Ok(());
         }
-        secrets::delete_owner(question.id).await?;
+        secrets::delete_owner(question.thread_id, question.id).await?;
         update!(question {
             status: QuestionStatus::Dismissed,
             delivered_at: None,
@@ -285,6 +289,29 @@ pub async fn resume(id: QuestionId, command_id: CommandId) -> laravel::Result<()
         Ok(())
     })
     .await?;
+    Ok(())
+}
+
+/// Marks every answered, undelivered question that asked for a secret as delivered: its values
+/// are gone, and a late-answer turn would carry a reference that can never resolve.
+pub async fn forget_answered_secrets(thread_id: Ulid) -> laravel::Result<()> {
+    let owed = Question::query()
+        .filter(
+            Question::thread_id.eq(thread_id)
+                & Question::status.eq(QuestionStatus::Answered)
+                & Question::delivered_at.is_null(),
+        )
+        .get()
+        .await?;
+    for mut question in owed {
+        if question.questions.0.iter().any(|asked| asked.is_secret) {
+            update!(question {
+                delivered_at: Some(now())
+            })
+            .await?;
+            changes::record(Entity::Question((&question).into())).await?;
+        }
+    }
     Ok(())
 }
 
