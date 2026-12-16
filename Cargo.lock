@@ -1385,7 +1385,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "claude_agent_sdk"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "futures",
@@ -1485,7 +1485,7 @@ dependencies = [
 
 [[package]]
 name = "codex_app_server"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "futures",
@@ -1503,7 +1503,7 @@ dependencies = [
 
 [[package]]
 name = "codex_schema_gen"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "prettyplease",
@@ -1548,7 +1548,7 @@ dependencies = [
 
 [[package]]
 name = "composer"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "futures",
  "gpui-kit",
@@ -7267,7 +7267,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "platform"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "dunce",
  "libc",
@@ -7522,7 +7522,7 @@ dependencies = [
 
 [[package]]
 name = "protocol"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "hex",
  "jiff 1.1.0",
@@ -7535,7 +7535,7 @@ dependencies = [
 
 [[package]]
 name = "providers"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -8148,7 +8148,7 @@ dependencies = [
 
 [[package]]
 name = "runner_client"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "futures",
@@ -8424,7 +8424,7 @@ dependencies = [
 
 [[package]]
 name = "sandbox"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "tempfile",
@@ -8732,7 +8732,7 @@ dependencies = [
 
 [[package]]
 name = "settings_views"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "composer",
  "futures",
@@ -8797,7 +8797,7 @@ dependencies = [
 
 [[package]]
 name = "shell"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "gpui-kit",
  "protocol",
@@ -9514,7 +9514,7 @@ dependencies = [
 
 [[package]]
 name = "test_stubs"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "libc",
  "serde_json",
@@ -9574,7 +9574,7 @@ dependencies = [
 
 [[package]]
 name = "thread_list"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "futures",
  "gpui-kit",
@@ -9598,7 +9598,7 @@ dependencies = [
 
 [[package]]
 name = "thread_view"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "composer",
  "futures",
@@ -10570,7 +10570,7 @@ checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 
 [[package]]
 name = "vekktor"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "composer",
@@ -10588,7 +10588,7 @@ dependencies = [
 
 [[package]]
 name = "vekktord"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -10634,7 +10634,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vktr"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "clap",
