@@ -3,6 +3,7 @@ mod attachment_preview;
 mod details_row;
 mod file_link;
 mod file_viewer;
+mod link_preview;
 mod message_row;
 mod secret_card;
 mod subagent_card;
@@ -32,6 +33,7 @@ use thread_list::status::{ThreadStatus, is_working, pending_input, thread_status
 use crate::attachment_preview::Preview;
 use crate::file_link::{FileLink, link_inline_file_paths};
 use crate::file_viewer::FileViewer;
+use crate::link_preview::{HostCheck, LinkPreview, resolves_public};
 
 pub fn init(_: &mut App) {}
 
@@ -61,6 +63,11 @@ pub struct ThreadView {
     secret_inputs: HashMap<SecretId, SecretInputs>,
     revealed: HashSet<SecretId>,
     previews: HashMap<AttachmentId, Preview>,
+    /// One entry per link of a finished reply, for the life of the view.
+    link_previews: HashMap<String, LinkPreview>,
+    /// Finished replies already searched for links.
+    link_scanned: HashSet<MessageId>,
+    host_check: HostCheck,
     /// The thread's `last_message_at` when it was last marked read, so each new reply is marked
     /// once while the thread stays open.
     marked_read_at: Option<protocol::Timestamp>,
@@ -113,6 +120,9 @@ impl ThreadView {
             secret_inputs: HashMap::new(),
             revealed: HashSet::new(),
             previews: HashMap::new(),
+            link_previews: HashMap::new(),
+            link_scanned: HashSet::new(),
+            host_check: resolves_public,
             marked_read_at: None,
             older_armed: true,
             checklist,
@@ -182,6 +192,7 @@ impl ThreadView {
         self.sync_rows(cx);
         self.ensure_text_states(cx);
         self.ensure_previews(cx);
+        self.ensure_link_previews(cx);
         self.ensure_secret_inputs(window, cx);
         self.maybe_mark_read(window, cx);
         self.sync_composer(window, cx);
@@ -2463,6 +2474,164 @@ pub(crate) mod tests {
                     .is_some()
             );
             assert!(!is_painted(window, "C"), "no initials avatar");
+        })
+        .unwrap();
+    }
+
+    /// Serves `pages` (`url`, status, content type, body) and records each requested url; a url
+    /// not listed never answers.
+    fn serve_links(
+        cx: &mut TestAppContext,
+        pages: Vec<(&'static str, u16, &'static str, Vec<u8>)>,
+    ) -> Arc<std::sync::Mutex<Vec<String>>> {
+        let requested = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = requested.clone();
+        let client = http_client::FakeHttpClient::create(move |request| {
+            let url = request.uri().to_string();
+            log.lock().unwrap().push(url.clone());
+            let page = pages.iter().find(|page| page.0 == url).cloned();
+            async move {
+                let Some((_, status, content_type, body)) = page else {
+                    return futures::future::pending().await;
+                };
+                Ok(http_client::Response::builder()
+                    .status(status)
+                    .header("content-type", content_type)
+                    .body(http_client::AsyncBody::from(body))
+                    .unwrap())
+            }
+        });
+        cx.update(|cx| cx.set_http_client(client));
+        requested
+    }
+
+    fn streaming_reply(content: &str) -> protocol::Message {
+        let mut reply = page_reply();
+        reply.id = protocol::MessageId(ulid::Ulid::new());
+        reply.turn_id = None;
+        reply.streaming = true;
+        reply.content = content.into();
+        reply
+    }
+
+    #[gpui_kit::test]
+    fn previews_render_only_links_with_an_image(cx: &mut TestAppContext) {
+        let requested = serve_links(
+            cx,
+            vec![
+                (
+                    "https://a.com/page",
+                    200,
+                    "text/html; charset=utf-8",
+                    br#"<meta property="og:title" content="A page"><meta property="og:image" content="https://a.com/i.png">"#.to_vec(),
+                ),
+                ("https://a.com/i.png", 200, "image/png", TINY_PNG.to_vec()),
+                (
+                    "https://b.com/",
+                    200,
+                    "text/html",
+                    br#"<meta property="og:title" content="B page">"#.to_vec(),
+                ),
+            ],
+        );
+        let fixture = open_thread(cx);
+        fixture
+            .view
+            .update(cx, |view, _| view.host_check = |_| true);
+        let mut reply = streaming_reply("see https://a.com/page and https://b.com");
+        push(
+            &fixture,
+            90_801,
+            protocol::Entity::Message(reply.clone()),
+            cx,
+        );
+        assert!(
+            requested.lock().unwrap().is_empty(),
+            "no request while the reply streams"
+        );
+        reply.streaming = false;
+        push(&fixture, 90_802, protocol::Entity::Message(reply), cx);
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(is_painted(window, "A page"), "{:?}", painted(window));
+            assert!(!is_painted(window, "B page"), "{:?}", painted(window));
+            assert!(
+                window
+                    .try_find(SharedString::from("link-preview-https://b.com/"))
+                    .is_none()
+            );
+            window.click(SharedString::from("link-preview-https://a.com/page"), cx);
+        })
+        .unwrap();
+        assert_eq!(cx.opened_url().as_deref(), Some("https://a.com/page"));
+        let requested = requested.lock().unwrap();
+        assert_eq!(
+            requested
+                .iter()
+                .filter(|url| *url == "https://a.com/page")
+                .count(),
+            1,
+            "{requested:?}"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn private_hosts_get_no_preview(cx: &mut TestAppContext) {
+        let requested = serve_links(cx, Vec::new());
+        let fixture = open_thread(cx);
+        push_reply(
+            &fixture,
+            "try http://127.0.0.1:3000/ and http://localhost/ and http://[::1]/",
+            cx,
+        );
+        cx.run_until_parked();
+        assert!(requested.lock().unwrap().is_empty());
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.render_frame(cx);
+            for link in ["http://127.0.0.1:3000/", "http://localhost/"] {
+                assert!(
+                    window
+                        .try_find(SharedString::from(format!("link-preview-{link}")))
+                        .is_none(),
+                    "{link}"
+                );
+            }
+            assert!(
+                painted(window)
+                    .iter()
+                    .any(|text| text.contains("http://127.0.0.1:3000/")),
+                "{:?}",
+                painted(window)
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn failed_previews_render_nothing(cx: &mut TestAppContext) {
+        let requested = serve_links(
+            cx,
+            vec![("https://a.com/broken", 500, "text/html", b"oops".to_vec())],
+        );
+        let fixture = open_thread(cx);
+        fixture
+            .view
+            .update(cx, |view, _| view.host_check = |_| true);
+        push_reply(&fixture, "https://a.com/broken and https://a.com/slow", cx);
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(6));
+        cx.run_until_parked();
+        assert_eq!(requested.lock().unwrap().len(), 2);
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.render_frame(cx);
+            for link in ["https://a.com/broken", "https://a.com/slow"] {
+                assert!(
+                    window
+                        .try_find(SharedString::from(format!("link-preview-{link}")))
+                        .is_none(),
+                    "{link}"
+                );
+            }
         })
         .unwrap();
     }

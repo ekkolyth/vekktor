@@ -17,7 +17,7 @@ pub(crate) enum Preview {
 }
 
 /// The four MIME values of `protocol::attachments::IMAGE_TYPES`.
-fn image_format(mime: &str) -> Option<ImageFormat> {
+pub(crate) fn image_format(mime: &str) -> Option<ImageFormat> {
     match mime {
         "image/png" => Some(ImageFormat::Png),
         "image/jpeg" => Some(ImageFormat::Jpeg),

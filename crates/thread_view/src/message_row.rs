@@ -337,6 +337,12 @@ pub(crate) fn render(entity: &Entity<ThreadView>, ix: usize, cx: &App) -> AnyEle
                     )
                 })
                 .children(body)
+                .children(
+                    (!message.streaming)
+                        .then(|| crate::link_preview::cards(view, &message.content, cx))
+                        .into_iter()
+                        .flatten(),
+                )
                 .children(subagents.into_iter().map(|task| {
                     subagent_card::render(view, entity, task, events, tasks, ix, cx)
                 }))

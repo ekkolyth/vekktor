@@ -9603,6 +9603,7 @@ dependencies = [
  "composer",
  "futures",
  "gpui-kit",
+ "gpui-pre-http-client",
  "jiff 1.1.0",
  "log",
  "platform",
