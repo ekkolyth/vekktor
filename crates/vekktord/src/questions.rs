@@ -6,11 +6,14 @@ use futures::future::BoxFuture;
 use laravel::db::Json;
 use laravel::model::{create, update};
 use laravel::str::Ulid;
-use protocol::{AnswerQuestion, AskedQuestion, CommandId, Entity, QuestionAnswer, QuestionId};
+use protocol::{
+    AnswerQuestion, AskedQuestion, CommandId, Entity, QuestionAnswer, QuestionId, QuestionOption,
+};
 use providers::questions::{AskHandler, AskReply, AskRequest};
 
 use crate::changes;
 use crate::commands::{self, WRITE_ATTEMPTS};
+use crate::diagnostics::redact_values;
 use crate::errors::ApiError;
 use crate::models::{Question, QuestionStatus, Thread, Turn, TurnStatus};
 use crate::secrets::{self, MAX_VALUE_BYTES, SAVE_FAILED, TOO_LARGE};
@@ -54,13 +57,38 @@ fn now() -> laravel::time::Timestamp {
     stored_precision(laravel::now().timestamp())
 }
 
+fn redact_asked(asked: &AskedQuestion, values: &[String]) -> AskedQuestion {
+    let cut = |text: &str| redact_values(text, values);
+    AskedQuestion {
+        question: cut(&asked.question),
+        header: cut(&asked.header),
+        options: asked
+            .options
+            .iter()
+            .map(|option| QuestionOption {
+                label: cut(&option.label),
+                description: cut(&option.description),
+                preview: option.preview.as_deref().map(cut),
+            })
+            .collect(),
+        ..asked.clone()
+    }
+}
+
 pub async fn open(thread_id: Ulid, turn_id: Ulid, request: &AskRequest) -> laravel::Result<Ulid> {
+    // the model may quote a value an earlier answer gave it
+    let values = secrets::redactions(thread_id).await?;
+    let asked: Vec<AskedQuestion> = request
+        .questions
+        .iter()
+        .map(|asked| redact_asked(asked, &values))
+        .collect();
     laravel::db::transaction_with_attempts(WRITE_ATTEMPTS, async |_tx| {
         let question = create!(Question {
             thread_id,
             turn_id,
             tool_use_id: request.tool_use_id.as_str(),
-            questions: Json(request.questions.clone()),
+            questions: Json(asked.clone()),
             status: QuestionStatus::Open,
             answers: Json(Vec::new()),
             created_at: now(),

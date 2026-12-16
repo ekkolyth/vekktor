@@ -139,6 +139,54 @@ async fn content_of(turn: &Turn) -> laravel::Result<Message> {
 }
 
 #[laravel::test(app = support::in_temp_home)]
+async fn a_question_quoting_an_answered_secret_is_stored_redacted(
+    app: Application,
+) -> laravel::Result<()> {
+    let _queue = queue::fake();
+    let token = support::token().await;
+    let id = chat(&app, &token).await;
+    let turn = turns(id).await?.remove(0);
+    set_status(&turn, TurnStatus::Running).await?;
+    app::secrets::store_values(
+        id.0,
+        laravel::str::Ulid::new(),
+        Some(turn.id),
+        &std::collections::BTreeMap::from([("TOKEN".to_owned(), "ghp_live_value".to_owned())]),
+    )
+    .await?;
+    app::secrets::delete_for_turn(turn.id).await?;
+
+    let mut quoting = asked("keep", "Keep ghp_live_value?", false, false);
+    quoting.header = "ghp_live_value".into();
+    quoting.options = vec![protocol::QuestionOption {
+        label: "ghp_live_value".into(),
+        description: "use ghp_live_value".into(),
+        preview: Some("export T=ghp_live_value".into()),
+    }];
+    let question_id = app::questions::open(id.0, turn.id, &request(vec![quoting])).await?;
+
+    let stored = Question::find(question_id).await?.unwrap();
+    let stored = &stored.questions.0[0];
+    assert_eq!(stored.id, "keep");
+    assert_eq!(stored.question, "Keep [redacted]?");
+    assert_eq!(stored.header, "[redacted]");
+    let option = &stored.options[0];
+    assert_eq!(option.label, "[redacted]");
+    assert_eq!(option.description, "use [redacted]");
+    assert_eq!(option.preview.as_deref(), Some("export T=[redacted]"));
+    let changes = support::changes("question").await;
+    assert!(!changes.is_empty());
+    for (_, row) in changes {
+        assert!(
+            !serde_json::to_string(&row)
+                .unwrap()
+                .contains("ghp_live_value")
+        );
+    }
+    Ok(())
+}
+
+#[laravel::test(app = support::in_temp_home)]
 async fn answering_stores_the_answers(app: Application) -> laravel::Result<()> {
     let _queue = queue::fake();
     let token = support::token().await;
