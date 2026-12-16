@@ -1,23 +1,30 @@
 mod attachments;
 pub mod checklist_panel;
 pub mod details_row;
+mod list_continuation;
 pub mod models;
 pub mod provider_logo;
 pub mod queue_panel;
 pub mod skills;
 
-use std::rc::Rc;
-
 use gpui_kit::assets::IconName;
+use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Editor, EditorState, InputEvent, RopeExt as _};
+use gpui_kit::component::input::{
+    Enter, Escape, IndentInline, InlineToken, Input, InputEvent, InputState, MoveDown, MoveUp,
+    Rope, RopeExt as _, Textarea, TextareaState,
+};
+use gpui_kit::component::label::Label;
+use gpui_kit::component::list::ListItem;
+use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::searchable_list::{SearchableGroup, SearchableListItem, SearchableVec};
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
-use gpui_kit::component::{IndexPath, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, IndexPath, ThemeStyled as _, h_flex, v_flex};
 use gpui_kit::{
-    App, AppContext as _, Context, ElementId, Entity, EventEmitter, IntoElement,
-    ParentElement as _, Render, SharedString, Styled as _, Subscription, Window,
-    prelude::FluentBuilder as _,
+    Anchor, AnyElement, App, AppContext as _, Bounds, Context, ElementId, Entity, EventEmitter,
+    ExternalPaths, Focusable as _, InteractiveElement as _, IntoElement, ParentElement as _,
+    Pixels, Render, SharedString, Styled as _, Subscription, Window, anchored, deferred, div,
+    prelude::FluentBuilder as _, px,
 };
 use protocol::{AttachmentId, Provider, ThreadId};
 use runner_client::Runner;
@@ -26,8 +33,12 @@ pub use crate::checklist_panel::ChecklistPanel;
 pub use crate::queue_panel::QueuePanel;
 
 use crate::attachments::PendingAttachment;
+use crate::list_continuation::continue_list;
 use crate::models::PROVIDER_NAMES;
-use crate::skills::SkillCompletions;
+use crate::provider_logo::provider_logo;
+use crate::skills::{SkillPicker, mention_start, picker_for, runner_skills, skill_content};
+
+gpui_kit::actions!(composer, [AddAttachments]);
 
 pub fn init(_: &mut App) {}
 
@@ -40,7 +51,18 @@ pub enum ComposerEvent {
         /// Handed back to `Composer::restore` when the send fails.
         draft: Draft,
     },
+    /// The reply to an open question; the staged attachments stay.
+    Answer {
+        text: String,
+    },
     Stop,
+}
+
+/// The composer replies to the open question instead of sending a message. A `secret`
+/// answer is typed into a masked field and sent as typed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Answering {
+    pub secret: bool,
 }
 
 /// The submitted text and attachment chips. A send the daemon answers with an error rolls
@@ -56,6 +78,7 @@ pub struct Draft {
 struct ModelItem {
     id: &'static str,
     label: SharedString,
+    provider: Provider,
 }
 
 impl SearchableListItem for ModelItem {
@@ -65,6 +88,17 @@ impl SearchableListItem for ModelItem {
         self.label.clone()
     }
 
+    fn display_title(&self) -> Option<AnyElement> {
+        Some(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(provider_logo(self.provider))
+                .child(self.label.clone())
+                .into_any_element(),
+        )
+    }
+
     fn value(&self) -> &Self::Value {
         &self.id
     }
@@ -72,13 +106,33 @@ impl SearchableListItem for ModelItem {
 
 type ModelSelect = SelectState<SearchableVec<SearchableGroup<ModelItem>>>;
 
-/// At most this many rows before the editor scrolls.
-const MAX_ROWS: usize = 8;
+/// The input is this tall empty (`min-h-16`) and grows to this height (`max-h-48`)
+/// before it scrolls.
+const MIN_HEIGHT: Pixels = px(64.);
+const MAX_HEIGHT: Pixels = px(192.);
+
+/// Rows that fill `MAX_HEIGHT`; the last one may be clipped by the height cap.
+fn max_rows(line_height: Pixels) -> usize {
+    (MAX_HEIGHT / line_height).ceil() as usize
+}
 
 pub struct Composer {
     runner: Entity<Runner>,
     thread_id: ThreadId,
-    input: Entity<EditorState>,
+    provider_lock: Option<Provider>,
+    input: Entity<TextareaState>,
+    /// The input's own line height is smaller than the window's, so its row cap follows
+    /// the line height it measured.
+    input_max_rows: usize,
+    /// Stands in for `input` while a secret question is answered: tokens refuse masked
+    /// inputs, so the masked field is its own state.
+    secret_input: Option<Entity<InputState>>,
+    answering: Option<Answering>,
+    picker: Option<SkillPicker>,
+    /// The mention Escape closed the picker for, until the caret leaves it.
+    dismissed: Option<usize>,
+    /// Where the input was last painted; the picker opens above its top left.
+    field: Bounds<Pixels>,
     model_select: Entity<ModelSelect>,
     model: String,
     attachments: Vec<PendingAttachment>,
@@ -90,6 +144,7 @@ pub struct Composer {
     pasted: usize,
     running: bool,
     _subscriptions: Vec<Subscription>,
+    _secret_subscription: Option<Subscription>,
 }
 
 impl EventEmitter<ComposerEvent> for Composer {}
@@ -105,13 +160,12 @@ impl Composer {
         window: &mut Window,
         cx: &mut Context<Composer>,
     ) -> Composer {
-        let completions = Rc::new(SkillCompletions::new(runner.clone(), provider_lock));
+        let line_height = window.line_height();
         let input = cx.new(|cx| {
-            let mut state = EditorState::new(window, cx).placeholder("Type a message...");
-            // a message box has no gutter
-            state.set_line_number(false, window, cx);
+            let mut state = TextareaState::new(window, cx)
+                .placeholder("Type a message...")
+                .auto_grow(1, (MAX_HEIGHT / line_height).ceil() as usize);
             state.set_submit_on_enter(true, cx);
-            state.lsp_mut().completion_provider = Some(completions);
             state
         });
         let providers: Vec<(Provider, &str)> = PROVIDER_NAMES
@@ -135,6 +189,7 @@ impl Composer {
                         ModelItem {
                             id: model.id,
                             label: model.label.into(),
+                            provider,
                         }
                     }))
                 })
@@ -142,14 +197,16 @@ impl Composer {
         );
         let model_select = cx.new(|cx| SelectState::new(groups, selected, window, cx));
         let subscriptions = vec![
-            cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| {
-                match event {
+            cx.subscribe_in(
+                &input,
+                window,
+                |this, _, event: &InputEvent, window, cx| match event {
                     InputEvent::PressEnter { shift: false, .. } => this.submit(window, cx),
-                    // the editor grows with its lines
-                    InputEvent::Change => cx.notify(),
+                    InputEvent::PressEnter { shift: true, .. } => this.continue_list(window, cx),
+                    InputEvent::Change => this.refresh_picker(cx),
                     _ => {}
-                }
-            }),
+                },
+            ),
             cx.subscribe(
                 &model_select,
                 |this, _, event: &SelectEvent<SearchableVec<SearchableGroup<ModelItem>>>, cx| {
@@ -163,7 +220,14 @@ impl Composer {
         Composer {
             runner,
             thread_id,
+            provider_lock,
             input,
+            input_max_rows: max_rows(line_height),
+            secret_input: None,
+            answering: None,
+            picker: None,
+            dismissed: None,
+            field: Bounds::default(),
             model_select,
             model,
             attachments: Vec::new(),
@@ -172,7 +236,26 @@ impl Composer {
             pasted: 0,
             running: false,
             _subscriptions: subscriptions,
+            _secret_subscription: None,
         }
+    }
+
+    fn placeholder(&self) -> &'static str {
+        if self.answering.is_some() {
+            "Type your answer..."
+        } else if self.running {
+            "Queue a message..."
+        } else {
+            "Type a message..."
+        }
+    }
+
+    fn show_placeholder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let placeholder = self.placeholder();
+        self.input.update(cx, |input, cx| {
+            input.set_placeholder(placeholder, window, cx)
+        });
+        cx.notify();
     }
 
     pub fn set_running(&mut self, running: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -180,15 +263,47 @@ impl Composer {
             return;
         }
         self.running = running;
-        let placeholder = if running {
-            "Queue a message..."
-        } else {
-            "Type a message..."
-        };
-        self.input.update(cx, |input, cx| {
-            input.set_placeholder(placeholder, window, cx)
-        });
-        cx.notify();
+        self.show_placeholder(window, cx);
+    }
+
+    /// Switches the composer to answering the open question (`Some`) or back to sending
+    /// messages (`None`).
+    pub fn set_answering(
+        &mut self,
+        answering: Option<Answering>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.answering == answering {
+            return;
+        }
+        self.answering = answering;
+        match answering {
+            Some(Answering { secret: true }) => {
+                let secret = cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .masked(true)
+                        .placeholder("Type your answer...")
+                });
+                self._secret_subscription = Some(cx.subscribe_in(
+                    &secret,
+                    window,
+                    |this, _, event: &InputEvent, window, cx| {
+                        if let InputEvent::PressEnter { .. } = event {
+                            this.submit(window, cx)
+                        }
+                    },
+                ));
+                secret.update(cx, |input, cx| input.focus(window, cx));
+                self.secret_input = Some(secret);
+            }
+            _ => {
+                self.secret_input = None;
+                self._secret_subscription = None;
+            }
+        }
+        self.picker = None;
+        self.show_placeholder(window, cx);
     }
 
     pub fn model(&self) -> &str {
@@ -199,23 +314,115 @@ impl Composer {
         self.thread_id
     }
 
-    /// Puts a draft back after a failed send. The text comes back only into an empty
-    /// input, so a message typed while the send was in flight is kept.
+    /// Puts a draft back after a failed send, chips included. The text comes back only
+    /// into an empty input, so a message typed while the send was in flight is kept.
     pub fn restore(&mut self, draft: Draft, window: &mut Window, cx: &mut Context<Self>) {
         if self.input.read(cx).value().is_empty() {
-            self.input
-                .update(cx, |input, cx| input.set_value(draft.content, window, cx));
+            let skills = runner_skills(&self.runner, self.provider_lock, cx);
+            self.input.update(cx, |input, cx| {
+                input.set_value(skill_content(&draft.content, &skills), window, cx)
+            });
         }
         self.attachments.splice(0..0, draft.attachments);
         cx.notify();
     }
 
-    /// The editor's own id; `Editor` takes none of ours.
+    /// The input's own id; `Textarea` takes none of ours.
     pub fn input_element_id(&self) -> ElementId {
         ("input", self.input.entity_id()).into()
     }
 
+    /// Reopens or closes the skill picker for the mention under the caret.
+    fn refresh_picker(&mut self, cx: &mut Context<Self>) {
+        let (value, caret) = {
+            let input = self.input.read(cx);
+            (input.value(), input.cursor())
+        };
+        if self
+            .dismissed
+            .is_some_and(|start| mention_start(&value, caret) != Some(start))
+        {
+            self.dismissed = None;
+        }
+        let skills = runner_skills(&self.runner, self.provider_lock, cx);
+        let selected = self.picker.as_ref().map_or(0, |picker| picker.selected);
+        self.picker = picker_for(&value, caret, &skills, self.dismissed).map(|mut picker| {
+            picker.selected = selected.min(picker.items.len() - 1);
+            picker
+        });
+        cx.notify();
+    }
+
+    fn move_selection(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if let Some(picker) = self.picker.as_mut() {
+            let count = picker.items.len();
+            picker.selected = if forward {
+                (picker.selected + 1) % count
+            } else {
+                (picker.selected + count - 1) % count
+            };
+            cx.notify();
+        }
+    }
+
+    fn dismiss_picker(&mut self, cx: &mut Context<Self>) {
+        if let Some(picker) = self.picker.take() {
+            self.dismissed = Some(picker.start);
+            cx.notify();
+        }
+    }
+
+    /// Replaces the typed `$query` with the skill's chip and a space.
+    fn insert_skill(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(picker) = self.picker.take() else {
+            return;
+        };
+        let Some(skill) = picker.items.get(ix) else {
+            return;
+        };
+        let token = InlineToken::new(skill.name.clone(), format!("${}", skill.name));
+        self.input.update(cx, |input, cx| {
+            let caret = input.cursor();
+            if input
+                .replace_range_with_token(picker.start..caret, token, window, cx)
+                .is_ok()
+            {
+                input.insert(" ", window, cx);
+            }
+        });
+        cx.notify();
+    }
+
+    /// Shift+Enter has put a newline in already; inside a markdown list item it becomes
+    /// the next item, or clears an empty one.
+    fn continue_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (mut text, newline_end) = {
+            let input = self.input.read(cx);
+            (input.value().to_string(), input.cursor())
+        };
+        let newline = newline_end.saturating_sub(1);
+        if text.as_bytes().get(newline) != Some(&b'\n') {
+            return;
+        }
+        text.remove(newline);
+        let Some(edit) = continue_list(&text, newline) else {
+            return;
+        };
+        text.replace_range(edit.start..edit.end, &edit.text);
+        let caret = Rope::from(text.as_str()).offset_to_position(edit.start + edit.text.len());
+        let skills = runner_skills(&self.runner, self.provider_lock, cx);
+        self.input.update(cx, |input, cx| {
+            input.set_value(skill_content(&text, &skills), window, cx);
+            input.set_cursor_position(caret, window, cx);
+        });
+        self.refresh_picker(cx);
+    }
+
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(answering) = self.answering {
+            self.answer(answering, window, cx);
+            return;
+        }
         let content = self.input.read(cx).value().trim().to_string();
         // the daemon refuses a message without text, attachments or not
         if content.is_empty() {
@@ -246,31 +453,153 @@ impl Composer {
         });
         self.input
             .update(cx, |input, cx| input.set_value("", window, cx));
+        self.picker = None;
         cx.notify();
+    }
+
+    /// A secret answer goes out exactly as typed.
+    fn answer(&mut self, answering: Answering, window: &mut Window, cx: &mut Context<Self>) {
+        let text = match (&self.secret_input, answering.secret) {
+            (Some(secret), true) => secret.read(cx).value().to_string(),
+            _ => self.input.read(cx).value().trim().to_string(),
+        };
+        if text.is_empty() {
+            return;
+        }
+        cx.emit(ComposerEvent::Answer { text });
+        match &self.secret_input {
+            Some(secret) if answering.secret => {
+                secret.update(cx, |input, cx| input.set_value("", window, cx))
+            }
+            _ => self
+                .input
+                .update(cx, |input, cx| input.set_value("", window, cx)),
+        }
+        self.picker = None;
+        cx.notify();
+    }
+
+    fn skill_picker(
+        &self,
+        field: Bounds<Pixels>,
+        entity: &Entity<Composer>,
+        cx: &App,
+    ) -> Option<AnyElement> {
+        let picker = self.picker.as_ref()?;
+        let rows = picker.items.iter().enumerate().map(|(ix, skill)| {
+            let entity = entity.clone();
+            ListItem::new(SharedString::from(format!("skill-picker-{}", skill.name)))
+                .selected(ix == picker.selected)
+                .on_click(move |_, window, cx| {
+                    entity.update(cx, |composer, cx| composer.insert_skill(ix, window, cx))
+                })
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(Label::new(skill.name.clone()))
+                        .when_some(skill.description.clone(), |row, description| {
+                            row.child(
+                                Label::new(description).text_color(cx.theme().muted_foreground),
+                            )
+                        }),
+                )
+        });
+        Some(
+            deferred(
+                anchored()
+                    .anchor(Anchor::BottomLeft)
+                    .position(field.origin)
+                    .snap_to_window()
+                    .child(
+                        v_flex()
+                            .id("skill-picker")
+                            .occlude()
+                            .w(field.size.width)
+                            .popover_style(cx)
+                            // keeps focus in the input while a row is clicked
+                            .capture_any_mouse_down(|_, window, _| window.prevent_default())
+                            .children(rows),
+                    ),
+            )
+            .into_any_element(),
+        )
     }
 }
 
 impl Render for Composer {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let entity = cx.entity();
-        let input = self.input.read(cx);
-        let rows = input.text().lines_len().clamp(1, MAX_ROWS);
-        let empty = input.value().is_empty();
+        let measured = self.input.read(cx).line_height();
+        if let Some(rows) = measured
+            .map(max_rows)
+            .filter(|rows| *rows != self.input_max_rows)
+        {
+            self.input_max_rows = rows;
+            self.input
+                .update(cx, |input, cx| input.set_auto_grow(1, rows, cx));
+        }
+        let empty = self.input.read(cx).value().is_empty();
         let paste_target = entity.clone();
-        let editor = Editor::new(&self.input)
-            .h(window.line_height() * rows as f32)
+        let textarea = Textarea::new(&self.input)
+            .min_h(MIN_HEIGHT)
+            .max_h(MAX_HEIGHT)
             .on_paste(move |item, window, cx| {
                 paste_target.update(cx, |composer, cx| composer.paste(item, window, cx))
             });
-        let attach_target = entity.clone();
+        let field = match &self.secret_input {
+            Some(secret) => Input::new(secret).into_any_element(),
+            None => {
+                let measure = entity.clone();
+                div()
+                    .id("composer-field")
+                    .on_prepaint(move |bounds, _, cx| {
+                        measure.update(cx, |composer, _| composer.field = bounds)
+                    })
+                    .capture_action(cx.listener(|this, _: &MoveDown, _, cx| {
+                        if this.picker.is_some() {
+                            this.move_selection(true, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .capture_action(cx.listener(|this, _: &MoveUp, _, cx| {
+                        if this.picker.is_some() {
+                            this.move_selection(false, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .capture_action(cx.listener(|this, _: &Enter, window, cx| {
+                        if let Some(selected) = this.picker.as_ref().map(|p| p.selected) {
+                            this.insert_skill(selected, window, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
+                        if let Some(selected) = this.picker.as_ref().map(|p| p.selected) {
+                            this.insert_skill(selected, window, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .capture_action(cx.listener(|this, _: &Escape, _, cx| {
+                        if this.picker.is_some() {
+                            this.dismiss_picker(cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .child(textarea)
+                    .children(self.skill_picker(self.field, &entity, cx))
+                    .into_any_element()
+            }
+        };
+        let focus = self.input.read(cx).focus_handle(cx);
         let attach = Button::new("composer-attach")
             .ghost()
-            .icon(IconName::Paperclip)
+            .icon(IconName::Plus)
             .tooltip("Attach files")
-            .on_click(move |_, window, cx| {
-                attach_target.update(cx, |composer, cx| composer.pick_files(window, cx))
+            .dropdown_menu(move |menu, _, _| {
+                menu.menu("Add attachments", Box::new(AddAttachments))
+                    .action_context(focus.clone())
             });
-        let action = if self.running && empty {
+        let action = if self.running && empty && self.answering.is_none() {
             Button::new("composer-stop")
                 .icon(IconName::Square)
                 .tooltip("Stop replying")
@@ -283,11 +612,18 @@ impl Render for Composer {
                 .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))
         };
         v_flex()
+            .id("composer-drop")
             .gap_2()
+            .on_action(
+                cx.listener(|this, _: &AddAttachments, window, cx| this.pick_files(window, cx)),
+            )
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                this.add_files(paths.paths().to_vec(), window, cx)
+            }))
             .when(!self.attachments.is_empty(), |column| {
                 column.child(attachments::render(self, &entity))
             })
-            .child(editor)
+            .child(field)
             .child(
                 h_flex()
                     .justify_between()
@@ -312,7 +648,7 @@ impl Render for Composer {
 pub(crate) mod tests {
     use super::*;
     use gpui_kit::base::test_support::texts;
-    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
     use gpui_kit::{AnyWindowHandle, TestAppContext};
     use runner_client::test_support::{FakeConnector, FakeDaemon, connect, sample_value};
     use std::{cell::RefCell, rc::Rc};
@@ -373,9 +709,17 @@ pub(crate) mod tests {
         cx: &mut TestAppContext,
         provider_lock: Option<protocol::Provider>,
     ) -> Fixture {
+        open_composer_with(cx, provider_lock, sample_value("snapshot.json"))
+    }
+
+    pub(crate) fn open_composer_with(
+        cx: &mut TestAppContext,
+        provider_lock: Option<protocol::Provider>,
+        snapshot: serde_json::Value,
+    ) -> Fixture {
         let harness = open_view(
             cx,
-            sample_value("snapshot.json"),
+            snapshot,
             |_| {},
             |runner, window, cx| {
                 Composer::new(
@@ -525,5 +869,195 @@ pub(crate) mod tests {
         })
         .unwrap();
         assert!(matches!(fixture.events.borrow()[0], ComposerEvent::Stop));
+    }
+
+    fn type_text(fixture: &Fixture, cx: &mut TestAppContext, text: &str) {
+        cx.update_window(fixture.window, |_, window, cx| window.input(text, cx))
+            .unwrap();
+        cx.run_until_parked();
+    }
+
+    fn press(fixture: &Fixture, cx: &mut TestAppContext, key: &str) {
+        cx.update_window(fixture.window, |_, window, cx| window.press(key, cx))
+            .unwrap();
+        cx.run_until_parked();
+    }
+
+    fn focus_input(fixture: &Fixture, cx: &mut TestAppContext) {
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.click(fixture.input.clone(), cx)
+        })
+        .unwrap();
+    }
+
+    fn input_value(fixture: &Fixture, cx: &mut TestAppContext) -> String {
+        cx.run_until_parked();
+        fixture
+            .composer
+            .read_with(cx, |c, cx| c.input.read(cx).value().to_string())
+    }
+
+    #[gpui_kit::test]
+    fn shift_enter_continues_a_markdown_list(cx: &mut TestAppContext) {
+        let fixture = open_composer(cx, Some(protocol::Provider::Claude));
+        focus_input(&fixture, cx);
+        type_text(&fixture, cx, "- one");
+        press(&fixture, cx, "shift-enter");
+        assert_eq!(input_value(&fixture, cx), "- one\n- ");
+        press(&fixture, cx, "shift-enter");
+        assert_eq!(input_value(&fixture, cx), "- one\n");
+        assert!(fixture.events.borrow().is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn answering_switches_placeholder_and_emits_answer_keeping_attachments(
+        cx: &mut TestAppContext,
+    ) {
+        let fixture = open_composer(cx, Some(protocol::Provider::Claude));
+        let _dir = attach_notes(&fixture, cx);
+        cx.update_window(fixture.window, |_, window, cx| {
+            fixture.composer.update(cx, |c, cx| {
+                c.set_answering(Some(Answering { secret: false }), window, cx)
+            });
+            window.render_frame(cx);
+            assert_eq!(
+                window.find(fixture.input.clone()).placeholder(),
+                Some("Type your answer...")
+            );
+        })
+        .unwrap();
+        focus_input(&fixture, cx);
+        type_text(&fixture, cx, " Svelte ");
+        press(&fixture, cx, "enter");
+        assert!(
+            matches!(&fixture.events.borrow()[..], [ComposerEvent::Answer { text }] if text == "Svelte")
+        );
+        assert_eq!(input_value(&fixture, cx), "");
+        assert_eq!(
+            fixture.composer.read_with(cx, |c, _| c.attachment_count()),
+            1
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_secret_answer_uses_a_masked_input_and_is_not_trimmed(cx: &mut TestAppContext) {
+        let fixture = open_composer(cx, Some(protocol::Provider::Claude));
+        cx.update_window(fixture.window, |_, window, cx| {
+            fixture.composer.update(cx, |c, cx| {
+                c.set_answering(Some(Answering { secret: true }), window, cx)
+            });
+            window.render_frame(cx);
+            let secret = fixture
+                .composer
+                .read_with(cx, |c, _| c.secret_input.as_ref().map(|s| s.entity_id()));
+            let secret_id: ElementId = ("input", secret.unwrap()).into();
+            assert_eq!(window.find(secret_id).label(), Some("Type your answer..."));
+        })
+        .unwrap();
+        type_text(&fixture, cx, " sk-1 ");
+        press(&fixture, cx, "enter");
+        assert!(
+            matches!(&fixture.events.borrow()[..], [ComposerEvent::Answer { text }] if text == " sk-1 ")
+        );
+        cx.update_window(fixture.window, |_, window, cx| {
+            fixture
+                .composer
+                .update(cx, |c, cx| c.set_answering(None, window, cx));
+            window.render_frame(cx);
+            assert!(
+                fixture
+                    .composer
+                    .read_with(cx, |c, _| c.secret_input.is_none())
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn content_over_8000_characters_is_sent_and_the_failed_send_keeps_the_draft(
+        cx: &mut TestAppContext,
+    ) {
+        // the daemon enforces the cap and answers `Invalid`; the failed-send path restores
+        let fixture = open_composer(cx, Some(protocol::Provider::Claude));
+        focus_input(&fixture, cx);
+        let long = "a".repeat(8001);
+        // typed one key at a time this takes a minute
+        cx.update_window(fixture.window, |_, window, cx| {
+            fixture.composer.update(cx, |c, cx| {
+                c.input
+                    .update(cx, |input, cx| input.set_value(long.clone(), window, cx))
+            })
+        })
+        .unwrap();
+        press(&fixture, cx, "enter");
+        let Some(ComposerEvent::Submit { content, draft, .. }) =
+            fixture.events.borrow().first().cloned()
+        else {
+            panic!("the long message was submitted");
+        };
+        assert_eq!(content, long);
+        cx.update_window(fixture.window, |_, window, cx| {
+            fixture
+                .composer
+                .update(cx, |c, cx| c.restore(draft, window, cx))
+        })
+        .unwrap();
+        assert_eq!(input_value(&fixture, cx), long);
+    }
+
+    #[gpui_kit::test]
+    fn the_plus_menu_offers_add_attachments(cx: &mut TestAppContext) {
+        let fixture = open_composer(cx, Some(protocol::Provider::Claude));
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.click("composer-attach", cx)
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find_by_label("Add attachments").is_some());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn the_model_button_shows_the_provider_logo(cx: &mut TestAppContext) {
+        for provider in [protocol::Provider::Claude, protocol::Provider::Codex] {
+            let item = ModelItem {
+                id: "m",
+                label: "Model".into(),
+                provider,
+            };
+            assert!(item.display_title().is_some());
+            assert_eq!(item.title(), "Model");
+        }
+        let fixture = open_composer(cx, Some(protocol::Provider::Claude));
+        cx.run_until_parked();
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(window.try_find("composer-model").is_some());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn the_input_grows_from_64_to_192px(cx: &mut TestAppContext) {
+        let fixture = open_composer(cx, Some(protocol::Provider::Claude));
+        let height = |cx: &mut TestAppContext| {
+            cx.update_window(fixture.window, |_, window, cx| {
+                window.render_frame(cx);
+                window.render_frame(cx);
+                f32::from(window.find(fixture.input.clone()).bounds().size.height)
+            })
+            .unwrap()
+        };
+        assert_eq!(height(cx), 64.);
+        focus_input(&fixture, cx);
+        for _ in 0..20 {
+            type_text(&fixture, cx, "line");
+            press(&fixture, cx, "shift-enter");
+        }
+        assert_eq!(height(cx), 192.);
     }
 }

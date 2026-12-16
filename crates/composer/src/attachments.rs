@@ -11,8 +11,7 @@ use gpui_kit::{
 };
 use protocol::AttachmentId;
 use protocol::attachments::{
-    ATTACHMENT_TOO_LARGE, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS, TOO_MANY_ATTACHMENTS,
-    image_mime_for,
+    AttachmentFile, MAX_ATTACHMENTS, TOO_MANY_ATTACHMENTS, attachment_limit_error,
 };
 
 use crate::Composer;
@@ -22,17 +21,50 @@ pub(crate) struct PendingAttachment {
     /// Stable across removals, so a finished upload finds its chip.
     key: u64,
     name: String,
+    mime: String,
+    size_bytes: u64,
     pub(crate) status: AttachmentStatus,
     pub(crate) id: Option<AttachmentId>,
 }
 
+/// The MIME type the daemon and providers see, guessed from the file name.
+fn mime_for(name: &str) -> String {
+    mime_guess::from_path(name)
+        .first_or_octet_stream()
+        .essence_str()
+        .to_string()
+}
+
 impl Composer {
+    /// The first limit the staged attachments plus `incoming` break, if any.
+    fn limit_error(&self, incoming: &[(String, String, u64)]) -> Option<&'static str> {
+        let files: Vec<AttachmentFile<'_>> = self
+            .attachments
+            .iter()
+            .map(|attachment| AttachmentFile {
+                name: &attachment.name,
+                mime: &attachment.mime,
+                size_bytes: attachment.size_bytes,
+            })
+            .chain(
+                incoming
+                    .iter()
+                    .map(|(name, mime, size_bytes)| AttachmentFile {
+                        name,
+                        mime,
+                        size_bytes: *size_bytes,
+                    }),
+            )
+            .collect();
+        attachment_limit_error(&files)
+    }
+
     pub fn attachment_count(&self) -> usize {
         self.attachments.len()
     }
 
-    /// Refuses the whole batch over the 10-file limit and each file over 20 MiB, then
-    /// uploads the rest.
+    /// Refuses the whole batch when it breaks a harness limit (`attachment_limit_error`),
+    /// otherwise uploads it.
     pub fn add_files(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
         if self.attachments.len() + self.reserved + paths.len() > MAX_ATTACHMENTS {
             window.push_notification(Notification::error(TOO_MANY_ATTACHMENTS), cx);
@@ -53,22 +85,31 @@ impl Composer {
             let files = sizes.await;
             this.update_in(cx, |this, window, cx| {
                 this.reserved -= batch;
+                let mut staged = Vec::new();
                 for (path, size) in files {
                     match size {
-                        Ok(size) if size > MAX_ATTACHMENT_BYTES => {
-                            window.push_notification(Notification::error(ATTACHMENT_TOO_LARGE), cx)
-                        }
-                        Ok(_) => {
+                        Ok(size) => {
                             let name = path.file_name().map_or_else(String::new, |name| {
                                 name.to_string_lossy().into_owned()
                             });
-                            let bytes = cx.background_spawn(async move { std::fs::read(&path) });
-                            this.upload(name, bytes, window, cx);
+                            staged.push((path, name, size));
                         }
                         Err(error) => {
                             window.push_notification(Notification::error(error.to_string()), cx)
                         }
                     }
+                }
+                let incoming: Vec<(String, String, u64)> = staged
+                    .iter()
+                    .map(|(_, name, size)| (name.clone(), mime_for(name), *size))
+                    .collect();
+                if let Some(error) = this.limit_error(&incoming) {
+                    window.push_notification(Notification::error(error), cx);
+                    return;
+                }
+                for ((path, ..), (name, mime, size)) in staged.into_iter().zip(incoming) {
+                    let bytes = cx.background_spawn(async move { std::fs::read(&path) });
+                    this.upload(name, mime, size, bytes, window, cx);
                 }
             })
             .ok();
@@ -118,15 +159,19 @@ impl Composer {
                     consumed = true;
                 }
                 ClipboardEntry::Image(image) => {
+                    let name = format!("pasted-{}.{}", self.pasted + 1, image.format.extension());
+                    let mime = mime_for(&name);
+                    let size = image.bytes.len() as u64;
                     if self.attachments.len() + self.reserved >= MAX_ATTACHMENTS {
                         window.push_notification(Notification::error(TOO_MANY_ATTACHMENTS), cx);
-                    } else if image.bytes.len() as u64 > MAX_ATTACHMENT_BYTES {
-                        window.push_notification(Notification::error(ATTACHMENT_TOO_LARGE), cx);
+                    } else if let Some(error) =
+                        self.limit_error(&[(name.clone(), mime.clone(), size)])
+                    {
+                        window.push_notification(Notification::error(error), cx);
                     } else {
                         self.pasted += 1;
-                        let name = format!("pasted-{}.{}", self.pasted, image.format.extension());
                         let bytes = Task::ready(Ok(image.bytes.clone()));
-                        self.upload(name, bytes, window, cx);
+                        self.upload(name, mime, size, bytes, window, cx);
                     }
                     consumed = true;
                 }
@@ -139,6 +184,8 @@ impl Composer {
     fn upload(
         &mut self,
         name: String,
+        mime: String,
+        size_bytes: u64,
         bytes: Task<std::io::Result<Vec<u8>>>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -148,13 +195,12 @@ impl Composer {
         self.attachments.push(PendingAttachment {
             key,
             name: name.clone(),
+            mime: mime.clone(),
+            size_bytes,
             status: AttachmentStatus::Uploading,
             id: None,
         });
         cx.notify();
-        let mime = image_mime_for(&name)
-            .unwrap_or("application/octet-stream")
-            .to_string();
         cx.spawn_in(window, async move |this, cx| {
             let result = match bytes.await {
                 Ok(bytes) => {
@@ -270,6 +316,92 @@ mod tests {
         );
     }
 
+    fn upload_content_type(
+        fixture: &crate::tests::Fixture,
+        cx: &mut TestAppContext,
+        name: &str,
+    ) -> Option<String> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(name);
+        std::fs::write(&path, b"x").unwrap();
+        let attachment = runner_client::test_support::sample_value("change-attachment.json")["row"]
+            ["row"]
+            .clone();
+        let thread = fixture.composer.read_with(cx, |c, _| c.thread_id());
+        fixture.daemon.respond(
+            &format!("POST /api/attachments?thread_id={}&name={name}", thread.0),
+            201,
+            attachment,
+        );
+        cx.update_window(fixture.window, |_, window, cx| {
+            fixture
+                .composer
+                .update(cx, |c, cx| c.add_files(vec![path.clone()], window, cx))
+        })
+        .unwrap();
+        cx.run_until_parked();
+        fixture
+            .daemon
+            .content_types()
+            .into_iter()
+            .find(|r| r.0.contains(&format!("name={name}")))
+            .and_then(|r| r.1)
+    }
+
+    #[gpui_kit::test]
+    fn uploads_carry_the_guessed_mime_type(cx: &mut TestAppContext) {
+        let fixture = open_composer(cx, Some(protocol::Provider::Claude));
+        assert_eq!(
+            upload_content_type(&fixture, cx, "notes.md").as_deref(),
+            Some("text/markdown")
+        );
+        assert_eq!(
+            upload_content_type(&fixture, cx, "README").as_deref(),
+            Some("application/octet-stream")
+        );
+    }
+
+    #[gpui_kit::test]
+    fn an_oversized_image_and_a_long_name_are_refused(cx: &mut TestAppContext) {
+        let fixture = open_composer(cx, Some(protocol::Provider::Claude));
+        let dir = tempfile::tempdir().unwrap();
+        let shot = dir.path().join("shot.png");
+        std::fs::File::create(&shot)
+            .unwrap()
+            .set_len(3_932_161)
+            .unwrap();
+        cx.update_window(fixture.window, |_, window, cx| {
+            fixture
+                .composer
+                .update(cx, |c, cx| c.add_files(vec![shot.clone()], window, cx))
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(fixture.window, |_, window, cx| {
+            assert_eq!(window.notifications(cx).len(), 1);
+        })
+        .unwrap();
+        // a 256-character name can't exist on disk (names stop at 255 bytes), so the name
+        // limit is checked where `add_files` and `paste` ask it
+        fixture.composer.read_with(cx, |c, _| {
+            let name = |length: usize| "a".repeat(length - 4) + ".txt";
+            let check = |length: usize| c.limit_error(&[(name(length), "text/plain".into(), 1)]);
+            assert_eq!(check(256), Some(protocol::attachments::NAME_TOO_LONG));
+            assert_eq!(check(255), None);
+        });
+        fixture
+            .composer
+            .read_with(cx, |c, _| assert_eq!(c.attachment_count(), 0));
+        assert!(
+            !fixture
+                .daemon
+                .requests()
+                .iter()
+                .any(|r| r.0.starts_with("POST /api/attachments")),
+            "nothing is uploaded"
+        );
+    }
+
     #[gpui_kit::test]
     fn two_quick_batches_cannot_pass_the_limit_together(cx: &mut TestAppContext) {
         let fixture = open_composer(cx, Some(protocol::Provider::Claude));
@@ -326,12 +458,14 @@ mod tests {
         .unwrap();
         cx.run_until_parked();
         let thread = fixture.composer.read_with(cx, |c, _| c.thread_id());
-        let uploads: Vec<(String, Option<String>)> = fixture
+        // the two uploads run side by side, so their arrival order is not fixed
+        let mut uploads: Vec<(String, Option<String>)> = fixture
             .daemon
             .content_types()
             .into_iter()
             .filter(|r| r.0.starts_with("POST /api/attachments"))
             .collect();
+        uploads.sort();
         assert_eq!(
             uploads,
             ["pasted-1.png", "pasted-2.png"].map(|name| (

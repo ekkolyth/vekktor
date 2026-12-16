@@ -5,7 +5,7 @@ use gpui_kit::component::attachment::{
 };
 use gpui_kit::component::bubble::{Bubble, BubbleContent, BubbleVariant};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{InputEvent, RopeExt as _, Textarea, TextareaState};
+use gpui_kit::component::input::{InputEvent, Position, RopeExt as _, Textarea, TextareaState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::message::MessageAlignment;
 use gpui_kit::component::notification::Notification;
@@ -15,7 +15,6 @@ use gpui_kit::{
     KeyDownEvent, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
     Styled as _, Subscription, Window, div, prelude::FluentBuilder as _, rems,
 };
-use lsp_types::Position;
 use protocol::{Provider, QueuedMessage, QueuedMessageId, ThreadId, TurnStatus};
 use runner_client::commands::{
     CancelEditQueued, RemoveQueued, SendQueuedNow, StartEditQueued, SteerQueued, UpdateQueuedCmd,

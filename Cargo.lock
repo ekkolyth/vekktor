@@ -1552,7 +1552,7 @@ version = "0.1.1"
 dependencies = [
  "futures",
  "gpui-kit",
- "lsp-types",
+ "mime_guess",
  "protocol",
  "runner_client",
  "serde_json",

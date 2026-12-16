@@ -270,6 +270,8 @@ impl ThreadView {
                     })
                     .detach();
             }
+            // answers go out through the question card, not the composer yet
+            ComposerEvent::Answer { .. } => {}
             ComposerEvent::Stop => send(&self.runner, Interrupt::new(self.thread_id), window, cx),
         }
     }

@@ -13,7 +13,7 @@ doctest = false
 
 [dependencies]
 gpui-kit.workspace = true
-lsp-types.workspace = true
+mime_guess.workspace = true
 protocol.workspace = true
 runner_client.workspace = true
 
