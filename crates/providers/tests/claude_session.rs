@@ -619,7 +619,7 @@ async fn ask_turn(
 
 fn one_answer() -> AskReply {
     AskReply::Answered(vec![protocol::QuestionAnswer {
-        question_id: "Which framework?".into(),
+        question_id: "0".into(),
         values: vec!["React".into()],
     }])
 }
@@ -650,7 +650,7 @@ async fn an_answered_question_goes_back_as_updated_input() {
     );
     let seen = handler.seen.lock().unwrap();
     assert_eq!(seen[0].tool_use_id, "toolu_q");
-    assert_eq!(seen[0].questions[0].id, "Which framework?");
+    assert_eq!(seen[0].questions[0].id, "0");
 }
 
 #[tokio::test]
