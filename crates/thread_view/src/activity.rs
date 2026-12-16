@@ -1,6 +1,6 @@
 //! Rules for how a reply's tool steps are labelled and summarised.
 
-use jiff::{SignedDuration, Timestamp};
+use jiff::SignedDuration;
 use protocol::{Message, ToolEvent, ToolStatus, TurnStatus};
 
 use crate::file_link::{directory_of, find_file_link};
@@ -108,36 +108,18 @@ pub(crate) fn format_duration(duration: SignedDuration) -> String {
     }
 }
 
-/// From the earliest step start to the latest step completion (a step without one ends at its
-/// start), or to `running_until` while that is set.
-fn span(events: &[&ToolEvent], running_until: Option<Timestamp>) -> (SignedDuration, usize) {
+/// From the earliest step start to the latest step completion; a step without one ends at its
+/// start, so a step still marked running in a reply that has ended adds nothing.
+pub(crate) fn finished_summary(events: &[&ToolEvent]) -> (SignedDuration, usize) {
     let Some(first_start) = events.iter().map(|event| event.started_at).min() else {
         return (SignedDuration::ZERO, 0);
     };
-    let last_end = running_until.unwrap_or_else(|| {
-        events
-            .iter()
-            .map(|event| event.completed_at.unwrap_or(event.started_at))
-            .max()
-            .unwrap_or(first_start)
-    });
-    (last_end.duration_since(first_start), events.len())
-}
-
-/// The time a live reply's steps have taken so far and their count. Only the tests measure a
-/// live reply; the transcript shows no timer for one.
-#[cfg(test)]
-pub(crate) fn activity_summary(events: &[&ToolEvent], now: Timestamp) -> (SignedDuration, usize) {
-    let running = events
+    let last_end = events
         .iter()
-        .any(|event| event.status == ToolStatus::Running);
-    span(events, running.then_some(now))
-}
-
-/// The same measure for a reply that has ended, where a step still marked running will never
-/// complete.
-pub(crate) fn finished_summary(events: &[&ToolEvent]) -> (SignedDuration, usize) {
-    span(events, None)
+        .map(|event| event.completed_at.unwrap_or(event.started_at))
+        .max()
+        .unwrap_or(first_start);
+    (last_end.duration_since(first_start), events.len())
 }
 
 pub(crate) fn finished_activity_line(
@@ -168,6 +150,8 @@ pub(crate) fn is_waiting_on_first_token(message: &Message, step_count: usize) ->
 
 #[cfg(test)]
 mod tests {
+    use jiff::Timestamp;
+
     use super::*;
     use runner_client::test_support::sample;
 
@@ -301,10 +285,8 @@ mod tests {
     #[test]
     fn the_summary_runs_from_the_first_start_to_the_last_completion() {
         let (a, b) = (event(1, Some(5)), event(2, Some(9)));
-        assert_eq!(activity_summary(&[&a, &b], at(100)), (seconds(8), 2));
-        let (a, b) = (event(1, Some(5)), event(2, None));
-        assert_eq!(activity_summary(&[&a, &b], at(12)), (seconds(11), 2));
-        assert_eq!(activity_summary(&[], at(12)), (SignedDuration::ZERO, 0));
+        assert_eq!(finished_summary(&[&a, &b]), (seconds(8), 2));
+        assert_eq!(finished_summary(&[]), (SignedDuration::ZERO, 0));
     }
 
     #[test]

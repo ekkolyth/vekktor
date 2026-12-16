@@ -141,7 +141,6 @@ pub(crate) struct Activity<'a> {
     pub steps: Vec<&'a ToolEvent>,
     /// The reasoning disclosure's key suffix is the message id; `None` for a subagent.
     pub reasoning: Option<Reasoning>,
-    /// The reply or subagent is still running.
     pub live: bool,
     pub failed: Option<&'static str>,
 }
@@ -160,7 +159,10 @@ fn reasoning_disclosure(
 ) -> AnyElement {
     let open = live || view.expanded.contains(&reasoning.key);
     let content = match &reasoning.text {
-        Some(state) => TextView::new(state).selectable(true).into_any_element(),
+        Some(state) => TextView::new(state)
+            .selectable(true)
+            .image_source(view.image_source())
+            .into_any_element(),
         None => div().into_any_element(),
     };
     Collapsible::new()
@@ -292,6 +294,7 @@ fn message(entity: &Entity<ThreadView>, ix: usize, message_id: MessageId, cx: &A
             let body = view.bodies.get(&message.id).map(|state| {
                 TextView::new(state)
                     .selectable(true)
+                    .image_source(view.image_source())
                     .stream_fade(message.streaming)
                     .on_link_click(move |href, _, window, cx| match find_file_link(href) {
                         Some(link) => {

@@ -4,6 +4,7 @@ mod details_row;
 mod file_link;
 mod file_viewer;
 mod link_preview;
+mod markdown_images;
 mod message_row;
 mod question_card;
 mod question_rows;
@@ -12,7 +13,7 @@ mod subagent_card;
 mod tool_step;
 mod usage_limit_card;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use composer::{ChecklistPanel, Composer, ComposerEvent, QueuePanel};
 use gpui_kit::base::TestSupportExt as _;
@@ -23,9 +24,9 @@ use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerStat
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{WindowExt as _, v_flex};
 use gpui_kit::{
-    App, AppContext as _, ClickEvent, Context, DismissEvent, ElementId, Entity,
-    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, Styled as _,
-    Subscription, Window, div, prelude::FluentBuilder as _, px,
+    App, AppContext as _, ClickEvent, Context, DismissEvent, ElementId, Entity, ImageSource,
+    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, SharedUri,
+    Styled as _, Subscription, Window, div, prelude::FluentBuilder as _, px,
 };
 use protocol::{AttachmentId, MessageId, QuestionId, Role, SecretId, ThreadAction, ThreadId};
 use runner_client::commands::{Interrupt, SendMessage, UpdateThreadCmd};
@@ -36,12 +37,12 @@ use crate::attachment_preview::Preview;
 use crate::file_link::{FileLink, link_inline_file_paths};
 use crate::file_viewer::FileViewer;
 use crate::link_preview::{HostCheck, LinkPreview, resolves_public};
+use crate::markdown_images::MarkdownImages;
 use crate::question_card::QuestionDraft;
 use crate::question_rows::{RowKey, merge_rows};
 
 pub fn init(_: &mut App) {}
 
-/// Width of the column every stacked element sits in.
 const COLUMN_MAX_WIDTH: Pixels = px(768.);
 
 /// One slot of the thread's centered column.
@@ -74,7 +75,11 @@ pub struct ThreadView {
     link_previews: HashMap<String, LinkPreview>,
     /// Finished replies already searched for links.
     link_scanned: HashSet<MessageId>,
+    /// Links waiting for one of the `MAX_PREVIEW_FETCHES` fetch slots.
+    queued_previews: VecDeque<String>,
+    loading_previews: usize,
     host_check: HostCheck,
+    markdown_images: MarkdownImages,
     /// The thread's `last_message_at` when it was last marked read, so each new reply is marked
     /// once while the thread stays open.
     marked_read_at: Option<protocol::Timestamp>,
@@ -131,7 +136,10 @@ impl ThreadView {
             previews: HashMap::new(),
             link_previews: HashMap::new(),
             link_scanned: HashSet::new(),
+            queued_previews: VecDeque::new(),
+            loading_previews: 0,
             host_check: resolves_public,
+            markdown_images: MarkdownImages::default(),
             marked_read_at: None,
             older_armed: true,
             checklist,
@@ -143,6 +151,13 @@ impl ThreadView {
         };
         view.refresh(window, cx);
         view
+    }
+
+    /// Resolves the images of Markdown shown in this view, fetching only from public hosts.
+    pub(crate) fn image_source(
+        &self,
+    ) -> impl Fn(&SharedUri) -> ImageSource + Send + Sync + 'static {
+        self.markdown_images.resolver(self.host_check)
     }
 
     pub fn thread_id(&self) -> ThreadId {
@@ -365,10 +380,8 @@ impl ThreadView {
             return;
         };
         if let Some(body) = self.bodies.get(&message.id) {
-            {
-                let text = link_inline_file_paths(&message.content);
-                body.update(cx, |state, cx| state.set_text(&text, cx));
-            }
+            let text = link_inline_file_paths(&message.content);
+            body.update(cx, |state, cx| state.set_text(&text, cx));
         }
         if let (Some(thinking), Some(text)) = (self.thinking.get(&message.id), &message.thinking) {
             thinking.update(cx, |state, cx| state.set_text(text, cx));
@@ -501,7 +514,10 @@ impl ThreadView {
     ) {
         let runner = self.runner.clone();
         let thread = self.thread_id;
-        let viewer = cx.new(|cx| FileViewer::new(runner, thread, link, window, cx));
+        let images = self.markdown_images.clone();
+        let host_check = self.host_check;
+        let viewer =
+            cx.new(|cx| FileViewer::new(runner, thread, link, images, host_check, window, cx));
         self._file_viewer_dismiss = Some(cx.subscribe(&viewer, |this, _, _: &DismissEvent, cx| {
             this.file_viewer = None;
             this._file_viewer_dismiss = None;
@@ -667,16 +683,19 @@ pub(crate) mod tests {
         pub window: AnyWindowHandle,
         pub thread: ThreadId,
         pub stream: futures::channel::mpsc::UnboundedSender<String>,
+        _client_dir: tempfile::TempDir,
     }
 
-    /// The checklist panel reads the runner list's closed state, so the list must exist.
-    fn init_runner_list(cx: &mut App) {
-        let client_file = tempfile::tempdir().unwrap().keep().join("client.json");
+    /// The checklist panel reads the runner list's closed state, so the list must exist. The
+    /// returned folder holds its file and goes away with the caller's binding.
+    fn init_runner_list(cx: &mut App) -> tempfile::TempDir {
+        let client_dir = tempfile::tempdir().unwrap();
         runner_client::runner_list::RunnerList::init(
-            client_file,
+            client_dir.path().join("client.json"),
             Arc::new(|_| FakeConnector::never()),
             cx,
         );
+        client_dir
     }
 
     pub(crate) fn open_thread(cx: &mut TestAppContext) -> Fixture {
@@ -705,11 +724,11 @@ pub(crate) mod tests {
         open_questions: serde_json::Value,
         script: impl FnOnce(&FakeDaemon),
     ) -> Fixture {
-        cx.update(|cx| {
+        let client_dir = cx.update(|cx| {
             gpui_kit::init(cx);
             thread_list::init(cx);
             crate::init(cx);
-            init_runner_list(cx);
+            init_runner_list(cx)
         });
         let frozen: protocol::MessagePage = sample("message-page.json");
         let thread = frozen.messages[0].thread_id;
@@ -745,6 +764,7 @@ pub(crate) mod tests {
             window,
             thread,
             stream,
+            _client_dir: client_dir,
         }
     }
 
@@ -1236,6 +1256,43 @@ pub(crate) mod tests {
         .unwrap();
     }
 
+    #[gpui_kit::test]
+    fn a_reply_step_does_not_hide_the_subagents_last_tool(cx: &mut TestAppContext) {
+        let fixture = open_thread(cx);
+        let reply = page_reply();
+        let mut task: protocol::Task = row("change-task.json");
+        task.id = protocol::TaskId::new();
+        task.message_id = reply.id;
+        task.parent_task_id = None;
+        task.status = protocol::TaskStatus::Completed;
+        task.subagent_type = Some("explorer".into());
+        task.last_tool = Some("Grep".into());
+        let mut reply_step: protocol::ToolEvent = row("change-tool-event.json");
+        reply_step.id = protocol::ToolEventId::new();
+        reply_step.message_id = reply.id;
+        reply_step.task_id = None;
+        reply_step.name = "Grep".into();
+        push(&fixture, 90_211, protocol::Entity::Task(task.clone()), cx);
+        push(
+            &fixture,
+            90_212,
+            protocol::Entity::ToolEvent(reply_step),
+            cx,
+        );
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(SharedString::from(format!("subagent-{}", task.id.0)), cx);
+            window.render_frame(cx);
+            let text = painted(window);
+            assert!(
+                text.iter()
+                    .any(|t| t.contains("explorer") && t.contains("Grep")),
+                "{text:?}"
+            );
+        })
+        .unwrap();
+    }
+
     fn fixture_worktree() -> protocol::Worktree {
         sample::<protocol::Snapshot>("snapshot.json").worktrees[0].clone()
     }
@@ -1396,11 +1453,11 @@ pub(crate) mod tests {
 
     #[gpui_kit::test]
     fn opening_while_reconnecting_loads_page_one_once_connected(cx: &mut TestAppContext) {
-        cx.update(|cx| {
+        let _client_dir = cx.update(|cx| {
             gpui_kit::init(cx);
             thread_list::init(cx);
             crate::init(cx);
-            init_runner_list(cx);
+            init_runner_list(cx)
         });
         let page: protocol::MessagePage = sample("message-page.json");
         let thread = page.messages[0].thread_id;
@@ -1564,11 +1621,19 @@ pub(crate) mod tests {
         let secret = fixture_secret();
         let fixture = open_with_secret_routes(cx, &secret);
         fill_and_save(&fixture, &secret, cx);
-        assert!(
-            painted_now(fixture.window, cx)
-                .iter()
-                .any(|t| t == "Waiting for the runner")
-        );
+        let waiting = format!("secret-waiting-{}", secret.id.0);
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find(waiting.clone()).label(),
+                Some("Waiting for the runner")
+            );
+            assert!(
+                !is_painted(window, "Waiting for the runner"),
+                "the spinner carries the words as its label only"
+            );
+        })
+        .unwrap();
         cx.update_window(fixture.window, |_, window, _| {
             let save = window.find(format!("secret-save-{}", secret.id.0));
             assert_eq!(save.disabled(), Some(true));
@@ -1581,10 +1646,10 @@ pub(crate) mod tests {
         saved.status = protocol::SecretStatus::Saved;
         push(&fixture, 90_341, protocol::Entity::Secret(saved), cx);
         let text = painted_now(fixture.window, cx);
-        assert!(
-            !text.iter().any(|t| t == "Waiting for the runner"),
-            "{text:?}"
-        );
+        cx.update_window(fixture.window, |_, window, _| {
+            assert!(window.try_find(waiting.clone()).is_none());
+        })
+        .unwrap();
         assert!(!text.contains(&secret.label), "{text:?}");
     }
 
@@ -1599,12 +1664,13 @@ pub(crate) mod tests {
             );
         });
         fill_and_save(&fixture, &secret, cx);
-        assert!(
-            !painted_now(fixture.window, cx)
-                .iter()
-                .any(|t| t == "Waiting for the runner")
-        );
+        painted_now(fixture.window, cx);
         cx.update_window(fixture.window, |_, window, cx| {
+            assert!(
+                window
+                    .try_find(format!("secret-waiting-{}", secret.id.0))
+                    .is_none()
+            );
             assert_eq!(window.notifications(cx).len(), 1);
         })
         .unwrap();
@@ -2268,6 +2334,13 @@ pub(crate) mod tests {
         .unwrap();
     }
 
+    fn viewer_line(fixture: &Fixture, cx: &mut TestAppContext) -> Option<u32> {
+        cx.update(|cx| {
+            let viewer = fixture.view.read(cx).file_viewer.clone()?;
+            viewer.read(cx).target_line()
+        })
+    }
+
     fn has_viewer(fixture: &Fixture, cx: &mut TestAppContext) -> bool {
         cx.update(|cx| fixture.view.read(cx).file_viewer.is_some())
     }
@@ -2311,7 +2384,7 @@ pub(crate) mod tests {
         let fixture = open_thread(cx);
         push_reply(
             &fixture,
-            "[the spec](docs/a.md#L3)\n\n`src/b.rs:9`\n\n[the site](https://example.com)",
+            "[the spec](docs/a.md#L3)\n\n`src/b.rs:9`\n\n[the site](https://example.com)\n\nhttps://example.com/bare",
             cx,
         );
         cx.update_window(fixture.window, |_, window, cx| {
@@ -2320,12 +2393,19 @@ pub(crate) mod tests {
         .unwrap();
         assert!(!has_viewer(&fixture, cx));
         assert_eq!(cx.opened_url().as_deref(), Some("https://example.com"));
+        cx.update_window(fixture.window, |_, window, cx| {
+            click_painted(window, "https://example.com/bare", cx);
+        })
+        .unwrap();
+        assert!(!has_viewer(&fixture, cx));
+        assert_eq!(cx.opened_url().as_deref(), Some("https://example.com/bare"));
 
         cx.update_window(fixture.window, |_, window, cx| {
             click_painted(window, "the spec", cx);
         })
         .unwrap();
         assert!(has_viewer(&fixture, cx));
+        assert_eq!(viewer_line(&fixture, cx), Some(3));
         cx.run_until_parked();
         assert_eq!(file_requests(&fixture), [file_key(&fixture, "docs/a.md")]);
 
@@ -2338,12 +2418,17 @@ pub(crate) mod tests {
             file_requests(&fixture).last(),
             Some(&file_key(&fixture, "src/b.rs"))
         );
+        assert_eq!(viewer_line(&fixture, cx), Some(9));
     }
 
     #[gpui_kit::test]
     fn viewer_states_follow_the_read(cx: &mut TestAppContext) {
         let fixture = open_thread(cx);
-        let error = |code: &str| json!({ "code": code, "message": "x" });
+        let error = |code: &str| {
+            let mut error = sample_value("command-error.json");
+            error["code"] = json!(code);
+            error
+        };
         fixture.daemon.respond(
             &file_key(&fixture, "src/main.rs"),
             200,
@@ -2416,6 +2501,34 @@ pub(crate) mod tests {
         open_file(&fixture, "src/main.rs", None, cx);
         cx.run_until_parked();
         assert_eq!(offline_count(cx), before + 1);
+    }
+
+    #[gpui_kit::test]
+    fn the_truncation_note_stays_inside_the_viewer(cx: &mut TestAppContext) {
+        let fixture = open_thread(cx);
+        let content: String = (1..=300)
+            .map(|n| format!("let line_{n} = {n};\n"))
+            .collect();
+        fixture.daemon.respond(
+            &file_key(&fixture, "src/long.rs"),
+            200,
+            file_sample("src/long.rs", &content, true),
+        );
+        open_file(&fixture, "src/long.rs", None, cx);
+        cx.run_until_parked();
+        render_and_settle(&fixture, cx);
+        cx.update_window(fixture.window, |_, window, _| {
+            let viewer = window.try_find("file-viewer").expect("viewer").bounds();
+            let note = window
+                .try_find("file-viewer-truncated")
+                .expect("the note")
+                .bounds();
+            assert!(
+                note.top() >= viewer.top() && note.bottom() <= viewer.bottom(),
+                "{note:?} is not inside {viewer:?}"
+            );
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]
@@ -3014,7 +3127,182 @@ pub(crate) mod tests {
                     "{link}"
                 );
             }
+            assert!(window.notifications(cx).is_empty());
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_preview_redirect_to_a_private_host_is_never_requested(cx: &mut TestAppContext) {
+        let requested = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = requested.clone();
+        let client = http_client::FakeHttpClient::create(move |request| {
+            log.lock().unwrap().push(request.uri().to_string());
+            async move {
+                Ok(http_client::Response::builder()
+                    .status(302)
+                    .header("location", "http://127.0.0.1/admin")
+                    .body(http_client::AsyncBody::empty())
+                    .unwrap())
+            }
+        });
+        cx.update(|cx| cx.set_http_client(client));
+        let fixture = open_thread(cx);
+        fixture.view.update(cx, |view, _| {
+            view.host_check = |url| url.host_str() != Some("127.0.0.1")
+        });
+        push_reply(&fixture, "https://a.com/page", cx);
+        cx.run_until_parked();
+        assert_eq!(*requested.lock().unwrap(), ["https://a.com/page"]);
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window
+                    .try_find(SharedString::from("link-preview-https://a.com/page"))
+                    .is_none()
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn at_most_four_link_previews_load_at_a_time(cx: &mut TestAppContext) {
+        let requested = serve_links(cx, Vec::new());
+        let fixture = open_thread(cx);
+        fixture
+            .view
+            .update(cx, |view, _| view.host_check = |_| true);
+        let links: Vec<String> = (0..10).map(|n| format!("https://a{n}.com/")).collect();
+        push_reply(&fixture, &links.join(" "), cx);
+        cx.run_until_parked();
+        assert_eq!(requested.lock().unwrap().len(), 4);
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(6));
+        cx.run_until_parked();
+        assert_eq!(requested.lock().unwrap().len(), 8);
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(6));
+        cx.run_until_parked();
+        assert_eq!(requested.lock().unwrap().len(), 10);
+    }
+
+    fn render_and_settle(fixture: &Fixture, cx: &mut TestAppContext) {
+        for _ in 0..2 {
+            cx.update_window(fixture.window, |_, window, cx| window.render_frame(cx))
+                .unwrap();
+            cx.run_until_parked();
+        }
+    }
+
+    #[gpui_kit::test]
+    fn reply_images_on_private_hosts_are_not_fetched(cx: &mut TestAppContext) {
+        let requested = serve_links(cx, Vec::new());
+        let fixture = open_thread(cx);
+        push_reply(
+            &fixture,
+            "![a](http://169.254.169.254/latest/) ![b](http://192.168.1.1/x.png) ![c](http://127.0.0.1:9/y.png)",
+            cx,
+        );
+        render_and_settle(&fixture, cx);
+        assert!(
+            requested.lock().unwrap().is_empty(),
+            "{:?}",
+            requested.lock().unwrap()
+        );
+    }
+
+    #[gpui_kit::test]
+    fn reply_images_on_public_hosts_load(cx: &mut TestAppContext) {
+        let requested = serve_links(
+            cx,
+            vec![("https://a.com/i.png", 200, "image/png", TINY_PNG.to_vec())],
+        );
+        let fixture = open_thread(cx);
+        fixture
+            .view
+            .update(cx, |view, _| view.host_check = |_| true);
+        push_reply(&fixture, "![a](https://a.com/i.png)", cx);
+        render_and_settle(&fixture, cx);
+        assert!(
+            requested
+                .lock()
+                .unwrap()
+                .contains(&"https://a.com/i.png".to_string())
+        );
+        let outcome = fixture.view.read_with(cx, |view, _| {
+            view.markdown_images.outcome("https://a.com/i.png")
+        });
+        assert_eq!(outcome, "ready");
+    }
+
+    #[gpui_kit::test]
+    fn reply_images_do_not_follow_a_redirect_to_a_private_host(cx: &mut TestAppContext) {
+        let requested = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = requested.clone();
+        let client = http_client::FakeHttpClient::create(move |request| {
+            log.lock().unwrap().push(request.uri().to_string());
+            async move {
+                Ok(http_client::Response::builder()
+                    .status(302)
+                    .header("location", "http://127.0.0.1/secret.png")
+                    .body(http_client::AsyncBody::empty())
+                    .unwrap())
+            }
+        });
+        cx.update(|cx| cx.set_http_client(client));
+        let fixture = open_thread(cx);
+        fixture.view.update(cx, |view, _| {
+            view.host_check = |url| url.host_str() != Some("127.0.0.1")
+        });
+        push_reply(&fixture, "![a](https://a.com/i.png)", cx);
+        render_and_settle(&fixture, cx);
+        let requested = requested.lock().unwrap();
+        assert!(
+            requested.iter().all(|url| url == "https://a.com/i.png"),
+            "{requested:?}"
+        );
+        let outcome = fixture.view.read_with(cx, |view, _| {
+            view.markdown_images.outcome("https://a.com/i.png")
+        });
+        assert_eq!(outcome, "failed");
+    }
+
+    #[gpui_kit::test]
+    fn question_card_images_on_private_hosts_are_not_fetched(cx: &mut TestAppContext) {
+        let requested = serve_links(cx, Vec::new());
+        let mut question = two_step_question();
+        question["questions"][0]["question"] = json!("![a](http://169.254.169.254/q.png)");
+        question["questions"][0]["options"][0]["preview"] = json!("![b](http://192.168.1.1/p.png)");
+        let fixture = open_thread_with_questions(
+            cx,
+            sample_value("message-page.json"),
+            json!([question]),
+            |_| {},
+        );
+        render_and_settle(&fixture, cx);
+        assert!(
+            requested.lock().unwrap().is_empty(),
+            "{:?}",
+            requested.lock().unwrap()
+        );
+    }
+
+    #[gpui_kit::test]
+    fn markdown_file_images_on_private_hosts_are_not_fetched(cx: &mut TestAppContext) {
+        let requested = serve_links(cx, Vec::new());
+        let fixture = open_thread(cx);
+        fixture.daemon.respond(
+            &file_key(&fixture, "notes.md"),
+            200,
+            file_sample("notes.md", "![x](http://169.254.169.254/latest/)", false),
+        );
+        open_file(&fixture, "notes.md", None, cx);
+        cx.run_until_parked();
+        render_and_settle(&fixture, cx);
+        assert!(
+            requested.lock().unwrap().is_empty(),
+            "{:?}",
+            requested.lock().unwrap()
+        );
     }
 }

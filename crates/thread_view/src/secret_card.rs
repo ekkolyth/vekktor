@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use gpui_kit::base::TestTextExt as _;
+use gpui_kit::base::{TestSupportExt as _, TestTextExt as _};
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::form::Field;
@@ -11,8 +11,9 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Disableable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, App, Context, Entity, IntoElement as _, ParentElement as _, SharedString,
-    Styled as _, Window, prelude::FluentBuilder as _,
+    AnyElement, App, Context, Entity, InteractiveElement as _, IntoElement as _,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
+    prelude::FluentBuilder as _,
 };
 use protocol::{Secret, SecretId};
 use runner_client::ConnectionState;
@@ -79,11 +80,11 @@ pub(crate) fn render(
         )
         .when(saving, |footer| {
             footer.child(
-                h_flex()
-                    .gap_1()
-                    .items_center()
-                    .child(Spinner::new())
-                    .child(Label::new("Waiting for the runner")),
+                div()
+                    .id(SharedString::from(format!("secret-waiting-{}", id.0)))
+                    .aria_label("Waiting for the runner")
+                    .test_support()
+                    .child(Spinner::new()),
             )
         })
         .when_some(host.zip(secret.url.clone()), |footer, (host, url)| {

@@ -21,7 +21,7 @@ use protocol::Role;
 
 use crate::ThreadView;
 use crate::attachment_preview::image_format;
-use crate::file_link::open_external_link;
+use crate::file_link::{Segment, open_external_link, segments};
 
 /// How long one request, page or image, may take.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
@@ -29,6 +29,9 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 const BODY_LIMIT: u64 = 512 * 1024;
 /// Redirects followed per fetch, each one checked like the first address.
 const MAX_REDIRECTS: usize = 3;
+/// Link previews loading at once; a thread full of links waits its turn instead of tying up the
+/// background threads on blocking DNS lookups.
+const MAX_PREVIEW_FETCHES: usize = 4;
 
 /// Answers whether a URL may be fetched; `ThreadView` holds one so tests can stand in for DNS.
 pub(crate) type HostCheck = fn(&Url) -> bool;
@@ -51,56 +54,14 @@ pub(crate) enum LinkPreview {
     None,
 }
 
-/// The backtick spans of `line` replaced by spaces.
-fn without_code_spans(line: &str) -> String {
-    let mut output = String::with_capacity(line.len());
-    let mut rest = line;
-    while let Some(open) = rest.find('`') {
-        let run = rest[open..].chars().take_while(|c| *c == '`').count();
-        let after = &rest[open + run..];
-        let mut search = 0;
-        let close = loop {
-            let Some(found) = after[search..].find('`') else {
-                break None;
-            };
-            let start = search + found;
-            let length = after[start..].chars().take_while(|c| *c == '`').count();
-            if length == run {
-                break Some(start + length);
-            }
-            search = start + length;
-        };
-        match close {
-            Some(end) => {
-                output.push_str(&rest[..open]);
-                output.push(' ');
-                rest = &after[end..];
-            }
-            None => {
-                output.push_str(&rest[..open + run]);
-                rest = after;
-            }
-        }
-    }
-    output.push_str(rest);
-    output
-}
-
 /// The distinct `http` and `https` links of a reply in reading order, leaving out fenced
 /// blocks and inline code.
 pub(crate) fn collect_links(content: &str) -> Vec<String> {
     let mut links: Vec<String> = Vec::new();
-    let mut fenced = false;
-    for line in content.lines() {
-        if line.trim_start().starts_with("```") {
-            fenced = !fenced;
+    for segment in segments(content) {
+        let Segment::Prose(mut rest) = segment else {
             continue;
-        }
-        if fenced {
-            continue;
-        }
-        let line = without_code_spans(line);
-        let mut rest = line.as_str();
+        };
         while let Some(start) = ["http://", "https://"]
             .iter()
             .filter_map(|scheme| rest.find(scheme))
@@ -421,22 +382,29 @@ async fn load_preview(
     else {
         return LinkPreview::None;
     };
-    let Some((content_type, bytes)) =
-        fetch_within_timeout(&http, &executor, host_check, image_url).await
-    else {
+    let Some(image) = load_image(&http, &executor, host_check, image_url).await else {
         return LinkPreview::None;
     };
+    LinkPreview::Ready {
+        meta,
+        image: Arc::new(image),
+    }
+}
+
+/// The image at `url` when it is a PNG, JPEG, GIF or WebP answered under the same host checks as
+/// a page fetch.
+pub(crate) async fn load_image(
+    http: &Arc<dyn HttpClient>,
+    executor: &BackgroundExecutor,
+    host_check: HostCheck,
+    url: Url,
+) -> Option<Image> {
+    let (content_type, bytes) = fetch_within_timeout(http, executor, host_check, url).await?;
     let format = content_type
         .as_deref()
         .and_then(|value| value.split(';').next())
-        .and_then(|value| image_format(value.trim()));
-    match format {
-        Some(format) => LinkPreview::Ready {
-            meta,
-            image: Arc::new(Image::from_bytes(format, bytes)),
-        },
-        None => LinkPreview::None,
-    }
+        .and_then(|value| image_format(value.trim()))?;
+    Some(Image::from_bytes(format, bytes))
 }
 
 impl ThreadView {
@@ -466,6 +434,17 @@ impl ThreadView {
         for link in wanted {
             self.link_previews
                 .insert(link.clone(), LinkPreview::Loading);
+            self.queued_previews.push_back(link);
+        }
+        self.start_queued_previews(cx);
+    }
+
+    fn start_queued_previews(&mut self, cx: &mut Context<Self>) {
+        while self.loading_previews < MAX_PREVIEW_FETCHES {
+            let Some(link) = self.queued_previews.pop_front() else {
+                return;
+            };
+            self.loading_previews += 1;
             let http = cx.http_client();
             let executor = cx.background_executor().clone();
             let host_check = self.host_check;
@@ -473,11 +452,13 @@ impl ThreadView {
             cx.spawn(async move |this, cx| {
                 let preview = task.await;
                 this.update(cx, |this, cx| {
+                    this.loading_previews -= 1;
                     let ready = matches!(preview, LinkPreview::Ready { .. });
                     this.link_previews.insert(link.clone(), preview);
                     if ready {
                         this.remeasure_messages_with_link(&link, cx);
                     }
+                    this.start_queued_previews(cx);
                     cx.notify();
                 })
                 .ok();
@@ -572,6 +553,14 @@ mod tests {
     fn collects_distinct_links_outside_code() {
         let content = "[a](https://a.com) **https://b.com** and https://a.com,\n`https://c.com`\n```\nhttps://d.com\n```";
         assert_eq!(collect_links(content), ["https://a.com", "https://b.com"]);
+    }
+
+    #[test]
+    fn links_inside_tilde_fences_and_longer_backtick_runs_are_code() {
+        let content =
+            "~~~\nhttps://a.com/x\n~~~\n`a``https://b.com/y``b` and ``c`https://c.com/z`d``";
+        assert!(collect_links(content).is_empty());
+        assert_eq!(collect_links("``a`` https://d.com/w"), ["https://d.com/w"]);
     }
 
     #[test]

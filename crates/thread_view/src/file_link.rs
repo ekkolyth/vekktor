@@ -123,10 +123,25 @@ pub(crate) fn viewed_file_link_path(resolved: &str, open_path: &str) -> String {
     }
 }
 
-/// Rewrites each inline code span (outside fenced blocks) that holds a file path into a link
-/// to that path, since a `TextView` has no click hook for inline code.
-pub(crate) fn link_inline_file_paths(markdown: &str) -> String {
-    let mut output = String::with_capacity(markdown.len());
+/// One piece of Markdown text, in reading order; the pieces of a document join back into it.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Segment<'a> {
+    /// Text outside code, ending at a code span or the end of its line.
+    Prose(&'a str),
+    /// A fence line, or a line inside a fenced block, with its newline.
+    Fence(&'a str),
+    /// An inline code span: the text between its `ticks` backticks, and the whole span.
+    Code {
+        ticks: usize,
+        text: &'a str,
+        full: &'a str,
+    },
+}
+
+/// Splits `markdown` at fenced blocks (``` or ~~~) and inline code spans. A span closes on the
+/// next backtick run of exactly the length of the one that opened it; spans do not cross lines.
+pub(crate) fn segments(markdown: &str) -> Vec<Segment<'_>> {
+    let mut segments = Vec::new();
     let mut fence: Option<&str> = None;
     for line in markdown.split_inclusive('\n') {
         let trimmed = line.trim_start();
@@ -139,38 +154,95 @@ pub(crate) fn link_inline_file_paths(markdown: &str) -> String {
             _ => {}
         }
         if fence.is_some() || marker.is_some() {
-            output.push_str(line);
+            segments.push(Segment::Fence(line));
         } else {
-            link_line_spans(line, &mut output);
+            push_line_segments(line, &mut segments);
+        }
+    }
+    segments
+}
+
+fn push_line_segments<'a>(line: &'a str, segments: &mut Vec<Segment<'a>>) {
+    let mut prose_start = 0;
+    let mut at = 0;
+    while let Some(found) = line[at..].find('`') {
+        let open = at + found;
+        let ticks = backtick_run(&line[open..]);
+        let after_open = open + ticks;
+        match closing_run(&line[after_open..], ticks) {
+            Some(close) => {
+                let close = after_open + close;
+                if prose_start < open {
+                    segments.push(Segment::Prose(&line[prose_start..open]));
+                }
+                segments.push(Segment::Code {
+                    ticks,
+                    text: &line[after_open..close],
+                    full: &line[open..close + ticks],
+                });
+                at = close + ticks;
+                prose_start = at;
+            }
+            None => at = after_open,
+        }
+    }
+    if prose_start < line.len() {
+        segments.push(Segment::Prose(&line[prose_start..]));
+    }
+}
+
+fn backtick_run(text: &str) -> usize {
+    text.chars().take_while(|c| *c == '`').count()
+}
+
+/// The index of the first backtick run in `text` that is exactly `ticks` long.
+fn closing_run(text: &str, ticks: usize) -> Option<usize> {
+    let mut at = 0;
+    while let Some(found) = text[at..].find('`') {
+        let start = at + found;
+        let length = backtick_run(&text[start..]);
+        if length == ticks {
+            return Some(start);
+        }
+        at = start + length;
+    }
+    None
+}
+
+/// Rewrites each inline code span (outside fenced blocks and link text) that holds a file path
+/// into a link to that path, since a `TextView` has no click hook for inline code.
+pub(crate) fn link_inline_file_paths(markdown: &str) -> String {
+    let mut output = String::with_capacity(markdown.len());
+    // `[` still open on the current line, so a span there is already inside link text.
+    let mut open_brackets = 0usize;
+    for segment in segments(markdown) {
+        match segment {
+            Segment::Fence(text) => output.push_str(text),
+            Segment::Prose(text) => {
+                output.push_str(text);
+                for character in text.chars() {
+                    match character {
+                        '[' => open_brackets += 1,
+                        ']' => open_brackets = open_brackets.saturating_sub(1),
+                        '\n' => open_brackets = 0,
+                        _ => {}
+                    }
+                }
+            }
+            Segment::Code { ticks, text, full } => {
+                let linkable = ticks == 1
+                    && open_brackets == 0
+                    && !text.contains(['(', ')', '<', '>', '[', ']'])
+                    && find_file_link(text).is_some();
+                if linkable {
+                    output.push_str(&format!("[`{text}`]({text})"));
+                } else {
+                    output.push_str(full);
+                }
+            }
         }
     }
     output
-}
-
-fn link_line_spans(line: &str, output: &mut String) {
-    let mut rest = line;
-    while let Some(open) = rest.find('`') {
-        let run = rest[open..].chars().take_while(|c| *c == '`').count();
-        let after_open = open + run;
-        let ticks = "`".repeat(run);
-        let Some(close) = rest[after_open..].find(&ticks).map(|ix| ix + after_open) else {
-            break;
-        };
-        let code = &rest[after_open..close];
-        let span_end = close + run;
-        let linkable = run == 1
-            && !rest[..open].ends_with('[')
-            && !code.contains(['(', ')', '<', '>', '[', ']'])
-            && find_file_link(code).is_some();
-        output.push_str(&rest[..open]);
-        if linkable {
-            output.push_str(&format!("[`{code}`]({code})"));
-        } else {
-            output.push_str(&rest[open..span_end]);
-        }
-        rest = &rest[span_end..];
-    }
-    output.push_str(rest);
 }
 
 /// Opens web and mail links in the system's handler; any other scheme is ignored.
@@ -246,6 +318,18 @@ mod tests {
         assert_eq!(
             link_inline_file_paths(markdown),
             "Edit [`src/b.rs:9`](src/b.rs:9) and `git status`, not ``a.rs``.\n```\n`src/c.rs`\n```\nSee [`d.md`](d.md) and [`e.md`](e.md) too"
+        );
+    }
+
+    #[test]
+    fn code_inside_link_text_is_not_linked_again() {
+        assert_eq!(
+            link_inline_file_paths("[see `a.rs`](https://x.dev) and `b.rs`"),
+            "[see `a.rs`](https://x.dev) and [`b.rs`](b.rs)"
+        );
+        assert_eq!(
+            link_inline_file_paths("`a``b` `c.rs`\n~~~\n`d.rs`\n~~~\n`e.rs`"),
+            "`a``b` [`c.rs`](c.rs)\n~~~\n`d.rs`\n~~~\n[`e.rs`](e.rs)"
         );
     }
 

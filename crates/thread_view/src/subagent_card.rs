@@ -75,7 +75,7 @@ pub(crate) fn render(
             let last_tool = task
                 .last_tool
                 .as_deref()
-                .filter(|tool| !events.iter().any(|event| event.name == *tool));
+                .filter(|tool| !steps.iter().any(|event| event.name == *tool));
             let details = [
                 Some(
                     last_active

@@ -48,7 +48,8 @@ pub(crate) fn render(entity: &Entity<ThreadView>, key: RowKey, cx: &App) -> AnyE
                             SharedString::from(format!("question-asked-{}", id.0)),
                             asked_content(question),
                         )
-                        .selectable(true),
+                        .selectable(true)
+                        .image_source(view.image_source()),
                     ),
                 );
             if let Some(thread) = store.thread(view.thread_id) {

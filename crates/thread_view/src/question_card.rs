@@ -124,6 +124,7 @@ fn shown_step(draft: &QuestionDraft, questions: &[AskedQuestion]) -> usize {
 /// An option's label, description and preview. Labels and Tags paint plain strings, which
 /// UI tests can't read, so the label is also recorded for them.
 fn option_content(
+    view: &ThreadView,
     question_id: QuestionId,
     step: usize,
     option: &QuestionOption,
@@ -144,13 +145,16 @@ fn option_content(
                 .border_l_1()
                 .border_color(cx.theme().border)
                 .pl_3()
-                .child(TextView::markdown(
-                    SharedString::from(format!(
-                        "question-preview-{}-{step}-{}",
-                        question_id.0, option.label
-                    )),
-                    preview.clone(),
-                ))
+                .child(
+                    TextView::markdown(
+                        SharedString::from(format!(
+                            "question-preview-{}-{step}-{}",
+                            question_id.0, option.label
+                        )),
+                        preview.clone(),
+                    )
+                    .image_source(view.image_source()),
+                )
                 .into_any_element(),
         );
     }
@@ -216,7 +220,7 @@ pub(crate) fn render(
             let label = label.clone();
             pick_view.update(cx, |view, cx| view.pick_option(&label, window, cx))
         };
-        let content = option_content(id, step, option, cx);
+        let content = option_content(view, id, step, option, cx);
         if multi {
             Checkbox::new(option_id)
                 .label(option.label.clone())
@@ -248,7 +252,8 @@ pub(crate) fn render(
                         SharedString::from(format!("question-text-{}-{step}", id.0)),
                         current.question.clone(),
                     )
-                    .selectable(true),
+                    .selectable(true)
+                    .image_source(view.image_source()),
                 )
                 .child(v_flex().gap_3().children(options))
                 .when(multi, |card| {

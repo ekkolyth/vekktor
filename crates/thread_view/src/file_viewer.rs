@@ -22,6 +22,8 @@ use crate::file_link::{
     FileLink, directory_of, extension_of, find_file_link, open_external_link,
     resolve_relative_link, viewed_file_link_path,
 };
+use crate::link_preview::HostCheck;
+use crate::markdown_images::MarkdownImages;
 
 enum Body {
     Markdown(Entity<TextViewState>),
@@ -44,6 +46,8 @@ pub(crate) struct FileViewer {
     /// once it has laid out its text.
     reveal_pending: bool,
     line: Option<u32>,
+    images: MarkdownImages,
+    host_check: HostCheck,
     _read: Task<()>,
 }
 
@@ -60,6 +64,8 @@ impl FileViewer {
         runner: Entity<Runner>,
         thread_id: ThreadId,
         link: FileLink,
+        images: MarkdownImages,
+        host_check: HostCheck,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -71,6 +77,8 @@ impl FileViewer {
             contents: Contents::Loading,
             reveal_pending: false,
             line: None,
+            images,
+            host_check,
             _read: Task::ready(()),
         };
         viewer.load(link, window, cx);
@@ -134,7 +142,7 @@ impl FileViewer {
         let text = SharedString::from(content.to_string());
         let editor = cx.new(|cx| {
             EditorState::new(window, cx)
-                .language(extension)
+                .language(highlight_language(&extension))
                 .default_value(text)
         });
         if let Some(line) = self.line {
@@ -143,6 +151,11 @@ impl FileViewer {
             self.reveal_pending = true;
         }
         Body::Code(editor)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn target_line(&self) -> Option<u32> {
+        self.line
     }
 
     /// The selected text and the editor's vertical scroll offset, for code files.
@@ -272,29 +285,34 @@ impl Render for FileViewer {
             } => {
                 let path = self.path.clone();
                 body.overflow_y_scroll()
-                    .child(TextView::new(state).selectable(true).on_link_click(
-                        move |href, _, window, cx| {
-                            let resolved = resolve_relative_link(href, directory_of(&path));
-                            let target = viewed_file_link_path(&resolved, &path);
-                            match find_file_link(&target) {
-                                Some(link) => {
-                                    viewer.update(cx, |viewer, cx| viewer.load(link, window, cx))
+                    .child(
+                        TextView::new(state)
+                            .selectable(true)
+                            .image_source(self.images.resolver(self.host_check))
+                            .on_link_click(move |href, _, window, cx| {
+                                let resolved = resolve_relative_link(href, directory_of(&path));
+                                let target = viewed_file_link_path(&resolved, &path);
+                                match find_file_link(&target) {
+                                    Some(link) => viewer
+                                        .update(cx, |viewer, cx| viewer.load(link, window, cx)),
+                                    None => open_external_link(href, cx),
                                 }
-                                None => open_external_link(href, cx),
-                            }
-                        },
-                    ))
+                            }),
+                    )
                     .when(*truncated, |body| body.child(truncated_note(muted)))
             }
             Contents::Ready {
                 body: Body::Code(editor),
                 truncated,
             } => body
+                .flex()
+                .flex_col()
                 .child(
                     Editor::new(editor)
                         .readonly(true)
                         .bordered(false)
-                        .h(gpui_kit::relative(1.)),
+                        .flex_1()
+                        .min_h_0(),
                 )
                 .when(*truncated, |body| body.child(truncated_note(muted))),
         };
@@ -315,13 +333,32 @@ impl Render for FileViewer {
     }
 }
 
-fn truncated_note(muted: gpui_kit::Hsla) -> Label {
-    Label::new("Showing the first 256 KB.").text_color(muted)
+/// The grammar name for a file extension; the highlighter has no alias for these three.
+fn highlight_language(extension: &str) -> String {
+    match extension {
+        "jsx" | "mjs" | "cjs" => "javascript".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn truncated_note(muted: gpui_kit::Hsla) -> impl IntoElement {
+    div()
+        .id("file-viewer-truncated")
+        .test_support()
+        .child(Label::new("Showing the first 256 KB.").text_color(muted))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::line_range;
+    use super::{highlight_language, line_range};
+
+    #[test]
+    fn script_extensions_without_a_grammar_name_use_javascript() {
+        for extension in ["jsx", "mjs", "cjs"] {
+            assert_eq!(highlight_language(extension), "javascript", "{extension}");
+        }
+        assert_eq!(highlight_language("rs"), "rs");
+    }
 
     #[test]
     fn line_ranges_cover_one_line_without_its_newline() {

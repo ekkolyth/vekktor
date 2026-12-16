@@ -1,3 +1,4 @@
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -98,7 +99,9 @@ impl ThreadView {
         window
             .spawn(cx, async move |cx| {
                 let written = match request.await {
-                    Ok(bytes) => std::fs::write(&path, bytes).map_err(|error| error.to_string()),
+                    Ok(bytes) => {
+                        write_private_copy(&path, &bytes).map_err(|error| error.to_string())
+                    }
                     Err(error) => Err(error.user_message()),
                 };
                 cx.update(|window, cx| match written {
@@ -151,6 +154,20 @@ impl ThreadView {
     }
 }
 
+/// Writes `bytes` to a new file only this user can read. A file or link already at `path` is
+/// removed first rather than written through, since `/tmp` is shared.
+fn write_private_copy(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    let mut file = platform::private_file()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    file.write_all(bytes)
+}
+
 /// The attachment's name without any folders, so it cannot point outside the folder it is
 /// written to.
 fn safe_file_name(name: &str) -> String {
@@ -167,4 +184,30 @@ fn download_directory() -> PathBuf {
     };
     let downloads = home.join("Downloads");
     if downloads.is_dir() { downloads } else { home }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    use super::write_private_copy;
+
+    #[test]
+    fn the_viewer_copy_is_private_and_never_written_through_a_planted_link() {
+        let folder = tempfile::tempdir().unwrap();
+        let copy = folder.path().join("vekktor-image.png");
+        let victim = folder.path().join("victim");
+        std::fs::write(&victim, "keep").unwrap();
+        symlink(&victim, &copy).unwrap();
+
+        write_private_copy(&copy, b"image").unwrap();
+
+        assert_eq!(std::fs::read(&copy).unwrap(), b"image");
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+        let mode = std::fs::metadata(&copy).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+
+        write_private_copy(&copy, b"second").unwrap();
+        assert_eq!(std::fs::read(&copy).unwrap(), b"second");
+    }
 }
