@@ -16,12 +16,13 @@ use gpui_kit::{
 };
 use protocol::attachments::is_image;
 use protocol::skill_mention::match_mentions;
-use protocol::{Attachment, Role, Task, ToolEvent};
+use protocol::{Attachment, MessageId, Role, Task, ToolEvent};
 
 use crate::activity::{
     failed_turn_label, finished_activity_line, finished_summary, is_waiting_on_first_token,
 };
 use crate::file_link::{find_file_link, open_external_link};
+use crate::question_rows::{self, RowKey};
 use crate::{ThreadView, subagent_card, toggle_listener, tool_step, usage_limit_card};
 
 /// A user message's text, a piece at a time: plain text and the `$skill` mentions between.
@@ -60,7 +61,7 @@ fn user_lines<'a>(content: &'a str, names: &[&str]) -> Vec<Vec<Piece<'a>>> {
         .collect()
 }
 
-fn user_text(id: impl std::fmt::Display, content: &str, names: &[&str]) -> AnyElement {
+pub(crate) fn user_text(id: impl std::fmt::Display, content: &str, names: &[&str]) -> AnyElement {
     v_flex()
         .children(
             user_lines(content, names)
@@ -226,13 +227,26 @@ pub(crate) fn activity(
 }
 
 pub(crate) fn render(entity: &Entity<ThreadView>, ix: usize, cx: &App) -> AnyElement {
+    match entity.read(cx).rows.get(ix) {
+        Some(RowKey::Message(id)) => message(entity, ix, *id, cx),
+        Some(key) => question_rows::render(entity, *key, cx),
+        None => div().into_any_element(),
+    }
+}
+
+fn message(entity: &Entity<ThreadView>, ix: usize, message_id: MessageId, cx: &App) -> AnyElement {
     let view = entity.read(cx);
     let store = view.store(cx);
     let store = store.read(cx);
     let Some(transcript) = store.transcript(view.thread_id) else {
         return div().into_any_element();
     };
-    let Some(message) = transcript.messages.get(ix) else {
+    let Some(message) = transcript
+        .messages
+        .binary_search_by_key(&message_id, |message| message.id)
+        .ok()
+        .map(|found| &transcript.messages[found])
+    else {
         return div().into_any_element();
     };
     let thread = store.thread(view.thread_id);

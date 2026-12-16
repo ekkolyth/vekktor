@@ -1,5 +1,17 @@
+use composer::provider_logo::provider_logo;
+use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::component::bubble::{Bubble, BubbleVariant};
+use gpui_kit::component::message::{Message as MessageRow, MessageAlignment, MessageContent};
+use gpui_kit::component::text::TextView;
+use gpui_kit::{
+    AnyElement, App, Entity, InteractiveElement as _, IntoElement as _, ParentElement as _,
+    SharedString, div,
+};
 use jiff::Timestamp;
 use protocol::{AskedQuestion, Message, MessageId, Question, QuestionId, QuestionStatus};
+
+use crate::ThreadView;
+use crate::message_row::user_text;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RowKey {
@@ -10,6 +22,66 @@ pub(crate) enum RowKey {
 
 pub(crate) const SECRET_MASK: &str = "••••••";
 pub(crate) const NO_ANSWER: &str = "No answer";
+
+pub(crate) fn render(entity: &Entity<ThreadView>, key: RowKey, cx: &App) -> AnyElement {
+    let view = entity.read(cx);
+    let store = view.store(cx);
+    let store = store.read(cx);
+    let (RowKey::Asked(id) | RowKey::Answer(id)) = key else {
+        return div().into_any_element();
+    };
+    let Some(question) = store
+        .settled_questions(view.thread_id)
+        .into_iter()
+        .find(|question| question.id == id)
+    else {
+        return div().into_any_element();
+    };
+    match key {
+        RowKey::Asked(_) => {
+            let mut row = MessageRow::new()
+                .id(SharedString::from(format!("question-{}-asked", id.0)))
+                .alignment(MessageAlignment::Start)
+                .content(
+                    MessageContent::new().child(
+                        TextView::markdown(
+                            SharedString::from(format!("question-asked-{}", id.0)),
+                            asked_content(question),
+                        )
+                        .selectable(true),
+                    ),
+                );
+            if let Some(thread) = store.thread(view.thread_id) {
+                row = row.avatar(
+                    div()
+                        .id(SharedString::from(format!(
+                            "provider-logo-question-{}",
+                            id.0
+                        )))
+                        .test_support()
+                        .child(provider_logo(thread.provider)),
+                );
+            }
+            row.into_any_element()
+        }
+        _ => MessageRow::new()
+            .id(SharedString::from(format!("question-{}-answer", id.0)))
+            .alignment(MessageAlignment::End)
+            .content(
+                MessageContent::new().bubble(
+                    Bubble::new()
+                        .alignment(MessageAlignment::End)
+                        .with_variant(BubbleVariant::Muted)
+                        .child(user_text(
+                            format!("question-{}", id.0),
+                            &answer_content(question),
+                            &[],
+                        )),
+                ),
+            )
+            .into_any_element(),
+    }
+}
 
 /// The agent's side of the transcript row: each question with its options and previews.
 pub(crate) fn asked_content(question: &Question) -> String {

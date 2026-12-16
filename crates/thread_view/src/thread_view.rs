@@ -27,7 +27,7 @@ use gpui_kit::{
     InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, Styled as _,
     Subscription, Window, div, prelude::FluentBuilder as _, px,
 };
-use protocol::{AttachmentId, MessageId, Role, SecretId, ThreadAction, ThreadId};
+use protocol::{AttachmentId, MessageId, QuestionId, Role, SecretId, ThreadAction, ThreadId};
 use runner_client::commands::{Interrupt, SendMessage, UpdateThreadCmd};
 use runner_client::{ConnectionState, Runner, RunnerStore, StoreEvent, Transcript, send};
 use thread_list::status::{ThreadStatus, is_working, pending_input, thread_status};
@@ -36,6 +36,8 @@ use crate::attachment_preview::Preview;
 use crate::file_link::{FileLink, link_inline_file_paths};
 use crate::file_viewer::FileViewer;
 use crate::link_preview::{HostCheck, LinkPreview, resolves_public};
+use crate::question_card::QuestionDraft;
+use crate::question_rows::{RowKey, merge_rows};
 
 pub fn init(_: &mut App) {}
 
@@ -56,8 +58,9 @@ pub struct ThreadView {
     runner: Entity<Runner>,
     thread_id: ThreadId,
     scroller: Entity<MessageScrollerState>,
-    /// The message ids the scroller holds rows for, in row order.
-    rows: Vec<MessageId>,
+    /// What the scroller holds rows for, in row order.
+    rows: Vec<RowKey>,
+    question_draft: Option<(QuestionId, QuestionDraft)>,
     bodies: HashMap<MessageId, Entity<TextViewState>>,
     thinking: HashMap<MessageId, Entity<TextViewState>>,
     /// Tool step, thinking and subagent keys the user opened.
@@ -118,6 +121,7 @@ impl ThreadView {
             thread_id,
             scroller,
             rows: Vec::new(),
+            question_draft: None,
             bodies: HashMap::new(),
             thinking: HashMap::new(),
             expanded: HashSet::new(),
@@ -170,9 +174,15 @@ impl ThreadView {
             StoreEvent::EntryUpdated { thread, ix } if thread == self.thread_id => {
                 self.refresh(window, cx);
                 self.update_texts(ix, cx);
-                self.scroller.update(cx, |scroller, cx| {
-                    scroller.remeasure_items(ix..ix + 1, cx);
-                });
+                let message = self
+                    .store(cx)
+                    .read(cx)
+                    .transcript(self.thread_id)
+                    .and_then(|transcript| transcript.messages.get(ix))
+                    .map(|message| message.id);
+                if let Some(message) = message {
+                    self.remeasure_message(message, cx);
+                }
             }
             // a resumed stream sends no thread change, so a view opened offline loads page one here
             StoreEvent::ConnectionChanged => {
@@ -201,6 +211,7 @@ impl ThreadView {
         self.ensure_secret_inputs(window, cx);
         self.maybe_mark_read(window, cx);
         self.sync_composer(window, cx);
+        self.sync_question(window, cx);
         cx.notify();
     }
 
@@ -270,8 +281,7 @@ impl ThreadView {
                     })
                     .detach();
             }
-            // answers go out through the question card, not the composer yet
-            ComposerEvent::Answer { .. } => {}
+            ComposerEvent::Answer { text } => self.answer_question_text(text, window, cx),
             ComposerEvent::Stop => send(&self.runner, Interrupt::new(self.thread_id), window, cx),
         }
     }
@@ -279,16 +289,16 @@ impl ThreadView {
     /// Keeps the scroller's rows in step with the transcript with one splice over the
     /// changed middle, so rows prepended by an older page keep the reader's place.
     fn sync_rows(&mut self, cx: &mut Context<Self>) {
-        let ids: Vec<MessageId> = self
-            .store(cx)
-            .read(cx)
+        let store = self.store(cx);
+        let store = store.read(cx);
+        let ids: Vec<RowKey> = store
             .transcript(self.thread_id)
             .map(|transcript| {
-                transcript
-                    .messages
-                    .iter()
-                    .map(|message| message.id)
-                    .collect()
+                merge_rows(
+                    &transcript.messages,
+                    transcript.has_more,
+                    &store.settled_questions(self.thread_id),
+                )
             })
             .unwrap_or_default();
         if ids == self.rows {
@@ -512,7 +522,11 @@ impl ThreadView {
     }
 
     fn remeasure_message(&mut self, message: MessageId, cx: &mut Context<Self>) {
-        if let Some(ix) = self.rows.iter().position(|id| *id == message) {
+        if let Some(ix) = self
+            .rows
+            .iter()
+            .position(|key| *key == RowKey::Message(message))
+        {
             self.scroller.update(cx, |scroller, cx| {
                 scroller.remeasure_items(ix..ix + 1, cx);
             });
@@ -581,8 +595,10 @@ impl Render for ThreadView {
             .map(|secret| secret_card::render(self, &view, secret, cx))
             .collect::<Vec<_>>();
 
-        // Until the question card lands (a later task), the checklist holds its slot.
-        let attention = self.checklist.clone();
+        let attention = match store.open_question(self.thread_id) {
+            Some(question) => question_card::render(self, &view, question, cx),
+            None => self.checklist.clone().into_any_element(),
+        };
         let setup_alert = details_row::setup_alert(&self.runner, thread, store);
         let details = details_row::render(&self.runner, thread, store, cx);
 
@@ -674,7 +690,19 @@ pub(crate) mod tests {
     /// is sent unless a test scrolls.
     pub(crate) fn open_thread_with(
         cx: &mut TestAppContext,
+        mut page: serde_json::Value,
+        script: impl FnOnce(&FakeDaemon),
+    ) -> Fixture {
+        page["questions"] = json!([]);
+        open_thread_with_questions(cx, page, json!([]), script)
+    }
+
+    /// Like `open_thread_with`, but the page's settled questions are kept and the snapshot
+    /// holds `open_questions`.
+    fn open_thread_with_questions(
+        cx: &mut TestAppContext,
         page: serde_json::Value,
+        open_questions: serde_json::Value,
         script: impl FnOnce(&FakeDaemon),
     ) -> Fixture {
         cx.update(|cx| {
@@ -685,7 +713,7 @@ pub(crate) mod tests {
         });
         let frozen: protocol::MessagePage = sample("message-page.json");
         let thread = frozen.messages[0].thread_id;
-        let daemon = FakeDaemon::paired_with(thread_snapshot(thread));
+        let daemon = FakeDaemon::paired_with(thread_snapshot(thread, open_questions));
         daemon.respond(
             &format!("GET /api/threads/{}/messages", thread.0),
             200,
@@ -720,8 +748,9 @@ pub(crate) mod tests {
         }
     }
 
-    fn thread_snapshot(thread: ThreadId) -> serde_json::Value {
+    fn thread_snapshot(thread: ThreadId, open_questions: serde_json::Value) -> serde_json::Value {
         let mut snapshot = sample_value("snapshot.json");
+        snapshot["open_questions"] = open_questions;
         let mut row = snapshot["threads"][0].clone();
         row["id"] = json!(thread.0.to_string());
         row["read_at"] = json!("2026-12-01T00:00:00Z");
@@ -804,8 +833,10 @@ pub(crate) mod tests {
     #[gpui_kit::test]
     fn a_reply_finishing_while_the_thread_is_open_is_marked_read(cx: &mut TestAppContext) {
         let fixture = open_thread(cx);
-        let mut thread: protocol::Thread =
-            serde_json::from_value(thread_snapshot(fixture.thread)["threads"][0].clone()).unwrap();
+        let mut thread: protocol::Thread = serde_json::from_value(
+            thread_snapshot(fixture.thread, json!([]))["threads"][0].clone(),
+        )
+        .unwrap();
         thread.read_at = Some(thread.last_message_at);
         push(&fixture, 900, protocol::Entity::Thread(thread.clone()), cx);
         assert_eq!(thread_patches(&fixture).len(), 1, "read on open");
@@ -973,7 +1004,7 @@ pub(crate) mod tests {
             .as_array_mut()
             .unwrap()
             .push(serde_json::to_value(&reply).unwrap());
-        let mut later = thread_snapshot(fixture.thread);
+        let mut later = thread_snapshot(fixture.thread, json!([]));
         later["sequence"] = json!(later["sequence"].as_i64().unwrap() + 100_000);
         fixture.daemon.respond("GET /api/snapshot", 200, later);
         fixture.daemon.respond(
@@ -1374,8 +1405,10 @@ pub(crate) mod tests {
         let page: protocol::MessagePage = sample("message-page.json");
         let thread = page.messages[0].thread_id;
         let key = format!("GET /api/threads/{}/messages", thread.0);
-        let daemon = FakeDaemon::paired_with(thread_snapshot(thread));
-        daemon.respond(&key, 200, sample_value("message-page.json"));
+        let daemon = FakeDaemon::paired_with(thread_snapshot(thread, json!([])));
+        let mut page_one = sample_value("message-page.json");
+        page_one["questions"] = json!([]);
+        daemon.respond(&key, 200, page_one);
         daemon.respond(
             &format!("PATCH /api/threads/{}", thread.0),
             204,
@@ -1966,6 +1999,224 @@ pub(crate) mod tests {
         scroll_to_top(&fixture, cx);
         cx.run_until_parked();
         assert_eq!(before_requests(&fixture), 1, "a failure does not loop");
+    }
+
+    fn two_step_question() -> serde_json::Value {
+        let mut question = sample_value("snapshot.json")["open_questions"][0].clone();
+        let option = |label: &str, description: &str| json!({"label": label, "description": description, "preview": null});
+        question["questions"] = json!([
+            {"id": "framework", "question": "Which framework?", "header": "Framework",
+             "multi_select": false, "is_secret": false,
+             "options": [option("React", "UI library"), option("Vue", "Progressive framework")]},
+            {"id": "features", "question": "Which features?", "header": "Features",
+             "multi_select": true, "is_secret": false,
+             "options": [option("Auth", "Sign in"), option("Billing", "Payments")]},
+        ]);
+        question
+    }
+
+    fn open_question_fixture(cx: &mut TestAppContext, answer_status: u16) -> (Fixture, String) {
+        let question = two_step_question();
+        let route = format!(
+            "POST /api/questions/{}/answer",
+            question["id"].as_str().unwrap()
+        );
+        let body = if answer_status == 204 {
+            serde_json::Value::Null
+        } else {
+            sample_value("command-error.json")
+        };
+        let fixture = open_thread_with_questions(
+            cx,
+            sample_value("message-page.json"),
+            json!([question]),
+            |daemon| daemon.respond(&route, answer_status, body),
+        );
+        (fixture, route)
+    }
+
+    fn option_id(step: &str, index: usize) -> String {
+        let qid = two_step_question()["id"].as_str().unwrap().to_string();
+        format!("question-option-{qid}-{step}-{index}")
+    }
+
+    fn click_id(fixture: &Fixture, id: String, cx: &mut TestAppContext) {
+        cx.update_window(fixture.window, |_, window, cx| window.click(id, cx))
+            .unwrap();
+        cx.run_until_parked();
+    }
+
+    fn answer_posts(fixture: &Fixture, route: &str) -> Vec<protocol::AnswerQuestion> {
+        fixture
+            .daemon
+            .requests()
+            .into_iter()
+            .filter(|request| request.0 == route)
+            .map(|request| serde_json::from_slice(&request.2).unwrap())
+            .collect()
+    }
+
+    fn painted_has(fixture: &Fixture, text: &str, cx: &mut TestAppContext) -> bool {
+        painted_now(fixture.window, cx).iter().any(|t| t == text)
+    }
+
+    #[gpui_kit::test]
+    fn an_open_question_replaces_the_checklist_and_answers_step_by_step(cx: &mut TestAppContext) {
+        let (fixture, route) = open_question_fixture(cx, 204);
+        for text in [
+            "Framework",
+            "1 / 2",
+            "Which framework?",
+            "React",
+            "UI library",
+        ] {
+            assert!(painted_has(&fixture, text, cx), "{text}");
+        }
+        assert!(!painted_has(&fixture, "Checklist", cx));
+
+        click_id(&fixture, option_id("framework", 1), cx);
+        assert!(painted_has(&fixture, "Features", cx));
+        assert!(painted_has(&fixture, "2 / 2", cx));
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("question-continue").disabled(), Some(true));
+        })
+        .unwrap();
+
+        click_id(&fixture, option_id("features", 0), cx);
+        click_id(&fixture, "question-continue".into(), cx);
+        let posts = answer_posts(&fixture, &route);
+        assert_eq!(posts.len(), 1);
+        let answers: Vec<_> = posts[0]
+            .answers
+            .iter()
+            .map(|answer| (answer.question_id.as_str(), answer.values.clone()))
+            .collect();
+        assert_eq!(
+            answers,
+            [
+                ("framework", vec!["Vue".to_string()]),
+                ("features", vec!["Auth".to_string()])
+            ]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_failed_answer_returns_to_the_last_step(cx: &mut TestAppContext) {
+        let (fixture, _) = open_question_fixture(cx, 409);
+        click_id(&fixture, option_id("framework", 0), cx);
+        click_id(&fixture, option_id("features", 0), cx);
+        click_id(&fixture, "question-continue".into(), cx);
+        assert!(painted_has(&fixture, "2 / 2", cx));
+        cx.update_window(fixture.window, |_, window, cx| {
+            assert_eq!(window.notifications(cx).len(), 1);
+            assert_eq!(window.find(option_id("features", 0)).checked(), Some(true));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn enter_on_a_focused_option_answers_it(cx: &mut TestAppContext) {
+        let (fixture, route) = open_question_fixture(cx, 204);
+        let input = fixture.view.read_with(cx, |view, cx| {
+            view.composer
+                .as_ref()
+                .unwrap()
+                .0
+                .read(cx)
+                .input_element_id()
+        });
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.click(input, cx);
+            window.press("shift-tab", cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(painted_has(&fixture, "2 / 2", cx));
+        assert!(answer_posts(&fixture, &route).is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn composer_text_answers_the_current_step(cx: &mut TestAppContext) {
+        let (fixture, _) = open_question_fixture(cx, 204);
+        let input = fixture.view.read_with(cx, |view, cx| {
+            view.composer
+                .as_ref()
+                .unwrap()
+                .0
+                .read(cx)
+                .input_element_id()
+        });
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.click(input, cx);
+            window.input("Svelte", cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(painted_has(&fixture, "2 / 2", cx));
+        assert!(
+            !fixture
+                .daemon
+                .requests()
+                .iter()
+                .any(|request| request.0
+                    == format!("POST /api/threads/{}/messages", fixture.thread.0))
+        );
+    }
+
+    #[gpui_kit::test]
+    fn resume_shows_once_the_turn_stopped(cx: &mut TestAppContext) {
+        let (fixture, _) = open_question_fixture(cx, 204);
+        let question = two_step_question();
+        let resume = format!(
+            "POST /api/questions/{}/resume",
+            question["id"].as_str().unwrap()
+        );
+        fixture
+            .daemon
+            .respond(&resume, 204, serde_json::Value::Null);
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("question-resume").is_none());
+        })
+        .unwrap();
+        let mut turn: protocol::Turn = row("change-turn.json");
+        turn.id = serde_json::from_value(question["turn_id"].clone()).unwrap();
+        turn.thread_id = fixture.thread;
+        turn.status = protocol::TurnStatus::Interrupted;
+        push(&fixture, 90_601, protocol::Entity::Turn(turn), cx);
+        click_id(&fixture, "question-resume".into(), cx);
+        let (_, _, body) = fixture
+            .daemon
+            .requests()
+            .into_iter()
+            .find(|request| request.0 == resume)
+            .expect("resume sent");
+        assert!(serde_json::from_slice::<protocol::CommandOnly>(&body).is_ok());
+    }
+
+    #[gpui_kit::test]
+    fn settled_questions_render_as_two_transcript_rows(cx: &mut TestAppContext) {
+        let fixture =
+            open_thread_with_questions(cx, sample_value("message-page.json"), json!([]), |_| {});
+        let text = painted_now(fixture.window, cx);
+        assert!(text.iter().any(|t| t.contains("Database")), "{text:?}");
+        assert!(text.iter().any(|t| t.contains("Postgres")), "{text:?}");
+    }
+
+    #[gpui_kit::test]
+    fn question_card_renders_in_light_and_dark(cx: &mut TestAppContext) {
+        let (fixture, _) = open_question_fixture(cx, 204);
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            cx.update_window(fixture.window, |_, window, cx| {
+                Theme::change(mode, None, cx);
+                window.render_frame(cx);
+                assert!(painted(window).iter().any(|t| t == "Which framework?"));
+            })
+            .unwrap();
+        }
     }
 
     #[gpui_kit::test]
