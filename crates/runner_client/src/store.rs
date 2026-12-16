@@ -575,7 +575,17 @@ impl RunnerStore {
                 self.delete_entry(cx, |transcript| {
                     remove_by(&mut transcript.attachments, |row| Some(row.id) == id)
                 });
-                None
+                self.queued_attachments
+                    .values()
+                    .flatten()
+                    .find(|row| Some(row.id) == id)
+                    .map(|row| row.thread_id)
+                    .inspect(|_| {
+                        for rows in self.queued_attachments.values_mut() {
+                            rows.retain(|row| Some(row.id) != id);
+                        }
+                        self.queued_attachments.retain(|_, rows| !rows.is_empty());
+                    })
             }
         };
         if let Some(thread) = thread {
@@ -728,6 +738,7 @@ impl RunnerStore {
                 self.transcripts
                     .values()
                     .flat_map(|transcript| transcript.attachments.values().flatten())
+                    .chain(self.queued_attachments.values().flatten())
                     .find(|row| row.id == id)
                     .cloned()
                     .map(Entity::Attachment)
@@ -1126,6 +1137,47 @@ mod tests {
             assert!(store.attachments_for_queued(queued).is_empty());
             assert!(store.queued_for(thread).iter().all(|row| row.id != queued));
         });
+    }
+
+    #[gpui_kit::test]
+    fn deleting_a_staged_attachment_removes_it_from_its_queued_message(cx: &mut TestAppContext) {
+        let snapshot: protocol::Snapshot = sample("snapshot.json");
+        let staged = snapshot.queued_attachments[0].clone();
+        let queued = staged.queued_message_id.unwrap();
+        let store = cx.new(|_| RunnerStore::default());
+        let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let _subscription = cx.update(|cx| {
+            let events = events.clone();
+            cx.subscribe(&store, move |_, event: &StoreEvent, _| {
+                events.borrow_mut().push(event.clone())
+            })
+        });
+        store.update(cx, |store, cx| store.apply_snapshot(snapshot.clone(), cx));
+        store.read_with(cx, |store, _| {
+            assert!(
+                store
+                    .entity(protocol::EntityKind::Attachment, &staged.id.0.to_string())
+                    .is_some()
+            );
+        });
+
+        events.borrow_mut().clear();
+        let mut delete: protocol::Change = sample("change-delete.json");
+        delete.sequence = snapshot.sequence + 1;
+        delete.entity = protocol::EntityKind::Attachment;
+        delete.entity_id = staged.id.0.to_string();
+        store.update(cx, |store, cx| store.apply_change(delete, cx));
+        cx.run_until_parked();
+
+        store.read_with(cx, |store, _| {
+            assert!(store.attachments_for_queued(queued).is_empty());
+        });
+        assert!(
+            events
+                .borrow()
+                .iter()
+                .any(|event| matches!(event, StoreEvent::ThreadUpdated(thread) if *thread == staged.thread_id))
+        );
     }
 
     #[gpui_kit::test]
