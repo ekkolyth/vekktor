@@ -520,6 +520,30 @@ async fn a_steer_writes_another_user_message_mid_turn() {
 }
 
 #[tokio::test]
+async fn a_steered_session_is_not_reused() {
+    let report = tempfile::NamedTempFile::new().unwrap();
+    let mut session = provider(Duration::from_secs(900))
+        .open(config(files(
+            &format!("{DIR}/turn.jsonl"),
+            &format!("{DIR}/interrupt.jsonl"),
+            report.path(),
+            &[],
+        )))
+        .await
+        .unwrap();
+    let stream = session.send(prompt("first")).await.unwrap();
+    // the CLI may already have finished, leaving the steer's reply on the pipe
+    session.steer(prompt("second")).await.unwrap();
+    let events: Vec<ProviderEvent> = stream.collect().await;
+    assert!(
+        matches!(events.last(), Some(ProviderEvent::Completed)),
+        "{events:?}"
+    );
+    assert!(!session.is_reusable());
+    session.close().await;
+}
+
+#[tokio::test]
 async fn a_steer_with_no_turn_streaming_is_refused() {
     let report = tempfile::NamedTempFile::new().unwrap();
     let mut session = provider(Duration::from_secs(900))

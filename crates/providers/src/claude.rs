@@ -372,6 +372,9 @@ impl Session for ClaudeSession {
                 .build_user_message(prompt, String::new())
                 .await?
                 .map_err(anyhow::Error::msg)?;
+            // the CLI may have written its result before this lands, leaving a reply on the
+            // pipe that the next turn would read as its own
+            self.shared.reusable.store(false, Ordering::SeqCst);
             Ok(query.send(message).await?)
         }
         .boxed()
