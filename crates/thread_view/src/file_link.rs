@@ -10,8 +10,6 @@ const KNOWN_EXTENSIONS: &[&str] = &[
     "kt", "sh", "css", "html", "yml", "yaml", "toml", "sql", "txt",
 ];
 
-const KNOWN_FILE_NAMES: &[&str] = &["dockerfile", "makefile"];
-
 /// A URL scheme is letters, digits, `+`, `.` and `-` before a `:`, unless only a line number
 /// (`a.ts:10`, `a.ts:10:4`) follows.
 fn has_scheme(text: &str) -> bool {
@@ -76,8 +74,7 @@ pub(crate) fn find_file_link(text: &str) -> Option<FileLink> {
 }
 
 fn is_known_file(path: &str) -> bool {
-    let extension = extension_of(path);
-    KNOWN_EXTENSIONS.contains(&extension.as_str()) || KNOWN_FILE_NAMES.contains(&extension.as_str())
+    path.contains('/') || KNOWN_EXTENSIONS.contains(&extension_of(path).as_str())
 }
 
 pub(crate) fn directory_of(path: &str) -> &str {
@@ -217,6 +214,8 @@ mod tests {
             ("package.json", link("package.json", None)),
             ("/repo/src/a.ts", link("/repo/src/a.ts", None)),
             ("apps/web/Dockerfile", link("apps/web/Dockerfile", None)),
+            ("src/LICENSE", link("src/LICENSE", None)),
+            ("crates/foo/Cargo.lock", link("crates/foo/Cargo.lock", None)),
         ];
         for (text, expected) in cases {
             assert_eq!(find_file_link(text), expected, "{text}");

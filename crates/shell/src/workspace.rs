@@ -10,7 +10,7 @@ use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     AnyView, App, AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _,
     IntoElement, ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _,
-    Subscription, TestSupportExt as _, Window, div, prelude::FluentBuilder as _, px, relative,
+    Subscription, TestSupportExt as _, Window, div, prelude::FluentBuilder as _, px,
 };
 use protocol::Provider;
 use runner_client::runner_list::RunnerList;
@@ -213,7 +213,7 @@ fn providers_button(runner: &Entity<Runner>, workspace: FocusHandle, cx: &App) -
 }
 
 impl Render for Workspace {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let active = self.runners.read(cx).active();
         let has_runners = !self.runners.read(cx).runners().is_empty();
         let banner = active
@@ -284,8 +284,9 @@ impl Render for Workspace {
                             sidebar.footer(
                                 v_flex()
                                     .id("sections-block")
+                                    .test_support()
                                     .w_full()
-                                    .max_h(relative(0.5))
+                                    .max_h(window.viewport_size().height * 0.5)
                                     .overflow_y_scroll()
                                     .child(block),
                             )
@@ -590,6 +591,50 @@ pub(crate) mod tests {
             assert!(
                 header.top() >= idle.bottom(),
                 "{header:?} should sit below {idle:?}"
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn sections_block_stops_at_half_the_window_and_leaves_the_groups_their_height(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, _dir) = open(cx, &["lab"]);
+        let mut snapshot: protocol::Snapshot = runner_client::test_support::sample("snapshot.json");
+        snapshot.open_questions.clear();
+        snapshot.pending_secrets.clear();
+        let mut idle = snapshot.threads[0].clone();
+        idle.id = protocol::ThreadId(ulid::Ulid::new());
+        idle.title = "Idle thread".into();
+        idle.project_id = None;
+        idle.worktree_id = None;
+        for number in 0..30 {
+            let mut archived = idle.clone();
+            archived.id = protocol::ThreadId(ulid::Ulid::new());
+            archived.title = format!("Archived {number}");
+            archived.archived_at = Some("2026-12-01T00:00:00Z".parse().unwrap());
+            snapshot.threads.push(archived);
+        }
+        snapshot.threads.push(idle);
+        seed_snapshot(cx, snapshot);
+        cx.update(|cx| {
+            RunnerList::global(cx)
+                .update(cx, |list, cx| list.set_section_open("Archived", true, cx))
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let block = window.find("sections-block").bounds();
+            let window_height = window.viewport_size().height;
+
+            assert!(
+                block.size.height <= window_height * 0.5 + px(1.),
+                "{block:?} should stay within half of {window_height:?}"
+            );
+            let idle = window.find_by_label("Idle thread").bounds();
+            assert!(
+                idle.size.height > px(0.) && idle.bottom() <= block.top(),
+                "{idle:?} should keep its height above {block:?}"
             );
         })
         .unwrap();

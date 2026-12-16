@@ -122,7 +122,7 @@ impl ThreadList {
         for id in held {
             self.row_focus
                 .entry(id)
-                .or_insert_with(|| cx.focus_handle());
+                .or_insert_with(|| cx.focus_handle().tab_stop(true));
         }
     }
 
@@ -643,6 +643,33 @@ mod tests {
             for item in ["Snooze", "Rename…", "Add pull request…"] {
                 assert!(window.try_find_by_label(item).is_some(), "{item}");
             }
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn tabbing_to_a_row_reveals_its_archive_button(cx: &mut TestAppContext) {
+        let fixture = open_list(cx);
+        let chat = thread_id(&fixture, "Chat thread", cx);
+        let archive = SharedString::from(format!("thread-archive-{}", chat.0));
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.render_frame(cx);
+            let shown = |window: &Window| {
+                window
+                    .try_find(archive.clone())
+                    .is_some_and(|button| button.visible())
+            };
+            assert!(!shown(window));
+            let mut revealed = false;
+            for _ in 0..40 {
+                window.focus_next(cx);
+                window.render_frame(cx);
+                if shown(window) {
+                    revealed = true;
+                    break;
+                }
+            }
+            assert!(revealed, "Tab never reached the row");
         })
         .unwrap();
     }
