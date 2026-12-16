@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 
-use laravel::db::{self, Json};
+use laravel::db::{self, Json, values};
 use laravel::model::{create, update};
 use laravel::str::Ulid;
 use protocol::{AnswerSecret, CommandId, Entity, SecretField, SecretId};
@@ -12,7 +12,7 @@ use crate::changes;
 use crate::commands::{self, WRITE_ATTEMPTS};
 use crate::errors::ApiError;
 use crate::mcp::RequestSecretArgs;
-use crate::models::{Secret, SecretStatus, SecretValue, Thread};
+use crate::models::{Redaction, Secret, SecretStatus, SecretValue, Thread};
 use crate::questions;
 use crate::threads::{self, Sent, live_thread};
 use crate::worktrees::stored_precision;
@@ -153,8 +153,8 @@ pub fn parse_reference(reference: &str) -> Option<(Ulid, &str)> {
     Some((owner.parse().ok()?, field))
 }
 
-/// Replaces the owner's rows, in the caller's transaction. `turn_id` is `Some` when the receiving
-/// turn already exists.
+/// Replaces the owner's rows, in the caller's transaction, and records each value in `redactions`.
+/// `turn_id` is `Some` when the receiving turn already exists.
 pub async fn store_values(
     thread_id: Ulid,
     owner_id: Ulid,
@@ -166,6 +166,14 @@ pub async fn store_values(
         .delete()
         .await?;
     for (field, value) in values {
+        db::table("redactions")
+            .insert_or_ignore(values! {
+                id: laravel::str::ulid(),
+                thread_id: thread_id,
+                value: value.as_str(),
+                created_at: now(),
+            })
+            .await?;
         create!(SecretValue {
             thread_id,
             owner_id,
@@ -295,10 +303,12 @@ pub async fn read_value(
         .await
 }
 
-/// Every value the thread's rows hold now, to be cut from what its turns store.
+/// Every value the thread was given, to be cut from what its turns store. The model keeps a value
+/// in its session after the `SecretValue` row is gone, so these outlive the turn; `revoke_thread`
+/// and the thread's deletion remove them.
 pub async fn redactions(thread_id: Ulid) -> laravel::Result<Vec<String>> {
-    Ok(SecretValue::query()
-        .filter(SecretValue::thread_id.eq(thread_id))
+    Ok(Redaction::query()
+        .filter(Redaction::thread_id.eq(thread_id))
         .get()
         .await?
         .into_iter()
@@ -670,8 +680,8 @@ pub async fn decline(secret_id: SecretId, command_id: CommandId) -> laravel::Res
     Ok(())
 }
 
-/// Closes every request of the thread and deletes its delivered values. Rows stay, marked
-/// removed.
+/// Closes every request of the thread and deletes its delivered values and redactions. Rows stay,
+/// marked removed.
 pub async fn revoke_thread(thread_id: Ulid) -> laravel::Result<()> {
     Box::pin(db::transaction_with_attempts(WRITE_ATTEMPTS, async |_tx| {
         let open = Secret::query()
@@ -688,6 +698,10 @@ pub async fn revoke_thread(thread_id: Ulid) -> laravel::Result<()> {
         }
         SecretValue::query()
             .filter(SecretValue::thread_id.eq(thread_id))
+            .delete()
+            .await?;
+        Redaction::query()
+            .filter(Redaction::thread_id.eq(thread_id))
             .delete()
             .await?;
         questions::forget_answered_secrets(thread_id).await?;

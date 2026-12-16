@@ -317,6 +317,39 @@ async fn a_cancelled_continue_does_nothing_when_it_wakes(app: Application) -> la
 }
 
 #[laravel::test(app = support::in_temp_home)]
+async fn archiving_deletes_the_threads_redactions(app: Application) -> laravel::Result<()> {
+    let _queue = queue::fake();
+    let token = support::token().await;
+    let id = chat(&app, &token).await;
+    let other = chat(&app, &token).await;
+    let turn = Turn::query()
+        .filter(Turn::thread_id.eq(id.0))
+        .first()
+        .await?
+        .unwrap();
+    for thread_id in [id.0, other.0] {
+        app::secrets::store_values(
+            thread_id,
+            laravel::str::Ulid::new(),
+            Some(turn.id),
+            &std::collections::BTreeMap::from([("K".to_owned(), "v".to_owned())]),
+        )
+        .await?;
+    }
+    // a turn's end and a declined request delete the values, not the redactions
+    app::secrets::delete_for_turn(turn.id).await?;
+    assert_eq!(app::secrets::redactions(id.0).await?, ["v"]);
+
+    act(&app, &token, id, ThreadAction::Archive)
+        .await
+        .assert_no_content();
+
+    assert!(app::secrets::redactions(id.0).await?.is_empty());
+    assert_eq!(app::secrets::redactions(other.0).await?, ["v"]);
+    Ok(())
+}
+
+#[laravel::test(app = support::in_temp_home)]
 async fn archiving_revokes_the_threads_secrets(app: Application) -> laravel::Result<()> {
     let _queue = queue::fake();
     let token = support::token().await;

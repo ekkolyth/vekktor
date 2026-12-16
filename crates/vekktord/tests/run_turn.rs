@@ -1157,6 +1157,61 @@ async fn reply_of(turn_id: laravel::str::Ulid) -> laravel::Result<Message> {
 }
 
 #[laravel::test(app = support::in_temp_home)]
+async fn a_value_from_an_earlier_turn_stays_redacted(app: Application) -> laravel::Result<()> {
+    let _queue = queue::fake();
+    let (thread, turn) = pending_chat("use the token").await?;
+    seed_secret(&thread, &turn).await?;
+    // the turn that received the value ended, and its rows went with it
+    app::secrets::delete_for_turn(turn.id).await?;
+    assert_no_secret_values().await?;
+    let fake = scripted(vec![
+        ProviderEvent::Text("it is ghp_live_value".into()),
+        ProviderEvent::ToolStarted(ToolStart {
+            tool_id: "t".into(),
+            name: "Bash".into(),
+            preview: Some("echo ghp_live_value".into()),
+            task_native_id: None,
+        }),
+        ProviderEvent::ToolCompleted {
+            tool_id: "t".into(),
+            output: Some("ghp_live_value".into()),
+        },
+        ProviderEvent::Completed,
+    ]);
+    with_fake(&app, &fake);
+
+    app.job(RunTurn {
+        turn_id: TurnId(turn.id),
+    })
+    .await
+    .assert_succeeded();
+
+    let reply = reply_of(turn.id).await?;
+    assert_eq!(reply.content, "it is [redacted]");
+    let tool = ToolEvent::query()
+        .filter(ToolEvent::message_id.eq(reply.id))
+        .first()
+        .await?
+        .unwrap();
+    assert_eq!(
+        (tool.preview.as_deref(), tool.output.as_deref()),
+        (Some("echo [redacted]"), Some("[redacted]"))
+    );
+    for (_, row) in support::changes("message")
+        .await
+        .into_iter()
+        .chain(support::changes("tool_event").await)
+    {
+        assert!(
+            !serde_json::to_string(&row)
+                .unwrap()
+                .contains("ghp_live_value")
+        );
+    }
+    Ok(())
+}
+
+#[laravel::test(app = support::in_temp_home)]
 async fn a_value_deleted_mid_turn_stays_redacted(app: Application) -> laravel::Result<()> {
     let _queue = queue::fake();
     let (thread, turn) = pending_chat("use the token").await?;
