@@ -1,3 +1,4 @@
+use composer::details_row::details_row;
 use composer::{Composer, ComposerEvent, Draft, models};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::notification::Notification;
@@ -8,7 +9,7 @@ use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::{Disableable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::{
     App, AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, SharedString,
-    Styled as _, Subscription, Window, prelude::FluentBuilder as _, px,
+    Styled as _, Subscription, Window, prelude::FluentBuilder as _, rems,
 };
 use protocol::{AttachmentId, ProjectId, Provider, ThreadId, Worktree, WorktreeChoice};
 use runner_client::Runner;
@@ -74,7 +75,8 @@ impl NewThread {
         let project = RunnerList::global(cx)
             .read(cx)
             .last_project(runner_id)
-            .filter(|last| projects.iter().any(|(id, _)| id == last));
+            .filter(|last| projects.iter().any(|(id, _)| id == last))
+            .or_else(|| projects.first().map(|(id, _)| *id));
         let project_select = cx.new(|cx| {
             let items = project_items("Chats", &projects);
             let selected = items.position(&project);
@@ -138,10 +140,14 @@ impl NewThread {
         cx: &mut Context<Self>,
     ) {
         self.project = project;
+        self.worktree = WorktreeChoice::New;
         self.project_select.update(cx, |select, cx| {
             select.set_selected_value(&project, window, cx)
         });
         self.sync_worktrees(window, cx);
+        self.worktree_select.update(cx, |select, cx| {
+            select.set_selected_value(&WorktreeChoice::New, window, cx)
+        });
         cx.notify();
     }
 
@@ -336,41 +342,39 @@ fn worktree_items(worktrees: &[Worktree]) -> SearchableVec<WorktreeItem> {
 impl Render for NewThread {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let existing = matches!(self.worktree, WorktreeChoice::Existing(_));
-        v_flex()
-            .w_full()
-            .max_w(px(720.))
-            .mx_auto()
-            .p_4()
-            .gap_3()
+        let selects = h_flex()
+            .gap_2()
+            .items_center()
             .child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .child(
-                        Select::new(&self.project_select)
-                            .id("new-thread-project")
-                            .accessibility_label("Project"),
-                    )
-                    .when(self.project.is_some(), |row| {
-                        row.child(
-                            Select::new(&self.worktree_select)
-                                .id("new-thread-worktree")
-                                .accessibility_label("Worktree"),
-                        )
-                        .when(existing, |row| {
-                            row.child(
-                                Button::new("new-thread-remove-worktree")
-                                    .ghost()
-                                    .label("Remove")
-                                    .disabled(self.creating)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.remove_worktree(window, cx)
-                                    })),
-                            )
-                        })
-                    }),
+                Select::new(&self.project_select)
+                    .id("new-thread-project")
+                    .accessibility_label("Project"),
             )
-            .child(self.composer.clone())
+            .when(self.project.is_some(), |row| {
+                row.child(
+                    Select::new(&self.worktree_select)
+                        .id("new-thread-worktree")
+                        .accessibility_label("Worktree"),
+                )
+                .child(
+                    Button::new("new-thread-remove-worktree")
+                        .ghost()
+                        .label("Remove")
+                        .disabled(!existing || self.creating)
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.remove_worktree(window, cx)),
+                        ),
+                )
+            });
+        v_flex().size_full().items_center().justify_center().child(
+            v_flex()
+                .w_full()
+                .max_w(rems(48.))
+                .p_4()
+                .gap_3()
+                .child(self.composer.clone())
+                .child(details_row(Some(selects.into_any_element()), None, cx)),
+        )
     }
 }
 
@@ -562,10 +566,13 @@ mod tests {
     fn a_chat_has_no_project_and_no_worktree_picker(cx: &mut TestAppContext) {
         let fixture = open(cx);
         cx.update_window(fixture.window, |_, window, cx| {
+            fixture
+                .view
+                .update(cx, |view, cx| view.select_project(None, window, cx));
             window.render_frame(cx);
             assert!(
                 window.try_find("new-thread-worktree").is_none(),
-                "Chats default when no last project"
+                "no worktree picker for Chats"
             );
             window.click(fixture.input.clone(), cx);
             window.input("What does this error mean?", cx);
@@ -574,6 +581,78 @@ mod tests {
         .unwrap();
         cx.run_until_parked();
         assert_eq!(created(&fixture).project_id, None);
+    }
+
+    #[gpui_kit::test]
+    fn switching_project_resets_the_worktree(cx: &mut TestAppContext) {
+        let fixture = open_remembering(cx, true);
+        let snapshot = sample_value("snapshot.json");
+        let worktree: Worktree = serde_json::from_value(snapshot["worktrees"][0].clone()).unwrap();
+        cx.update_window(fixture.window, |_, window, cx| {
+            fixture.view.update(cx, |view, cx| {
+                view.worktree = WorktreeChoice::Existing(worktree.id);
+                view.select_project(None, window, cx);
+                view.select_project(Some(fixture.project), window, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        fixture.view.read_with(cx, |view, _| {
+            assert_eq!(view.worktree, WorktreeChoice::New);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn remove_shows_with_a_project_and_is_disabled_for_a_new_worktree(cx: &mut TestAppContext) {
+        let fixture = open(cx);
+        let snapshot = sample_value("snapshot.json");
+        let worktree: Worktree = serde_json::from_value(snapshot["worktrees"][0].clone()).unwrap();
+        let delete = format!("DELETE /api/worktrees/{}", worktree.id.0);
+        fixture
+            .daemon
+            .respond(&delete, 204, serde_json::Value::Null);
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.render_frame(cx);
+            let remove = window.find("new-thread-remove-worktree");
+            assert_eq!(remove.disabled(), Some(true));
+            window.click("new-thread-remove-worktree", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(!fixture.daemon.requests().iter().any(|r| r.0 == delete));
+        cx.update_window(fixture.window, |_, window, cx| {
+            fixture.view.update(cx, |view, cx| {
+                view.worktree = WorktreeChoice::Existing(worktree.id);
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert_ne!(
+                window.find("new-thread-remove-worktree").disabled(),
+                Some(true)
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn the_first_project_is_the_default_without_a_last_one(cx: &mut TestAppContext) {
+        let fixture = open(cx);
+        assert_eq!(
+            fixture.view.read_with(cx, |view, _| view.project),
+            Some(fixture.project)
+        );
+    }
+
+    #[gpui_kit::test]
+    fn the_selects_sit_below_the_composer(cx: &mut TestAppContext) {
+        let fixture = open(cx);
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.render_frame(cx);
+            let selects_top = window.find("new-thread-project").bounds().top();
+            let composer_bottom = window.find(fixture.input.clone()).bounds().bottom();
+            assert!(selects_top > composer_bottom);
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]
