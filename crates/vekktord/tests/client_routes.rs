@@ -1,0 +1,94 @@
+mod support;
+
+use std::collections::HashSet;
+
+use laravel::testing::prelude::*;
+use protocol::{
+    MessageId, PROTOCOL_HEADER, PROTOCOL_VERSION, PrLinkId, ProjectId, Provider, ProviderTaskId,
+    QuestionId, QueuedMessageId, SecretId, ThreadAction, ThreadId, WorktreeId,
+};
+use runner_client::commands::*;
+
+fn route<C: Command>(command: C) -> (axum::http::Method, String) {
+    (C::METHOD, format!("/api{}", command.path()))
+}
+
+#[laravel::test]
+async fn every_client_command_reaches_its_own_daemon_route(app: Application) {
+    let thread_id = ThreadId::new();
+    let project = ProjectId::new();
+    let worktree = WorktreeId::new();
+    let queued = QueuedMessageId::new();
+    let question = QuestionId::new();
+    let secret = SecretId::new();
+    let task = ProviderTaskId::new();
+    let provider = Provider::Codex;
+
+    let routes = [
+        route(PairWith {
+            body: serde_json::from_value(support::sample("pair.json")).unwrap(),
+        }),
+        route(GetSnapshot),
+        route(CreateProjectCmd {
+            body: serde_json::from_value(support::sample("create-project.json")).unwrap(),
+        }),
+        route(UpdateProjectCmd::new(project, None, None, None)),
+        route(DeleteProject::new(project)),
+        route(RemoveWorktree::new(worktree)),
+        route(RetrySetup::new(worktree)),
+        route(CreateThreadCmd {
+            body: serde_json::from_value(support::sample("create-thread.json")).unwrap(),
+        }),
+        route(UpdateThreadCmd::new(thread_id, ThreadAction::Archive)),
+        route(DeleteThread::new(thread_id)),
+        route(GetMessages {
+            thread_id,
+            before: Some(MessageId::new()),
+        }),
+        route(ReadFile {
+            thread_id,
+            path: "src/main.rs".into(),
+        }),
+        route(SendMessage::new(
+            thread_id,
+            String::new(),
+            String::new(),
+            vec![],
+        )),
+        route(Interrupt::new(thread_id)),
+        route(UpdateQueuedCmd::new(queued, String::new(), String::new())),
+        route(RemoveQueued::new(queued)),
+        route(SendQueuedNow::new(queued)),
+        route(SteerQueued::new(queued)),
+        route(StartEditQueued::new(queued)),
+        route(CancelEditQueued::new(queued)),
+        route(AddPrLinkCmd::new(thread_id, String::new())),
+        route(RemovePrLink::new(PrLinkId::new())),
+        route(AnswerQuestionCmd::new(question, vec![])),
+        route(DismissQuestion::new(question)),
+        route(ResumeQuestion::new(question)),
+        route(AnswerSecretCmd::new(secret, Default::default())),
+        route(DeclineSecret::new(secret)),
+        route(StartSignIn::new(provider)),
+        route(StartUpdate::new(provider)),
+        route(RefreshUsage::new(provider)),
+        route(RespondProviderTaskCmd::new(task, String::new())),
+        route(CancelProviderTask::new(task)),
+    ];
+
+    // a mismatched version reaches route middleware without running the handler
+    let other = (PROTOCOL_VERSION + 1).to_string();
+    let mut seen = HashSet::new();
+    for (method, uri) in routes {
+        let path = uri.split('?').next().unwrap();
+        assert!(
+            seen.insert((method.clone(), path.to_owned())),
+            "duplicate {method} {path}"
+        );
+        let response = app
+            .request(method.clone(), &uri)
+            .header(PROTOCOL_HEADER, &other)
+            .await;
+        assert_eq!(response.status(), 409, "{method} {uri}");
+    }
+}

@@ -10605,6 +10605,7 @@ dependencies = [
  "rand 0.9.5",
  "regex",
  "rmcp",
+ "runner_client",
  "sandbox",
  "serde",
  "serde_json",
