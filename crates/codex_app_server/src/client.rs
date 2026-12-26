@@ -1,6 +1,7 @@
 use crate::generated::servernotification::ServerNotification;
 use anyhow::Context as _;
 use futures::{Stream, channel::mpsc};
+use platform::lines::{Line, read_line, skip_rest_of_line};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
@@ -14,7 +15,7 @@ use std::{
     },
 };
 use tokio::{
-    io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncWriteExt, BufReader},
     process::{ChildStderr, ChildStdout},
     sync::{Notify, oneshot, watch},
 };
@@ -378,7 +379,6 @@ fn handle_frame(
     shared: &Shared,
     notifications: &mpsc::UnboundedSender<ServerNotification>,
 ) {
-    let line = line.strip_suffix(b"\r").unwrap_or(line);
     if line.is_empty() {
         return;
     }
@@ -458,9 +458,7 @@ async fn read_stderr(stderr: ChildStderr, shared: Arc<Shared>) {
     loop {
         line.clear();
         let text = match read_line(&mut reader, &mut line, MAX_STDERR_LINE_BYTES).await {
-            Ok(Line::Complete) => {
-                String::from_utf8_lossy(line.strip_suffix(b"\r").unwrap_or(&line)).into_owned()
-            }
+            Ok(Line::Complete) => String::from_utf8_lossy(&line).into_owned(),
             Ok(Line::TooLong) => {
                 if let Err(error) = skip_rest_of_line(&mut reader).await {
                     tracing::warn!(%error, "failed to read codex stderr");
@@ -479,56 +477,6 @@ async fn read_stderr(stderr: ChildStderr, shared: Arc<Shared>) {
             lines.pop_front();
         }
         lines.push_back(text);
-    }
-}
-
-enum Line {
-    Complete,
-    TooLong,
-    EndOfStream,
-}
-
-/// Reads up to the next newline into `line`, without the newline. Stops as soon as the line passes
-/// `limit` bytes, so a runaway line is never held in memory.
-async fn read_line(
-    reader: &mut (impl AsyncBufRead + Unpin),
-    line: &mut Vec<u8>,
-    limit: usize,
-) -> std::io::Result<Line> {
-    loop {
-        let available = reader.fill_buf().await?;
-        if available.is_empty() {
-            return Ok(if line.is_empty() {
-                Line::EndOfStream
-            } else {
-                Line::Complete
-            });
-        }
-        let newline = available.iter().position(|byte| *byte == b'\n');
-        let taken = newline.unwrap_or(available.len());
-        if line.len() + taken > limit {
-            return Ok(Line::TooLong);
-        }
-        line.extend_from_slice(&available[..taken]);
-        reader.consume(taken + usize::from(newline.is_some()));
-        if newline.is_some() {
-            return Ok(Line::Complete);
-        }
-    }
-}
-
-async fn skip_rest_of_line(reader: &mut (impl AsyncBufRead + Unpin)) -> std::io::Result<()> {
-    loop {
-        let available = reader.fill_buf().await?;
-        if available.is_empty() {
-            return Ok(());
-        }
-        let newline = available.iter().position(|byte| *byte == b'\n');
-        let consumed = newline.map_or(available.len(), |position| position + 1);
-        reader.consume(consumed);
-        if newline.is_some() {
-            return Ok(());
-        }
     }
 }
 

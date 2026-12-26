@@ -6,6 +6,7 @@
 //! is the leader's pid. Windows has no equivalent a pid can name after the fact, so a group there
 //! is the leader plus its descendants, found by walking parent pids at kill time.
 
+pub mod lines;
 mod process;
 pub use process::{ProcessGroup, ProcessIdentity};
 

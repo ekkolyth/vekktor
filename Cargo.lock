@@ -7273,6 +7273,7 @@ dependencies = [
  "libc",
  "serde",
  "tempfile",
+ "tokio",
  "windows-sys 0.61.2",
 ]
 

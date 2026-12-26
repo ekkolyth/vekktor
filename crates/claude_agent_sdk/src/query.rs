@@ -3,9 +3,10 @@ use crate::{
     Error, Message, Options, Result, UserMessage,
     control::{CONTROL_TIMEOUT, Callbacks, Reply, request_frame, request_id, response_frame},
     message::{Frame, parse_line},
-    transport::{self, Line},
+    transport,
 };
 use futures::{Stream, channel::mpsc};
+use platform::lines::{self, Line};
 use serde_json::{Map, Value, json};
 use std::{
     collections::HashMap,
@@ -350,10 +351,10 @@ async fn read_stderr(stderr: impl AsyncRead + Unpin, callback: Arc<dyn Fn(&str) 
     let mut line = Vec::new();
     loop {
         line.clear();
-        match transport::read_line(&mut reader, &mut line, MAX_STDERR_LINE_BYTES).await {
+        match lines::read_line(&mut reader, &mut line, MAX_STDERR_LINE_BYTES).await {
             Ok(Line::Complete) => {}
             Ok(Line::TooLong) => {
-                if transport::skip_rest_of_line(&mut reader).await.is_err() {
+                if lines::skip_rest_of_line(&mut reader).await.is_err() {
                     break;
                 }
             }
@@ -369,7 +370,7 @@ async fn read_frames(stdout: ChildStdout, inner: Arc<Inner>, messages: Messages)
     let mut line = Vec::new();
     loop {
         line.clear();
-        match transport::read_line(&mut reader, &mut line, limit).await {
+        match lines::read_line(&mut reader, &mut line, limit).await {
             Ok(Line::Complete) => inner.handle_frame(&String::from_utf8_lossy(&line), &messages),
             Ok(Line::TooLong) => {
                 let _ = messages.unbounded_send(Err(Error::OversizedFrame { limit }));
