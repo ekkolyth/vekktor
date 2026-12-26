@@ -5,7 +5,6 @@ pub mod cli;
 mod entities;
 pub mod home;
 mod ids;
-pub mod process;
 mod requests;
 pub mod skill_mention;
 mod stream;

@@ -19,7 +19,7 @@ pub struct Turn {
     pub user_message_id: Ulid,
     pub assistant_message_id: Option<Ulid>,
     pub secret_capability_hash: Option<String>,
-    pub process_identity: Option<Json<protocol::process::ProcessIdentity>>,
+    pub process_identity: Option<Json<providers::ProcessIdentity>>,
     #[default]
     pub usage_limited: bool,
     pub usage_resets_at: Option<Timestamp>,

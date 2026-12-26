@@ -6,6 +6,9 @@
 //! is the leader's pid. Windows has no equivalent a pid can name after the fact, so a group there
 //! is the leader plus its descendants, found by walking parent pids at kill time.
 
+mod process;
+pub use process::{ProcessGroup, ProcessIdentity};
+
 use std::fs::OpenOptions;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -177,7 +180,14 @@ mod tests {
         let grandchild = wait_for_pid(&grandchild_file);
         assert!(alive(grandchild));
 
-        kill_group(child.id()).unwrap();
+        let group = ProcessGroup::new(child.id());
+        let mut stale = group.identity().unwrap();
+        stale.started.push_str("-stale");
+        stale.kill_if_current().unwrap();
+        assert!(child.try_wait().unwrap().is_none());
+        group.kill().unwrap();
+        assert!(group.identity().is_none());
+        group.kill().unwrap();
 
         #[allow(clippy::disallowed_methods)]
         child.wait().unwrap();

@@ -14,8 +14,8 @@ pub mod skills;
 mod snapshot;
 
 pub use checklist::ChecklistTurn;
+pub use platform::ProcessIdentity;
 pub use protocol::checklist::ChecklistUpdate;
-pub use protocol::process::ProcessIdentity;
 pub use registry::{SessionKey, SessionLease, SessionRegistry};
 
 #[derive(Clone)]

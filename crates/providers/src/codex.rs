@@ -1,7 +1,6 @@
 use crate::{
     ProcessIdentity, Prompt, Provider, ProviderEvent, Session, SessionConfig,
     messages::{AGENT_EXITED, AGENT_OVERSIZED_FRAME, AGENT_STOPPED_RESPONDING},
-    process,
     questions::{self, AskHandler, AskReply, AskRequest, DISMISSED_MESSAGE, INVALID_PARAMS},
     skills::{self, CODEX_ROOT},
 };
@@ -107,7 +106,7 @@ struct CodexSession {
 #[derive(Default)]
 struct Handles {
     generation: u64,
-    group: Option<ProcessIdentity>,
+    group: Option<Arc<platform::ProcessGroup>>,
     /// wakes the running turn's stream so it can interrupt
     interrupt: Option<Arc<Notify>>,
 }
@@ -190,10 +189,7 @@ impl Session for CodexSession {
             let generation = {
                 let mut handles = self.handles.lock().expect("handles lock");
                 handles.generation += 1;
-                handles.group = client
-                    .pid()
-                    .and_then(|pid| i32::try_from(pid).ok())
-                    .and_then(process::identity);
+                handles.group = Some(client.process_group());
                 handles.interrupt = Some(Arc::clone(&wake));
                 handles.generation
             };
@@ -265,10 +261,10 @@ impl Session for CodexSession {
 
     fn close(self: Box<Self>) -> BoxFuture<'static, ()> {
         // the running turn's stream sees app-server exit and shuts its client down
-        process::kill_group(
-            self.process_group_id()
-                .and_then(|group| u32::try_from(group.pgid).ok()),
-        );
+        let group = self.handles.lock().expect("handles lock").group.take();
+        if let Some(group) = group {
+            group.kill().ok();
+        }
         async {}.boxed()
     }
 
@@ -277,7 +273,12 @@ impl Session for CodexSession {
     }
 
     fn process_group_id(&self) -> Option<ProcessIdentity> {
-        self.handles.lock().expect("handles lock").group.clone()
+        self.handles
+            .lock()
+            .expect("handles lock")
+            .group
+            .as_ref()?
+            .identity()
     }
 }
 

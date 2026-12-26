@@ -666,17 +666,7 @@ pub async fn recover() -> laravel::Result<usize> {
 /// reused by another process (after a reboot, say) is left alone.
 fn kill_process_group(turn_id: Ulid, identity: &ProcessIdentity) {
     let pgid = identity.pgid;
-    // 0 is the daemon's own group and -1 every process it may signal
-    if pgid <= 1 {
-        return;
-    }
-    let same_process = providers::process::identity(pgid)
-        .is_some_and(|current| current.started == identity.started);
-    if !same_process {
-        return;
-    }
-    // pgid > 1, so the target is that one process group; one already gone is not an error
-    if let Err(error) = platform::kill_group(pgid as u32) {
+    if let Err(error) = identity.kill_if_current() {
         tracing::warn!(turn_id = %turn_id, pgid, error = %error, "failed to kill provider process group");
     }
 }

@@ -7271,6 +7271,7 @@ version = "0.1.2"
 dependencies = [
  "dunce",
  "libc",
+ "serde",
  "tempfile",
  "windows-sys 0.61.2",
 ]

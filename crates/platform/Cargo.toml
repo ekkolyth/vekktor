@@ -12,6 +12,7 @@ path = "src/platform.rs"
 
 [dependencies]
 dunce.workspace = true
+serde = { workspace = true, features = ["derive"] }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

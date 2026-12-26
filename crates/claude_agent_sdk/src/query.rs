@@ -38,9 +38,7 @@ struct Inner {
     callbacks: Callbacks,
     next_request: AtomicU64,
     pid: AtomicU32,
-    /// The child's process group id. Set at spawn and kept after the leader exits, so the group
-    /// can be killed when the leader has left descendants behind. Cleared by the first kill.
-    process_group: AtomicU32,
+    process_group: Arc<platform::ProcessGroup>,
     kill: Notify,
     /// `Some(code)` once the child has been reaped; the code is `None` when a signal ended it.
     exit: watch::Receiver<Option<Option<i32>>>,
@@ -49,18 +47,8 @@ struct Inner {
 }
 
 impl Inner {
-    /// Kills the group once. Later calls do nothing, because after the first kill
-    /// every member dies and the number is free for the kernel to reuse.
     fn kill_process_group(&self) {
-        let process_group = self.process_group.swap(0, Ordering::SeqCst);
-        if process_group == 0 {
-            return;
-        }
-        // The group id is the child's pid (see `platform::own_group`). On Unix the kernel keeps that
-        // number reserved while any member is alive; once every member is gone it can be reused, so a
-        // kill after the whole group exited on its own can reach an unrelated group until pid
-        // wraparound. A group that is already gone is not an error.
-        platform::kill_group(process_group).ok();
+        self.process_group.kill().ok();
     }
 
     fn terminate(&self) {
@@ -245,7 +233,7 @@ impl Query {
             callbacks,
             next_request: AtomicU64::new(0),
             pid: AtomicU32::new(process_group),
-            process_group: AtomicU32::new(process_group),
+            process_group: Arc::new(platform::ProcessGroup::new(process_group)),
             kill: Notify::new(),
             exit,
             stderr_task: tokio::sync::Mutex::new(None),
@@ -310,6 +298,10 @@ impl Query {
         self.inner
             .control_request(subtype, Value::Object(request))
             .await
+    }
+
+    pub fn process_group(&self) -> Arc<platform::ProcessGroup> {
+        Arc::clone(&self.inner.process_group)
     }
 
     /// The child's pid, which is also its process group id. `None` once it has been reaped.
@@ -460,9 +452,9 @@ mod tests {
         };
         let query = Query::start(options).await.unwrap();
         let inner = Arc::clone(&query.inner);
-        assert_ne!(inner.process_group.load(Ordering::SeqCst), 0);
+        assert!(inner.process_group.identity().is_some());
         query.close().await;
         // Drop has run by now; a group number still held here would be signalled by any later kill
-        assert_eq!(inner.process_group.load(Ordering::SeqCst), 0);
+        assert!(inner.process_group.identity().is_none());
     }
 }

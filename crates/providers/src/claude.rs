@@ -8,7 +8,6 @@ use crate::checklist::{
 use crate::{
     ChecklistTurn, ProcessIdentity, Prompt, Provider, ProviderEvent, Session, SessionConfig,
     messages::{AGENT_EXITED, AGENT_OVERSIZED_FRAME, AGENT_STOPPED_RESPONDING, FAILED_TO_RUN_TURN},
-    process,
     questions::{
         self, AskHandler, AskReply, AskRequest, DISMISSED_MESSAGE, QUESTION_INVALID,
         QUESTIONS_UNAVAILABLE, UNANSWERED_CAPABILITY,
@@ -157,7 +156,7 @@ struct TurnControl {
     stop: Notify,
     has_tasks: AtomicBool,
     interrupted: AtomicBool,
-    group: Option<u32>,
+    group: Arc<platform::ProcessGroup>,
 }
 
 impl ClaudeSession {
@@ -302,7 +301,7 @@ impl Session for ClaudeSession {
                 stop: Notify::new(),
                 has_tasks: AtomicBool::new(false),
                 interrupted: AtomicBool::new(false),
-                group: query.pid(),
+                group: query.process_group(),
             });
             *self.shared.turn.lock().expect("turn lock") = Some(Arc::clone(&control));
             let checklist = checklist_turn
@@ -347,7 +346,7 @@ impl Session for ClaudeSession {
                 // an interrupt request would stop only the foreground work, so subagents keep
                 // running; the lineage goes with its process group
                 self.shared.reusable.store(false, Ordering::SeqCst);
-                process::kill_group(turn.group);
+                turn.group.kill().ok();
                 turn.stop.notify_one();
                 return Ok(());
             }
@@ -403,8 +402,7 @@ impl Session for ClaudeSession {
     }
 
     fn process_group_id(&self) -> Option<ProcessIdentity> {
-        let pid = i32::try_from(self.query.as_ref()?.pid()?).ok()?;
-        process::identity(pid)
+        self.query.as_ref()?.process_group().identity()
     }
 }
 
@@ -455,7 +453,7 @@ impl Turn {
             // the CLI waits on the user's answer, so its silence is not a stall
             Step::Silent if self.questions.open.load(Ordering::SeqCst) > 0 => {}
             Step::Silent => {
-                process::kill_group(self.control.group);
+                self.control.group.kill().ok();
                 self.finish(
                     ProviderEvent::Failed(AGENT_STOPPED_RESPONDING.to_owned()),
                     false,
