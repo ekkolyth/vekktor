@@ -196,7 +196,7 @@ pub async fn start_up(home: &Path) -> laravel::Result<()> {
 /// Migrates, recovers what a dead runner left, then runs `serve` and `queue:work` until `stop`,
 /// restarting either when it dies. Returns the process exit code.
 pub async fn run(home: &Path, exe: &Path, stop: impl Future<Output = ()>) -> laravel::Result<u8> {
-    if let Some(pid) = live_pid(home) {
+    if let Some(pid) = protocol::home::live_daemon_pid(home, exe) {
         tracing::error!(pid, "runner already running");
         return Ok(1);
     }
@@ -290,18 +290,6 @@ fn child(kind: Kind, name: &'static str, arguments: &[&str]) -> Child {
         restart_at: None,
         backoff: Backoff::new(),
     }
-}
-
-/// The pid in the pid file, when that process is alive. Our own pid is stale: a restarted
-/// container can reuse the pid its previous run recorded.
-fn live_pid(home: &Path) -> Option<i32> {
-    let pid = std::fs::read_to_string(pid_file(home))
-        .ok()?
-        .trim()
-        .parse::<i32>()
-        .ok()
-        .filter(|pid| *pid > 0 && u32::try_from(*pid).ok() != Some(std::process::id()))?;
-    platform::alive(pid as u32).then_some(pid)
 }
 
 fn write_atomically(path: &Path, contents: &str) -> std::io::Result<()> {

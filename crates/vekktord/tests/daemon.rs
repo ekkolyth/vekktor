@@ -183,7 +183,27 @@ fn the_recorded_port_is_reused_while_free() {
 
 #[cfg(unix)]
 #[laravel::test]
-async fn a_live_pid_file_refuses_a_second_runner(_app: Application) -> laravel::Result<()> {
+async fn a_matching_executable_refuses_a_second_runner(_app: Application) -> laravel::Result<()> {
+    let home = tempfile::tempdir()?;
+    std::fs::write(
+        app::daemon::pid_file(home.path()),
+        std::os::unix::process::parent_id().to_string(),
+    )?;
+    let _processes = process::fake();
+    let _queue = queue::fake();
+    let parent = platform::executable(std::os::unix::process::parent_id()).unwrap();
+    assert_eq!(
+        app::daemon::run(home.path(), &parent, std::future::ready(())).await?,
+        1
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[laravel::test]
+async fn an_unrelated_live_process_does_not_block_startup(
+    _app: Application,
+) -> laravel::Result<()> {
     let home = tempfile::tempdir()?;
     std::fs::write(
         app::daemon::pid_file(home.path()),
@@ -192,8 +212,13 @@ async fn a_live_pid_file_refuses_a_second_runner(_app: Application) -> laravel::
     let _processes = process::fake();
     let _queue = queue::fake();
     assert_eq!(
-        app::daemon::run(home.path(), Path::new(EXE), std::future::pending()).await?,
-        1
+        app::daemon::run(
+            home.path(),
+            Path::new(EXE),
+            laravel::task::sleep(1.seconds())
+        )
+        .await?,
+        0
     );
     Ok(())
 }
