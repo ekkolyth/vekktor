@@ -789,3 +789,55 @@ impl CodexChecklist {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::checklist::instructions::checklist_instructions;
+
+    #[test]
+    fn instruction_examples_parse_as_tasks_and_assignments() {
+        let instructions = checklist_instructions(protocol::Provider::Codex);
+        let plan: Vec<_> = instructions
+            .lines()
+            .filter(|line| line.contains("[[vktr:task="))
+            .map(|line| TurnPlanStep {
+                step: line.to_owned(),
+                status: TurnPlanStepStatus::Pending,
+            })
+            .collect();
+        let run = Run {
+            id: "turn".into(),
+            agent_id: "root".into(),
+            checklist_id: "checklist".into(),
+            provider: ChecklistProvider::Codex,
+            parent_agent_id: None,
+            assigned_task_id: None,
+            execution_state: ExecutionState::Running,
+        };
+        let tasks = read_tasks(&plan, &run).unwrap();
+        let [parent, child, choice] = tasks.as_slice() else {
+            panic!("unexpected examples: {tasks:?}")
+        };
+        assert_eq!(child.parent_task_id.as_ref(), Some(&parent.id));
+        assert_eq!(choice.status, ChecklistTaskStatus::Blocked);
+        assert_eq!(choice.blocked_on, Some(BlockedOn::UserInput));
+        assert_eq!(choice.status_explanation.as_deref(), Some("Awaiting input"));
+
+        let markers: Vec<_> = instructions
+            .split_whitespace()
+            .map(|word| word.trim_end_matches(['.', ',']))
+            .filter(|word| word.starts_with("[[vktr:assign=") && !word.contains("<ref>"))
+            .collect();
+        let [brief, explanation] = markers.as_slice() else {
+            panic!("unexpected assignments: {markers:?}")
+        };
+        assert_eq!(ASSIGNMENT_LINE.captures(brief).unwrap()[1], parent.id);
+        let marker = ASSIGNMENT_MARKER.captures(explanation).unwrap();
+        assert_eq!(marker[1], parent.id);
+        assert_eq!(
+            decode_component(&marker[2]).as_deref(),
+            Some("/root/parser_worker")
+        );
+    }
+}
