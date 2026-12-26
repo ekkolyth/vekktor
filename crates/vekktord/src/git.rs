@@ -44,7 +44,7 @@ pub fn resolved(path: &Path) -> PathBuf {
 
 /// Package-manager caches under the user's home that setup commands and git may write to.
 pub fn user_cache_dirs() -> Vec<PathBuf> {
-    let user_home = resolved(&platform::user_home().unwrap_or_default());
+    let user_home = crate::home::user_home();
     [
         user_home.join(".cache"),
         user_home.join(".bun/install/cache"),

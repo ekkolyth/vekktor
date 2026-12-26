@@ -509,7 +509,7 @@ pub fn policy(
     git_dirs: Option<&GitDirs>,
     thread_id: Ulid,
 ) -> sandbox::Policy {
-    let user_home = git::resolved(&platform::user_home().unwrap_or_default());
+    let user_home = crate::home::user_home();
     let mut writable = vec![cwd.to_path_buf()];
     writable.extend(git_dirs.map(|dirs| dirs.common.clone()));
     writable.extend(crate::provider_sandbox::config_paths(&user_home));

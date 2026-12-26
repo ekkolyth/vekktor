@@ -13,10 +13,6 @@ use crate::git;
 // hidden, the provider config stays writable for sign-in, and there is no memory cap, which
 // needs a user systemd.
 
-fn user_home() -> PathBuf {
-    git::resolved(&platform::user_home().unwrap_or_default())
-}
-
 /// The provider config a turn and a sign-in write, symlinks resolved.
 pub fn config_paths(user_home: &Path) -> Vec<PathBuf> {
     [".claude", ".claude.json", ".codex"]
@@ -28,7 +24,7 @@ pub fn config_paths(user_home: &Path) -> Vec<PathBuf> {
 pub fn policy() -> sandbox::Policy {
     let home = git::runner_home();
     sandbox::Policy {
-        writable: config_paths(&user_home()),
+        writable: config_paths(&crate::home::user_home()),
         // the managed Codex install
         readable: vec![home.join("tools")],
         hidden: vec![home],
@@ -60,7 +56,7 @@ pub fn wrap(
     args: &[OsString],
     cwd: &Path,
 ) -> anyhow::Result<sandbox::WrappedCommand> {
-    create_config(&user_home())?;
+    create_config(&crate::home::user_home())?;
     sandbox::native().wrap(program, args, &git::resolved(cwd), &policy())
 }
 

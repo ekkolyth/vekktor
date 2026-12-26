@@ -361,13 +361,9 @@ pub async fn read(provider: protocol::Provider) -> laravel::Result<()> {
     .await
 }
 
-fn user_home() -> PathBuf {
-    platform::user_home().unwrap_or_default()
-}
-
 /// A bare session: no hooks, no MCP servers, no permission callback. It only reads usage.
 async fn read_claude() -> UsageRead {
-    let cwd = user_home();
+    let cwd = crate::home::user_home();
     let cli_path = PathBuf::from("claude");
     let temp_dirs = Arc::new(Mutex::new(Vec::new()));
     let wrap_dirs = temp_dirs.clone();
@@ -460,7 +456,7 @@ async fn read_codex() -> UsageRead {
 
 /// A sandboxed `codex app-server` in the user's home.
 pub fn spawn_codex(binary: &Path) -> anyhow::Result<CodexClient> {
-    let home = user_home();
+    let home = crate::home::user_home();
     let command = provider_sandbox::wrap(binary, &["app-server".into()], &home)?;
     CodexClient::spawn(&command, &home, &[])
 }

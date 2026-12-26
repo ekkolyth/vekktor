@@ -31,14 +31,10 @@ pub fn is_provider_session_id(id: &str) -> bool {
         })
 }
 
-fn user_home() -> PathBuf {
-    platform::user_home().unwrap_or_default()
-}
-
 pub fn delete_claude_session(session_id: &str) -> anyhow::Result<()> {
     let config = std::env::var_os("CLAUDE_CONFIG_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| user_home().join(".claude"));
+        .unwrap_or_else(|| crate::home::user_home().join(".claude"));
     delete_claude_session_in(&config, session_id)
 }
 

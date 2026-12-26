@@ -40,7 +40,7 @@ const AUTH_LINK: &str = "https://claude.ai/oauth/authorize?";
 /// Drives a sandboxed `claude auth login --claudeai` in a pseudo-terminal: posts its authorize
 /// link, then types the code the user pastes.
 pub async fn claude(task_id: Ulid, bin: &Path) -> laravel::Result<()> {
-    let home = platform::user_home().unwrap_or_default();
+    let home = crate::home::user_home();
     let arguments: Vec<OsString> = script_arguments(bin).into_iter().map(Into::into).collect();
     let wrapped = match provider_sandbox::wrap(Path::new("script"), &arguments, &home) {
         Ok(wrapped) => wrapped,

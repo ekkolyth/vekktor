@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use laravel::cache;
 use laravel::db::{self, Json};
@@ -37,17 +37,13 @@ struct Probe {
 
 /// Probes both providers and stores what it found. Usage is left as it was.
 pub async fn refresh() -> laravel::Result<()> {
-    let (user_home, runner_home) = (user_home(), git::runner_home());
+    let (user_home, runner_home) = (crate::home::user_home(), git::runner_home());
     let (claude, codex) = futures::join!(
         probe_claude(&user_home),
         probe_codex(&user_home, &runner_home)
     );
     store(Provider::Claude, claude).await?;
     store(Provider::Codex, codex).await
-}
-
-fn user_home() -> PathBuf {
-    platform::user_home().unwrap_or_default()
 }
 
 async fn probe_claude(user_home: &Path) -> Probe {
