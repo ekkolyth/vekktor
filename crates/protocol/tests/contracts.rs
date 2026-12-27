@@ -36,8 +36,10 @@ macro_rules! samples {
 
 samples! {
     "add-pr-link.json" => AddPrLink,
+    "answer-approval.json" => AnswerApproval,
     "answer-question.json" => AnswerQuestion,
     "answer-secret.json" => AnswerSecret,
+    "change-approval.json" => Change,
     "change-attachment.json" => Change,
     "change-checklist-agent-run.json" => Change,
     "change-checklist-task.json" => Change,

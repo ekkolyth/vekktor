@@ -32,6 +32,7 @@ pub struct HookMatcher {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ToolPermissionContext {
+    pub agent_id: Option<String>,
     pub tool_use_id: Option<String>,
     pub permission_suggestions: Option<Value>,
 }
@@ -52,6 +53,7 @@ pub enum PermissionResult {
     /// `updated_input` replaces the tool input; `None` keeps the original.
     Allow {
         updated_input: Option<Value>,
+        updated_permissions: Option<Vec<Value>>,
     },
     Deny {
         message: String,

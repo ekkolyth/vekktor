@@ -52,6 +52,7 @@ fn invalid_ids_and_symlinked_projects_are_refused() {
 
 fn create_body(id: ThreadId) -> protocol::CreateThread {
     protocol::CreateThread {
+        permission_mode: Default::default(),
         command_id: support::command_id(),
         id,
         project_id: None,

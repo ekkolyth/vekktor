@@ -76,6 +76,7 @@ impl Provider for CodexProvider {
             stall: self.stall,
             skills_root,
             carry: Arc::new(Mutex::new(Carry {
+                grants: Vec::new(),
                 thread_id: config.resume.clone(),
                 usage_resets_at: None,
             })),
@@ -88,6 +89,7 @@ impl Provider for CodexProvider {
 
 /// What a session keeps between sends: every send starts a new `codex app-server` process.
 struct Carry {
+    grants: Vec<Value>,
     thread_id: Option<String>,
     usage_resets_at: Option<protocol::Timestamp>,
 }
@@ -201,6 +203,7 @@ impl Session for CodexSession {
             let mut turn = CodexTurn::new(
                 Launch {
                     cwd: self.config.cwd.to_string_lossy().into_owned(),
+                    permission_mode: self.config.permission_mode,
                     model: self.config.model.clone(),
                     instructions: (!self.config.instructions.is_empty())
                         .then(|| self.config.instructions.clone()),
@@ -305,7 +308,10 @@ struct Run {
     done: bool,
 }
 
-type Asked = (Value, Vec<AskedQuestion>, AskReply);
+enum Asked {
+    Question(Value, Vec<AskedQuestion>, AskReply),
+    Approval(Value, Value),
+}
 
 enum Step {
     Interrupt,
@@ -334,7 +340,15 @@ impl Run {
                 self.ask(request);
                 return;
             }
-            Step::Answer((id, asked, reply)) => {
+            Step::Answer(Asked::Approval(id, result)) => {
+                if let Some(client) = &self.client
+                    && let Err(error) = client.respond(&id, result)
+                {
+                    tracing::warn!(%error,"failed to answer codex approval");
+                }
+                return;
+            }
+            Step::Answer(Asked::Question(id, asked, reply)) => {
                 self.answer(&id, &asked, reply);
                 return;
             }
@@ -361,6 +375,43 @@ impl Run {
     }
 
     fn ask(&mut self, request: ServerRequest) {
+        if request.method != codex_app_server::REQUEST_USER_INPUT {
+            let Some(handler) = self.handler.clone() else {
+                self.respond_error(&request.id, "approvals are not available");
+                return;
+            };
+            let Some(approval) = approval_request(&request, self.turn.thread_id()) else {
+                self.respond_error(&request.id, "invalid approval request");
+                return;
+            };
+            let kind = approval.kind;
+            let carry = self.carry.clone();
+            let grant = grant_key(&request.params, &approval);
+            let reuse = grant
+                .as_ref()
+                .is_some_and(|key| carry.lock().expect("carry lock").grants.contains(key));
+            let reply = async move {
+                if reuse {
+                    return (protocol::ApprovalDecision::Accept, None);
+                }
+                let answer = handler.approve(approval).await;
+                if answer.0 == protocol::ApprovalDecision::AcceptAlways
+                    && let Some(key) = grant
+                {
+                    carry.lock().expect("carry lock").grants.push(key);
+                    return (protocol::ApprovalDecision::Accept, None);
+                }
+                answer
+            };
+            self.asks.push(
+                async move {
+                    let (decision, _) = reply.await;
+                    Asked::Approval(request.id, approval_result(kind, decision, &request.params))
+                }
+                .boxed(),
+            );
+            return;
+        }
         let params = serde_json::from_value::<ToolRequestUserInputParams>(request.params).ok();
         let (Some(handler), Some(params)) = (self.handler.clone(), params) else {
             self.respond_error(&request.id, "questions are not available");
@@ -372,7 +423,7 @@ impl Run {
             questions: asked.clone(),
         });
         self.asks
-            .push(async move { (request.id, asked, reply.await) }.boxed());
+            .push(async move { Asked::Question(request.id, asked, reply.await) }.boxed());
     }
 
     fn answer(&self, id: &Value, asked: &[AskedQuestion], reply: AskReply) {
@@ -475,6 +526,103 @@ async fn exit_message(client: Option<Arc<CodexClient>>) -> String {
     }
 }
 
+// A grant matches one exact command and working directory, including the requesting agent.
+// Never apply it to a human checkpoint, stdin, or a request for network access.
+fn grant_key(params: &Value, approval: &questions::ApprovalRequest) -> Option<Value> {
+    if !approval
+        .choices
+        .contains(&protocol::ApprovalDecision::AcceptAlways)
+    {
+        return None;
+    }
+    let mut key = params.clone();
+    let fields = key.as_object_mut()?;
+    for field in ["itemId", "turnId", "approvalId", "startedAtMs"] {
+        fields.remove(field);
+    }
+    Some(key)
+}
+
+fn approval_request(
+    request: &ServerRequest,
+    root: Option<&str>,
+) -> Option<questions::ApprovalRequest> {
+    use codex_app_server::generated::serverrequest::ServerRequest as Wire;
+    use protocol::{ApprovalDecision as D, ApprovalKind as K};
+    use serde_json::json;
+    let params = &request.params;
+    let parsed = serde_json::from_value::<Wire>(
+        json!({"id":request.id,"method":request.method,"params":params}),
+    )
+    .ok()?;
+    let (kind, prompt) = match parsed {
+        Wire::ItemCommandExecutionRequestApproval { .. } => (K::Command, "Run this command?"),
+        Wire::ItemFileChangeRequestApproval { .. } => (K::FileChange, "Allow file changes?"),
+        Wire::ItemPermissionsRequestApproval { .. } => (K::Permission, "Grant these permissions?"),
+        Wire::McpServerElicitationRequest { .. } => (K::McpElicitation, "Allow this MCP request?"),
+        _ => return None,
+    };
+    let mut choices = vec![D::Accept, D::Decline];
+    if kind != K::McpElicitation && params["kind"] != "humanCommand" {
+        choices.insert(1, D::AcceptForSession);
+    }
+    if kind != K::Permission {
+        choices.push(D::Cancel);
+    }
+    if let Some(offered) = params["availableDecisions"].as_array() {
+        choices.retain(|d| offered.contains(&approval_result(kind, *d, params)["decision"]));
+    }
+    if kind == K::Command
+        && params["kind"] == "command"
+        && params["command"].is_string()
+        && params["cwd"].is_string()
+        && params["networkApprovalContext"].is_null()
+        && params["proposedExecpolicyAmendment"].is_array()
+        && choices.contains(&D::Accept)
+        && choices.contains(&D::AcceptForSession)
+    {
+        choices.insert(2, D::AcceptAlways);
+    }
+    if choices.is_empty() {
+        return None;
+    }
+    Some(questions::ApprovalRequest {
+        tool_use_id: params["approvalId"]
+            .as_str()
+            .or_else(|| params["itemId"].as_str())
+            .map(str::to_owned)
+            .unwrap_or_else(|| request.id.to_string()),
+        subagent: params["threadId"]
+            .as_str()
+            .filter(|id| Some(*id) != root)
+            .map(str::to_owned),
+        kind,
+        prompt: prompt.into(),
+        details: Some(params.to_string()),
+        choices,
+    })
+}
+
+fn approval_result(
+    kind: protocol::ApprovalKind,
+    decision: protocol::ApprovalDecision,
+    params: &Value,
+) -> Value {
+    use protocol::{ApprovalDecision as D, ApprovalKind as K};
+    use serde_json::json;
+    match kind {
+        K::Permission => {
+            json!({"permissions":if matches!(decision,D::Accept|D::AcceptForSession){params["permissions"].clone()}else{json!({})},"scope":if decision==D::AcceptForSession{"session"}else{"turn"}})
+        }
+        K::McpElicitation => {
+            json!({"action":match decision{D::Accept=>"accept",D::Decline=>"decline",_=>"cancel"},"content":if decision==D::Accept && params["mode"]=="form"{json!({})}else{Value::Null},"_meta":null})
+        }
+        _ => {
+            json!({"decision":match decision{D::Accept=>"accept",D::AcceptForSession=>"acceptForSession",D::Decline=>"decline",_=>"cancel"}})
+        }
+    }
+}
+
 async fn next_input(
     notifications: &mut BoxStream<'static, ServerNotification>,
     requests: &mut FuturesUnordered<BoxFuture<'static, Reply>>,
@@ -486,5 +634,29 @@ async fn next_input(
         Some(reply) = requests.next(), if !requests.is_empty() => Step::Reply(reply),
         Some(request) = server_requests.next() => Step::Question(request),
         Some(asked) = asks.next(), if !asks.is_empty() => Step::Answer(asked),
+    }
+}
+
+#[cfg(test)]
+mod approval_tests {
+    use super::*;
+    use protocol::ApprovalDecision as D;
+    use serde_json::json;
+
+    #[test]
+    fn human_approval_never_offers_reuse() {
+        let request = ServerRequest {
+            id: json!(7),
+            method: "item/commandExecution/requestApproval".into(),
+            params: json!({"kind":"humanCommand","itemId":"item","approvalId":"callback","startedAtMs":10,"threadId":"child","turnId":"turn","command":"pwd"}),
+        };
+        let approval = approval_request(&request, Some("root")).unwrap();
+        assert_eq!(approval.choices, [D::Accept, D::Decline, D::Cancel]);
+        assert_eq!(approval.subagent.as_deref(), Some("child"));
+        assert_eq!(approval.tool_use_id, "callback");
+        assert_eq!(
+            approval_result(approval.kind, D::Decline, &request.params),
+            json!({"decision":"decline"})
+        );
     }
 }

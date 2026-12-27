@@ -217,6 +217,7 @@ async fn can_use_tool_allow_and_deny() {
         async move {
             Ok(if input["command"] == "ls" {
                 PermissionResult::Allow {
+                    updated_permissions: None,
                     updated_input: None,
                 }
             } else {

@@ -86,6 +86,7 @@ impl Callbacks {
         let tool_name = request["tool_name"].as_str().unwrap_or_default().to_owned();
         let input = request["input"].clone();
         let context = ToolPermissionContext {
+            agent_id: request["agent_id"].as_str().map(str::to_owned),
             tool_use_id: request["tool_use_id"].as_str().map(str::to_owned),
             permission_suggestions: Some(request["permission_suggestions"].clone())
                 .filter(|suggestions| !suggestions.is_null()),
@@ -94,8 +95,16 @@ impl Callbacks {
             .await
             .map_err(|error| format!("{error:#}"))?;
         Ok(match result {
-            PermissionResult::Allow { updated_input } => {
-                json!({ "behavior": "allow", "updatedInput": updated_input.unwrap_or(input) })
+            PermissionResult::Allow {
+                updated_input,
+                updated_permissions,
+            } => {
+                let mut result =
+                    json!({ "behavior": "allow", "updatedInput": updated_input.unwrap_or(input) });
+                if let Some(rules) = updated_permissions {
+                    result["updatedPermissions"] = Value::Array(rules);
+                }
+                result
             }
             PermissionResult::Deny { message, interrupt } => {
                 let mut denial = json!({ "behavior": "deny", "message": message });

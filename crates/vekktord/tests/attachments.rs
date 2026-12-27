@@ -292,6 +292,7 @@ async fn sending_claims_staged_uploads(app: Application) -> laravel::Result<()> 
     let staged = upload(&app, &token, thread, "a.txt").await;
 
     let body = protocol::CreateThread {
+        permission_mode: Default::default(),
         command_id: support::command_id(),
         id: thread,
         project_id: None,
@@ -344,6 +345,7 @@ async fn an_expired_upload_cannot_be_sent(app: Application) -> laravel::Result<(
     app.travel(laravel::time::ToSpan::minutes(61));
 
     let body = protocol::CreateThread {
+        permission_mode: Default::default(),
         command_id: support::command_id(),
         id: thread,
         project_id: None,
@@ -368,6 +370,7 @@ async fn removing_a_queued_message_deletes_its_files(app: Application) -> larave
     let token = support::token().await;
     let thread = ThreadId(laravel::str::Ulid::new());
     let body = protocol::CreateThread {
+        permission_mode: Default::default(),
         command_id: support::command_id(),
         id: thread,
         project_id: None,

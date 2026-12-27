@@ -1,4 +1,5 @@
 mod activity;
+mod approval_card;
 mod attachment_preview;
 mod details_row;
 mod file_link;
@@ -612,9 +613,13 @@ impl Render for ThreadView {
             .map(|secret| secret_card::render(self, &view, secret, cx))
             .collect::<Vec<_>>();
 
-        let attention = match store.open_question(self.thread_id) {
-            Some(question) => question_card::render(self, &view, question, cx),
-            None => self.checklist.clone().into_any_element(),
+        let attention = if let Some(row) = store.open_approval(self.thread_id) {
+            approval_card::render(&self.runner, row, cx)
+        } else {
+            match store.open_question(self.thread_id) {
+                Some(question) => question_card::render(self, &view, question, cx),
+                None => self.checklist.clone().into_any_element(),
+            }
         };
         let setup_alert = details_row::setup_alert(&self.runner, thread, store);
         let details = details_row::render(&self.runner, thread, store, cx);
@@ -2082,6 +2087,30 @@ pub(crate) mod tests {
         question
     }
 
+    #[gpui_kit::test]
+    fn a_subagent_approval_answers_the_right_request(cx: &mut TestAppContext) {
+        let fixture = open_thread(cx);
+        let change: protocol::Change = sample("change-approval.json");
+        let Some(protocol::Entity::Approval(mut row)) = change.row else {
+            panic!("approval sample")
+        };
+        row.thread_id = fixture.thread;
+        row.subagent = Some("Reviewer".into());
+        let id = row.id.0;
+        let route = format!("POST /api/approvals/{id}/answer");
+        fixture.daemon.respond(&route, 204, serde_json::Value::Null);
+        push(&fixture, 90_510, protocol::Entity::Approval(row), cx);
+        click_id(&fixture, format!("approval-{id}-Decline"), cx);
+        let posts: Vec<protocol::AnswerApproval> = fixture
+            .daemon
+            .requests()
+            .into_iter()
+            .filter(|request| request.0 == route)
+            .map(|request| serde_json::from_slice(&request.2).unwrap())
+            .collect();
+        assert_eq!(posts.len(), 1);
+        assert_eq!(posts[0].decision, protocol::ApprovalDecision::Decline);
+    }
     fn open_question_fixture(cx: &mut TestAppContext, answer_status: u16) -> (Fixture, String) {
         let question = two_step_question();
         let route = format!(

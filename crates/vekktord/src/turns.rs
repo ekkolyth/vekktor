@@ -245,7 +245,7 @@ async fn drive(
     writer: &mut TurnWriter,
     factory: &ProviderFactory,
 ) -> laravel::Result<TurnEnd> {
-    let (asker, mut asks) = questions::asker();
+    let (asker, mut asks, mut approvals) = questions::asker();
     prompt.questions = Some(Arc::new(asker));
     let config = session_config(turn, thread, worktree, capability).await?;
     let provider = factory.provider(thread.provider.into());
@@ -277,6 +277,8 @@ async fn drive(
     // open questions the provider is waiting on; dropping a sender answers it `Expired`
     let mut waiting: Vec<(Ulid, oneshot::Sender<AskReply>)> = Vec::new();
     let mut asks_open = true;
+    let mut approvals_open = true;
+    let mut pending: Vec<(Ulid, oneshot::Sender<questions::ApprovalReply>)> = Vec::new();
     let end = loop {
         laravel::task::select! {
             event = events.next() => {
@@ -290,6 +292,14 @@ async fn drive(
                     coalescer.mark(laravel::now().timestamp());
                 }
             }
+            approval = approvals.next(), if approvals_open => match approval {
+                Some((request, reply)) if !interrupted => {
+                    let id = crate::approvals::open(thread.id, turn.id, &request).await?;
+                    pending.push((id, reply));
+                }
+                Some(_) => {},
+                None => approvals_open = false,
+            },
             asked = asks.next(), if asks_open => match asked {
                 Some((request, reply)) => {
                     let question_id = questions::open(thread.id, turn.id, &request).await?;
@@ -307,6 +317,7 @@ async fn drive(
             _ = interrupt_checks.tick() => {
                 if !interrupted && Turn::find_or_fail(turn.id).await?.interrupt_requested {
                     interrupted = true;
+                    pending.clear();
                     // unblocks a provider parked in its ask callback; the rows stay Open
                     for (_, reply) in waiting.drain(..) {
                         let _ = reply.send(AskReply::Expired);
@@ -319,6 +330,7 @@ async fn drive(
                 if !interrupted {
                     deliver_steers(turn, thread, &mut **lease, &mut delivered).await?;
                     settle_questions(&mut waiting).await?;
+                    settle_approvals(&mut pending).await?;
                     // a value handed over now must be known before the reply's next event
                     writer.reload_redactions().await?;
                 }
@@ -332,6 +344,22 @@ async fn drive(
     drop(events);
     drop(lease);
     Ok(end)
+}
+
+async fn settle_approvals(
+    pending: &mut Vec<(Ulid, oneshot::Sender<questions::ApprovalReply>)>,
+) -> laravel::Result<()> {
+    for index in (0..pending.len()).rev() {
+        let Some(row) = crate::models::Approval::find(pending[index].0).await? else {
+            pending.swap_remove(index);
+            continue;
+        };
+        if let Some(Json(decision)) = row.decision {
+            let (_, reply) = pending.swap_remove(index);
+            let _ = reply.send((decision, row.feedback));
+        }
+    }
+    Ok(())
 }
 
 /// Hands each settled question's reply to the provider waiting on it. An answer the provider no
@@ -481,6 +509,7 @@ async fn session_config(
     ]
     .join("\n\n");
     Ok(SessionConfig {
+        permission_mode: thread.permission_mode.0,
         policy: policy(&home, &cwd, git_dirs.as_ref(), thread.id),
         cwd,
         sandbox: Arc::from(sandbox::native()),

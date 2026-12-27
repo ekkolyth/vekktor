@@ -6,6 +6,14 @@ use protocol::{AnswerQuestion, CommandOnly, QuestionId};
 use crate::http::input;
 use crate::questions;
 
+pub async fn answer_approval(
+    Params(id): Params<Ulid>,
+    request: Request,
+) -> laravel::Result<NoContent> {
+    crate::approvals::answer(id, input::body(&request)?).await?;
+    Ok(NoContent)
+}
+
 pub async fn answer(Params(id): Params<Ulid>, request: Request) -> laravel::Result<NoContent> {
     let input: AnswerQuestion = input::body(&request)?;
     questions::answer(QuestionId(id), input).await?;

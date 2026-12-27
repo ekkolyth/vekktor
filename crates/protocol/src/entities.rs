@@ -205,6 +205,8 @@ pub struct Worktree {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Thread {
+    #[serde(default)]
+    pub permission_mode: PermissionMode,
     pub id: ThreadId,
     pub project_id: Option<ProjectId>,
     pub worktree_id: Option<WorktreeId>,
@@ -483,4 +485,50 @@ pub struct ChecklistAgentRun {
     pub parent_agent_id: Option<String>,
     pub assigned_task_id: Option<String>,
     pub execution_state: ExecutionState,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionMode {
+    Supervised,
+    AutoAcceptEdits,
+    Auto,
+    #[default]
+    FullAccess,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalKind {
+    Command,
+    FileRead,
+    FileChange,
+    McpElicitation,
+    Permission,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalDecision {
+    Accept,
+    AcceptForSession,
+    AcceptAlways,
+    Decline,
+    Cancel,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Approval {
+    pub id: crate::ApprovalId,
+    pub thread_id: ThreadId,
+    pub turn_id: TurnId,
+    pub tool_use_id: String,
+    pub subagent: Option<String>,
+    pub kind: ApprovalKind,
+    pub prompt: String,
+    pub details: Option<String>,
+    pub choices: Vec<ApprovalDecision>,
+    pub decision: Option<ApprovalDecision>,
+    pub created_at: Timestamp,
+    pub answered_at: Option<Timestamp>,
 }

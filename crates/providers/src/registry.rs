@@ -12,6 +12,7 @@ use tokio::task::AbortHandle;
 /// What a stored session was opened with; a request with another key gets a new session.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionKey {
+    pub permission_mode: protocol::PermissionMode,
     pub cwd: PathBuf,
     pub model: String,
     pub instructions: String,
@@ -21,6 +22,7 @@ pub struct SessionKey {
 impl SessionKey {
     fn of(config: &SessionConfig) -> Self {
         Self {
+            permission_mode: config.permission_mode,
             cwd: config.cwd.clone(),
             model: config.model.clone(),
             instructions: config.instructions.clone(),
@@ -224,6 +226,7 @@ mod tests {
 
     fn config() -> SessionConfig {
         SessionConfig {
+            permission_mode: Default::default(),
             cwd: std::env::temp_dir(),
             sandbox: sandbox::native().into(),
             policy: sandbox::Policy::default(),

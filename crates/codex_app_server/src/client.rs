@@ -389,7 +389,14 @@ fn handle_frame(
     let method = frame.get("method").and_then(Value::as_str);
     match (frame.get("id"), method) {
         (Some(id), Some(method)) => {
-            if method == REQUEST_USER_INPUT {
+            if matches!(
+                method,
+                REQUEST_USER_INPUT
+                    | "item/commandExecution/requestApproval"
+                    | "item/fileChange/requestApproval"
+                    | "item/permissions/requestApproval"
+                    | "mcpServer/elicitation/request"
+            ) {
                 let request = ServerRequest {
                     id: id.clone(),
                     method: method.to_owned(),

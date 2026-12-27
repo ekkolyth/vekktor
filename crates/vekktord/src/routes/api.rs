@@ -38,6 +38,7 @@ pub fn routes(route: &mut Router) {
         route.post("/queued/{queued}/edit/cancel", queued::cancel_edit);
         route.post("/threads/{thread}/pr-links", pr_links::store);
         route.delete("/pr-links/{pr_link}", pr_links::destroy);
+        route.post("/approvals/{approval}/answer", questions::answer_approval);
         route.post("/questions/{question}/answer", questions::answer);
         route.post("/questions/{question}/dismiss", questions::dismiss);
         route.post("/questions/{question}/resume", questions::resume);

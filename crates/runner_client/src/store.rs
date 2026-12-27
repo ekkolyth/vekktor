@@ -2,11 +2,11 @@ use std::collections::{HashMap, HashSet};
 
 use gpui_kit::{Context, EventEmitter};
 use protocol::{
-    Attachment, Change, ChangeOp, Checklist, ChecklistAgentRun, ChecklistTask, Entity, EntityKind,
-    Message, MessageId, MessagePage, PrLink, PrLinkId, Project, ProjectId, ProviderStatus,
-    ProviderTask, ProviderTaskId, Question, QuestionId, QuestionStatus, QueuedMessage,
-    QueuedMessageId, Secret, SecretId, SecretStatus, Snapshot, Thread, ThreadId, ToolEvent, Turn,
-    TurnId, Worktree, WorktreeId,
+    Approval, ApprovalId, Attachment, Change, ChangeOp, Checklist, ChecklistAgentRun,
+    ChecklistTask, Entity, EntityKind, Message, MessageId, MessagePage, PrLink, PrLinkId, Project,
+    ProjectId, ProviderStatus, ProviderTask, ProviderTaskId, Question, QuestionId, QuestionStatus,
+    QueuedMessage, QueuedMessageId, Secret, SecretId, SecretStatus, Snapshot, Thread, ThreadId,
+    ToolEvent, Turn, TurnId, Worktree, WorktreeId,
 };
 
 use crate::ConnectionState;
@@ -24,7 +24,8 @@ pub struct RunnerStore {
     turns: HashMap<TurnId, Turn>,
     queued: HashMap<QueuedMessageId, QueuedMessage>,
     secrets: HashMap<SecretId, Secret>,
-    /// Open questions come from the snapshot, settled ones from message pages.
+    /// Open approvals and questions come from the snapshot, settled ones from message pages.
+    approvals: HashMap<ApprovalId, Approval>,
     questions: HashMap<QuestionId, Question>,
     pr_links: HashMap<PrLinkId, PrLink>,
     /// Attachments staged for a queued message, which has no transcript entry yet.
@@ -183,6 +184,11 @@ impl RunnerStore {
             .into_iter()
             .map(|row| (row.id, row))
             .collect();
+        self.approvals = snapshot
+            .open_approvals
+            .into_iter()
+            .map(|row| (row.id, row))
+            .collect();
         self.questions = snapshot
             .open_questions
             .into_iter()
@@ -237,6 +243,9 @@ impl RunnerStore {
             self.checklists
                 .entry(checklist.id.clone())
                 .or_insert(checklist);
+        }
+        for row in page.approvals.drain(..) {
+            self.approvals.entry(row.id).or_insert(row);
         }
         for row in page.questions.drain(..) {
             self.questions.entry(row.id).or_insert(row);
@@ -302,6 +311,11 @@ impl RunnerStore {
             Entity::Secret(secret) => {
                 let thread = secret.thread_id;
                 self.secrets.insert(secret.id, secret);
+                cx.emit(StoreEvent::ThreadUpdated(thread));
+            }
+            Entity::Approval(approval) => {
+                let thread = approval.thread_id;
+                self.approvals.insert(approval.id, approval);
                 cx.emit(StoreEvent::ThreadUpdated(thread));
             }
             Entity::Question(question) => {
@@ -498,6 +512,9 @@ impl RunnerStore {
                     self.queued.remove(&id)
                 })
                 .map(|row| row.thread_id),
+            EntityKind::Approval => parse(id)
+                .and_then(|id| self.approvals.remove(&id))
+                .map(|row| row.thread_id),
             EntityKind::Question => parse(id)
                 .and_then(|id| self.questions.remove(&id))
                 .map(|row| row.thread_id),
@@ -616,6 +633,7 @@ impl RunnerStore {
         self.turns.retain(|_, row| row.thread_id != thread);
         self.queued.retain(|_, row| row.thread_id != thread);
         self.secrets.retain(|_, row| row.thread_id != thread);
+        self.approvals.retain(|_, row| row.thread_id != thread);
         self.questions.retain(|_, row| row.thread_id != thread);
         self.pr_links.retain(|_, row| row.thread_id != thread);
         for rows in self.queued_attachments.values_mut() {
@@ -677,6 +695,10 @@ impl RunnerStore {
                 .and_then(|id| self.secrets.get(&id))
                 .cloned()
                 .map(Entity::Secret),
+            EntityKind::Approval => parse(id)
+                .and_then(|id| self.approvals.get(&id))
+                .cloned()
+                .map(Entity::Approval),
             EntityKind::Question => parse(id)
                 .and_then(|id| self.questions.get(&id))
                 .cloned()
@@ -812,6 +834,23 @@ impl RunnerStore {
         secrets
     }
 
+    pub fn open_approval(&self, thread_id: ThreadId) -> Option<&Approval> {
+        self.approvals
+            .values()
+            .filter(|row| row.thread_id == thread_id && row.decision.is_none())
+            .min_by_key(|row| (row.created_at, row.id))
+    }
+
+    /// Oldest first.
+    pub fn settled_approvals(&self, thread_id: ThreadId) -> Vec<&Approval> {
+        let mut approvals: Vec<&Approval> = self
+            .approvals
+            .values()
+            .filter(|row| row.thread_id == thread_id && row.decision.is_some())
+            .collect();
+        approvals.sort_by_key(|row| (row.created_at, row.id));
+        approvals
+    }
     /// A thread has at most one open question in practice; the oldest is the pick.
     pub fn open_question(&self, thread_id: ThreadId) -> Option<&Question> {
         self.questions

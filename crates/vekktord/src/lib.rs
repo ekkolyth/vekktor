@@ -1,4 +1,5 @@
 mod app;
+pub mod approvals;
 pub mod attachments;
 pub mod auth;
 pub mod changes;

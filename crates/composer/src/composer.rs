@@ -26,7 +26,13 @@ use gpui_kit::{
     Pixels, Render, SharedString, Styled as _, Subscription, Window, anchored, deferred, div,
     prelude::FluentBuilder as _, px,
 };
-use protocol::{AttachmentId, Provider, ThreadId};
+use protocol::{AttachmentId, PermissionMode, Provider, ThreadId};
+const MODES: [(PermissionMode, &str); 4] = [
+    (PermissionMode::Supervised, "Supervised"),
+    (PermissionMode::AutoAcceptEdits, "Auto-accept edits"),
+    (PermissionMode::Auto, "Auto"),
+    (PermissionMode::FullAccess, "Full access"),
+];
 use runner_client::Runner;
 
 pub use crate::checklist_panel::ChecklistPanel;
@@ -119,6 +125,7 @@ fn max_rows(line_height: Pixels) -> usize {
 pub struct Composer {
     runner: Entity<Runner>,
     thread_id: ThreadId,
+    permission_mode: PermissionMode,
     provider_lock: Option<Provider>,
     input: Entity<TextareaState>,
     /// The input's own line height is smaller than the window's, so its row cap follows
@@ -221,6 +228,7 @@ impl Composer {
             runner,
             thread_id,
             provider_lock,
+            permission_mode: PermissionMode::default(),
             input,
             input_max_rows: max_rows(line_height),
             secret_input: None,
@@ -304,6 +312,56 @@ impl Composer {
         }
         self.picker = None;
         self.show_placeholder(window, cx);
+    }
+
+    pub fn permission_mode(&self) -> PermissionMode {
+        self.permission_mode
+    }
+
+    fn permissions(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        use gpui_kit::component::menu::PopupMenuItem;
+        let entity = cx.entity();
+        let thread_id = self.thread_id;
+        let current = self
+            .runner
+            .read(cx)
+            .store()
+            .read(cx)
+            .thread(thread_id)
+            .map_or(self.permission_mode, |thread| thread.permission_mode);
+        let label = MODES
+            .iter()
+            .find(|(mode, _)| *mode == current)
+            .expect("every permission mode has a label")
+            .1;
+        Button::new("composer-permissions")
+            .ghost()
+            .label(label)
+            .tooltip("Permissions for the next turn")
+            .dropdown_menu(move |mut menu, _, _| {
+                for (mode, title) in MODES {
+                    let entity = entity.clone();
+                    menu = menu.item(PopupMenuItem::new(title).on_click(move |_, window, cx| {
+                        entity.update(cx, |this, cx| {
+                            if this.provider_lock.is_some() {
+                                runner_client::send(
+                                    &this.runner,
+                                    runner_client::commands::UpdateThreadCmd::new(
+                                        thread_id,
+                                        protocol::ThreadAction::SetPermissionMode(mode),
+                                    ),
+                                    window,
+                                    cx,
+                                );
+                            } else {
+                                this.permission_mode = mode;
+                                cx.notify();
+                            }
+                        });
+                    }));
+                }
+                menu
+            })
     }
 
     pub fn model(&self) -> &str {
@@ -637,6 +695,7 @@ impl Render for Composer {
                                     .id("composer-model")
                                     .disabled(self.running),
                             )
+                            .child(self.permissions(cx))
                             .child(attach),
                     )
                     .child(action),

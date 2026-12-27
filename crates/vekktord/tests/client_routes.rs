@@ -64,6 +64,11 @@ async fn every_client_command_reaches_its_own_daemon_route(app: Application) {
         route(CancelEditQueued::new(queued)),
         route(AddPrLinkCmd::new(thread_id, String::new())),
         route(RemovePrLink::new(PrLinkId::new())),
+        route(AnswerApprovalCmd::new(
+            protocol::ApprovalId::new(),
+            protocol::ApprovalDecision::Accept,
+            None,
+        )),
         route(AnswerQuestionCmd::new(question, vec![])),
         route(DismissQuestion::new(question)),
         route(ResumeQuestion::new(question)),

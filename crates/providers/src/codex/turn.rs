@@ -46,6 +46,7 @@ pub(super) struct Output {
 /// What the first `thread/start` or `thread/resume` and `turn/start` carry.
 pub(super) struct Launch {
     pub cwd: String,
+    pub permission_mode: protocol::PermissionMode,
     pub model: String,
     pub instructions: Option<String>,
     /// the Codex thread to continue; `None` starts one
@@ -460,24 +461,57 @@ impl CodexTurn {
                     launch.model.clone(),
                     launch.instructions.clone(),
                 );
+                use codex_app_server::generated::clientrequest::{
+                    ApprovalsReviewer as Reviewer, AskForApproval as Ask, SandboxMode as Sandbox,
+                };
+                use protocol::PermissionMode as Mode;
+                let (policy, reviewer, sandbox) = match launch.permission_mode {
+                    Mode::Supervised => (Ask::Untrusted, Reviewer::User, Sandbox::ReadOnly),
+                    Mode::AutoAcceptEdits => {
+                        (Ask::OnRequest, Reviewer::User, Sandbox::WorkspaceWrite)
+                    }
+                    Mode::Auto => (
+                        Ask::OnRequest,
+                        Reviewer::AutoReview,
+                        Sandbox::WorkspaceWrite,
+                    ),
+                    Mode::FullAccess => (
+                        Ask::Granular {
+                            mcp_elicitations: true,
+                            request_permissions: false,
+                            rules: false,
+                            sandbox_approval: false,
+                            skill_approval: false,
+                        },
+                        Reviewer::User,
+                        Sandbox::DangerFullAccess,
+                    ),
+                };
                 match launch.resume.clone() {
                     Some(thread_id) => self.request(
                         out,
                         "thread/resume",
                         Pending::Thread,
-                        to_value(params::thread_resume(
-                            thread_id,
-                            cwd,
-                            model,
-                            instructions,
-                            None,
-                        )),
+                        to_value({
+                            let mut request =
+                                params::thread_resume(thread_id, cwd, model, instructions, None);
+                            request.approval_policy = Some(policy);
+                            request.approvals_reviewer = Some(reviewer);
+                            request.sandbox = Some(sandbox);
+                            request
+                        }),
                     ),
                     None => self.request(
                         out,
                         "thread/start",
                         Pending::Thread,
-                        to_value(params::thread_start(cwd, model, instructions, None)),
+                        to_value({
+                            let mut request = params::thread_start(cwd, model, instructions, None);
+                            request.approval_policy = Some(policy);
+                            request.approvals_reviewer = Some(reviewer);
+                            request.sandbox = Some(sandbox);
+                            request
+                        }),
                     ),
                 }
             }
@@ -819,6 +853,7 @@ mod tests {
         let mut turn = CodexTurn::new(
             Launch {
                 cwd: "/".into(),
+                permission_mode: Default::default(),
                 model: "model".into(),
                 instructions: None,
                 resume: None,
@@ -997,6 +1032,7 @@ mod tests {
     fn checklist_launch(state: &str) -> Launch {
         Launch {
             cwd: "/".into(),
+            permission_mode: Default::default(),
             model: "model".into(),
             instructions: None,
             resume: None,

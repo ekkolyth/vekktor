@@ -10,6 +10,7 @@ use support::Client;
 
 fn chat(thread_id: ThreadId, content: &str) -> CreateThread {
     CreateThread {
+        permission_mode: Default::default(),
         command_id: support::command_id(),
         id: thread_id,
         project_id: None,

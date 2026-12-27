@@ -25,6 +25,7 @@ impl sandbox::Sandbox for Open {
 
 fn config(bearer: &str) -> SessionConfig {
     SessionConfig {
+        permission_mode: Default::default(),
         cwd: "/w".into(),
         sandbox: Arc::new(Open),
         policy: sandbox::Policy::default(),

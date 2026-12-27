@@ -29,7 +29,23 @@ pub enum AskReply {
     Expired,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct ApprovalRequest {
+    pub tool_use_id: String,
+    pub subagent: Option<String>,
+    pub kind: protocol::ApprovalKind,
+    pub prompt: String,
+    pub details: Option<String>,
+    pub choices: Vec<protocol::ApprovalDecision>,
+}
+
 pub trait AskHandler: Send + Sync + std::fmt::Debug {
+    fn approve(
+        &self,
+        _request: ApprovalRequest,
+    ) -> BoxFuture<'static, (protocol::ApprovalDecision, Option<String>)> {
+        Box::pin(async { (protocol::ApprovalDecision::Cancel, None) })
+    }
     fn ask(&self, request: AskRequest) -> BoxFuture<'static, AskReply>;
 }
 

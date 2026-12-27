@@ -22,6 +22,7 @@ impl sandbox::Sandbox for Open {
 }
 fn config(model: &str) -> SessionConfig {
     SessionConfig {
+        permission_mode: Default::default(),
         cwd: "/w".into(),
         sandbox: Arc::new(Open),
         policy: sandbox::Policy::default(),
@@ -229,4 +230,22 @@ async fn fake_provider_scripts_interrupts_and_open_failures() {
         fake.open(config("a")).await.err().unwrap().to_string(),
         "sandbox refused"
     );
+}
+
+#[tokio::test]
+async fn permission_changes_reopen_the_session() {
+    let fake = FakeProvider::new(protocol::Provider::Claude);
+    let registry = SessionRegistry::default();
+    let thread = protocol::ThreadId::new();
+    drop(
+        registry
+            .session(thread, config("a"), fake.clone())
+            .await
+            .unwrap(),
+    );
+    let mut next = config("a");
+    next.permission_mode = protocol::PermissionMode::Supervised;
+    drop(registry.session(thread, next, fake.clone()).await.unwrap());
+    assert_eq!(fake.opened().len(), 2);
+    assert_eq!(fake.closed(), 1);
 }

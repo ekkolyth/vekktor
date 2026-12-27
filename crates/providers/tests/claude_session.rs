@@ -37,6 +37,7 @@ const DIR: &str = concat!(
 
 fn config(prefix: Vec<OsString>) -> SessionConfig {
     SessionConfig {
+        permission_mode: Default::default(),
         cwd: std::env::temp_dir(),
         sandbox: Arc::new(Prefix(prefix)),
         policy: sandbox::Policy::default(),
@@ -714,15 +715,15 @@ async fn an_open_question_pauses_the_stall() {
 }
 
 #[tokio::test]
-async fn other_tools_are_allowed_unchanged() {
+async fn tools_are_denied_without_an_approval_handler() {
     let (turn, prompt) = asking("can-use-tool.jsonl", None);
     let (end, replies) = ask_turn(Duration::from_secs(900), &turn, prompt).await;
     assert_eq!(end, ProviderEvent::Completed);
     assert_eq!(
         replies,
         [
-            serde_json::json!({"behavior": "allow", "updatedInput": {"command": "ls"}}),
-            serde_json::json!({"behavior": "allow", "updatedInput": {"command": "rm -rf /"}}),
+            serde_json::json!({"behavior": "deny", "message":"Questions are not available."}),
+            serde_json::json!({"behavior": "deny", "message":"Questions are not available."}),
         ]
     );
 }

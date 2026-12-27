@@ -60,6 +60,7 @@ async fn chat(app: &Application, token: &str) -> ThreadId {
     app.post("/api/threads")
         .client(token)
         .json(&protocol::CreateThread {
+            permission_mode: Default::default(),
             command_id: support::command_id(),
             id,
             project_id: None,
@@ -846,11 +847,11 @@ async fn an_unknown_question_is_not_found(app: Application) -> laravel::Result<(
 
 #[laravel::test]
 async fn an_ask_with_no_receiver_or_no_reply_is_expired(_app: Application) {
-    let (asker, asks) = app::questions::asker();
+    let (asker, asks, _) = app::questions::asker();
     drop(asks);
     assert_eq!(asker.ask(framework()).await, AskReply::Expired);
 
-    let (asker, mut asks) = app::questions::asker();
+    let (asker, mut asks, _) = app::questions::asker();
     let asking = laravel::task::spawn(async move { asker.ask(framework()).await });
     let (_, parked) = futures::StreamExt::next(&mut asks).await.unwrap();
     drop(parked);
@@ -864,6 +865,7 @@ fn with_fake(app: &Application, fake: &Arc<FakeProvider>) {
 async fn pending_chat(content: &str) -> laravel::Result<(Thread, Turn)> {
     let thread_id = ThreadId(laravel::str::Ulid::new());
     app::threads::create(protocol::CreateThread {
+        permission_mode: Default::default(),
         command_id: support::command_id(),
         id: thread_id,
         project_id: None,
@@ -1175,5 +1177,57 @@ async fn archiving_drops_an_owed_secret_answer_so_no_dead_reference_is_sent(
     finish(&next, TurnEnd::Completed).await?;
 
     assert_eq!(turns(id).await?.len(), 2, "no hidden late-answer turn");
+    Ok(())
+}
+
+#[laravel::test]
+async fn approvals_reject_unoffered_choices_and_expire_on_stop(
+    app: Application,
+) -> laravel::Result<()> {
+    use app::models::Approval;
+    use protocol::{AnswerApproval, ApprovalDecision as D, ApprovalKind};
+    let _queue = queue::fake();
+    let token = support::token().await;
+    let (id, turn, _) = asking(&app, &token, &framework()).await?;
+    let request = providers::questions::ApprovalRequest {
+        tool_use_id: "tool".into(),
+        subagent: Some("review".into()),
+        kind: ApprovalKind::Command,
+        prompt: "Run command?".into(),
+        details: Some("ls".into()),
+        choices: vec![D::Accept, D::Decline],
+    };
+    let first = app::approvals::open(id.0, turn.id, &request).await?;
+    let second = app::approvals::open(id.0, turn.id, &request).await?;
+    let path = format!("/api/approvals/{first}/answer");
+    let input = |decision| AnswerApproval {
+        command_id: support::command_id(),
+        decision,
+        feedback: None,
+    };
+    app.post(&path)
+        .client(&token)
+        .json(&input(D::AcceptAlways))
+        .await
+        .assert_unprocessable();
+    app.post(&path)
+        .client(&token)
+        .json(&input(D::Accept))
+        .await
+        .assert_no_content();
+    app.post(&path)
+        .client(&token)
+        .json(&input(D::Decline))
+        .await
+        .assert_unprocessable();
+    finish(&turn, TurnEnd::Interrupted).await?;
+    assert_eq!(
+        Approval::find_or_fail(first).await?.decision.unwrap().0,
+        D::Accept
+    );
+    assert_eq!(
+        Approval::find_or_fail(second).await?.decision.unwrap().0,
+        D::Cancel
+    );
     Ok(())
 }

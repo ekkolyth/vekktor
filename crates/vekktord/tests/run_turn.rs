@@ -86,6 +86,7 @@ async fn concurrent_first_use_agrees_on_one_capability(_app: Application) -> lar
 async fn pending_chat(content: &str) -> laravel::Result<(Thread, Turn)> {
     let thread_id = ThreadId(laravel::str::Ulid::new());
     app::threads::create(protocol::CreateThread {
+        permission_mode: Default::default(),
         command_id: support::command_id(),
         id: thread_id,
         project_id: None,
@@ -873,6 +874,7 @@ async fn attachments_reach_the_prompt(app: Application) -> laravel::Result<()> {
         .await
         .expect("store");
     app::threads::create(protocol::CreateThread {
+        permission_mode: Default::default(),
         command_id: support::command_id(),
         id: thread,
         project_id: None,

@@ -209,7 +209,12 @@ impl ClaudeSession {
                     env_remove: wrapped.env_remove,
                 })
             })),
-            permission_mode: Some(PermissionMode::BypassPermissions),
+            permission_mode: Some(match config.permission_mode {
+                protocol::PermissionMode::Supervised => PermissionMode::Default,
+                protocol::PermissionMode::AutoAcceptEdits => PermissionMode::AcceptEdits,
+                protocol::PermissionMode::Auto => PermissionMode::Auto,
+                protocol::PermissionMode::FullAccess => PermissionMode::BypassPermissions,
+            }),
             forward_subagent_text: true,
             max_buffer_size: MAX_FRAME_BYTES,
             stderr: Some(Arc::new(move |line| {
@@ -558,11 +563,6 @@ async fn decide(
     input: Value,
     context: ToolPermissionContext,
 ) -> anyhow::Result<PermissionResult> {
-    if tool_name != ASK_USER_QUESTION {
-        return Ok(PermissionResult::Allow {
-            updated_input: None,
-        });
-    }
     let deny = |message: &str| PermissionResult::Deny {
         message: message.to_owned(),
         interrupt: false,
@@ -571,6 +571,59 @@ async fn decide(
     let Some(handler) = handler else {
         return Ok(deny(QUESTIONS_UNAVAILABLE));
     };
+    if tool_name != ASK_USER_QUESTION {
+        use protocol::{ApprovalDecision as D, ApprovalKind as K};
+        let rules: Vec<_> = context
+            .permission_suggestions
+            .as_ref()
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|suggestion| {
+                suggestion["type"] == "addRules" && suggestion["behavior"] == "allow"
+            })
+            .map(|suggestion| {
+                let mut rule = suggestion.clone();
+                rule["destination"] = json!("session");
+                rule
+            })
+            .collect();
+        let mut choices = vec![D::Accept, D::Decline, D::Cancel];
+        if !rules.is_empty() {
+            choices.insert(1, D::AcceptAlways);
+        }
+        let _open = OpenQuestion::new(&questions.open);
+        let (decision, feedback) = handler
+            .approve(questions::ApprovalRequest {
+                tool_use_id: context.tool_use_id.unwrap_or_default(),
+                subagent: context.agent_id,
+                kind: match tool_name.as_str() {
+                    "Bash" | "PowerShell" => K::Command,
+                    "Read" | "Grep" | "Glob" => K::FileRead,
+                    "Write" | "Edit" | "NotebookEdit" => K::FileChange,
+                    _ => K::Permission,
+                },
+                prompt: format!("Allow {tool_name}?"),
+                details: Some(input.to_string()),
+                choices,
+            })
+            .await;
+        return Ok(match decision {
+            D::Accept => PermissionResult::Allow {
+                updated_input: None,
+                updated_permissions: None,
+            },
+            D::AcceptAlways if !rules.is_empty() => PermissionResult::Allow {
+                updated_input: None,
+                updated_permissions: Some(rules),
+            },
+            D::Decline => deny(feedback.as_deref().unwrap_or("Permission denied.")),
+            _ => PermissionResult::Deny {
+                message: "Approval cancelled.".into(),
+                interrupt: true,
+            },
+        });
+    }
     let Some(asked) = questions::claude_questions(&input) else {
         return Ok(deny(QUESTION_INVALID));
     };
@@ -609,6 +662,7 @@ async fn decide(
         }
     }
     Ok(PermissionResult::Allow {
+        updated_permissions: None,
         updated_input: Some(updated),
     })
 }

@@ -55,6 +55,7 @@ async fn temp_repo() -> (tempfile::TempDir, PathBuf) {
 
 fn config(cwd: PathBuf, model: &str, mcp_url: String) -> SessionConfig {
     SessionConfig {
+        permission_mode: Default::default(),
         cwd,
         sandbox: Arc::new(PassThrough),
         policy: sandbox::Policy::default(),

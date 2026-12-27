@@ -12,6 +12,7 @@ use protocol::{AnswerSecret, Provider, ThreadId, WorktreeChoice};
 async fn pending_secret(app: &Application, token: &str) -> laravel::Result<(Thread, Secret)> {
     let id = ThreadId(laravel::str::Ulid::new());
     let body = protocol::CreateThread {
+        permission_mode: Default::default(),
         command_id: support::command_id(),
         id,
         project_id: None,

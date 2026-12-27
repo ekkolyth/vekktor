@@ -238,6 +238,7 @@ impl CreateThreadCmd {
     ) -> Self {
         Self {
             body: CreateThread {
+                permission_mode: Default::default(),
                 command_id: CommandId::new(),
                 id,
                 project_id,
@@ -446,6 +447,39 @@ impl Command for AnswerSecretCmd {
     const METHOD: Method = Method::POST;
     fn path(&self) -> String {
         format!("/secrets/{}/answer", self.secret_id.0)
+    }
+}
+
+#[derive(Serialize)]
+pub struct AnswerApprovalCmd {
+    #[serde(skip)]
+    pub approval_id: protocol::ApprovalId,
+    #[serde(flatten)]
+    pub body: protocol::AnswerApproval,
+}
+
+impl AnswerApprovalCmd {
+    pub fn new(
+        approval_id: protocol::ApprovalId,
+        decision: protocol::ApprovalDecision,
+        feedback: Option<String>,
+    ) -> Self {
+        Self {
+            approval_id,
+            body: protocol::AnswerApproval {
+                command_id: CommandId::new(),
+                decision,
+                feedback,
+            },
+        }
+    }
+}
+
+impl Command for AnswerApprovalCmd {
+    type Response = IgnoredAny;
+    const METHOD: Method = Method::POST;
+    fn path(&self) -> String {
+        format!("/approvals/{}/answer", self.approval_id.0)
     }
 }
 

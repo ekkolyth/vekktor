@@ -14,8 +14,8 @@ use crate::commands::{self, WRITE_ATTEMPTS};
 use crate::errors::{ApiError, NOT_FOUND_FALLBACK};
 use crate::jobs::{RefreshPrLinks, RunTurn};
 use crate::models::{
-    self, Attachment, Message, Project, Question, QuestionStatus, QueuedMessage, Role, SetupStatus,
-    Task, TaskStatus, Thread, ToolEvent, Turn, TurnStatus, Worktree,
+    self, Approval, Attachment, Message, Project, Question, QuestionStatus, QueuedMessage, Role,
+    SetupStatus, Task, TaskStatus, Thread, ToolEvent, Turn, TurnStatus, Worktree,
 };
 use crate::questions;
 use crate::queued::is_edit_held;
@@ -123,6 +123,7 @@ pub async fn create(input: CreateThread) -> laravel::Result<()> {
             worktree_id: worktree.map(|worktree| worktree.id),
             title: placeholder_title(&message),
             provider: models::Provider::from(input.provider),
+            permission_mode: laravel::db::Json(input.permission_mode),
             model: input.model.as_str(),
             provider_session_id: None,
             read_at: Some(now),
@@ -420,6 +421,7 @@ async fn finish(turn: Turn, end: TurnEnd, writer_id: Option<&str>) -> laravel::R
                     return Ok(());
                 }
             }
+            crate::approvals::cancel(turn.id).await?;
             let now = now();
             update!(turn {
                 status,
@@ -628,6 +630,18 @@ pub async fn page(
                     .await?,
             )
         };
+        let mut approvals_query = Approval::query()
+            .filter(Approval::thread_id.eq(thread.id) & Approval::answered_at.is_not_null());
+        if has_more && let Some(oldest) = messages.first() {
+            approvals_query = approvals_query.filter(Approval::created_at.ge(oldest.created_at));
+        }
+        if let Some(cursor) = &cursor {
+            approvals_query = approvals_query.filter(Approval::created_at.lt(cursor.created_at));
+        }
+        let approvals = approvals_query
+            .order_by(Approval::created_at.asc())
+            .get()
+            .await?;
         let mut questions_query = Question::query()
             .filter(Question::thread_id.eq(thread.id) & Question::status.ne(QuestionStatus::Open));
         if has_more && let Some(oldest) = messages.first() {
@@ -661,6 +675,7 @@ pub async fn page(
             tool_events: tool_events.iter().map(Into::into).collect(),
             tasks: tasks.iter().map(Into::into).collect(),
             attachments: attachments.iter().map(Into::into).collect(),
+            approvals: approvals.iter().map(Into::into).collect(),
             questions: questions.iter().map(Into::into).collect(),
             turns: turns.iter().map(Into::into).collect(),
             checklist,

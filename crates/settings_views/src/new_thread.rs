@@ -259,7 +259,7 @@ impl NewThread {
             WorktreeChoice::New
         };
         let provider = models::provider_of(&model).unwrap_or(Provider::Claude);
-        let command = CreateThreadCmd::new(
+        let mut command = CreateThreadCmd::new(
             id,
             project_id,
             worktree,
@@ -268,6 +268,7 @@ impl NewThread {
             content,
             attachment_ids,
         );
+        command.body.permission_mode = composer.read(cx).permission_mode();
         let request = self
             .runner
             .update(cx, |runner, cx| runner.send(command, cx));

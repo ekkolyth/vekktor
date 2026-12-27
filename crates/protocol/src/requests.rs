@@ -67,6 +67,7 @@ pub enum WorktreeChoice {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CreateThread {
+    pub permission_mode: crate::PermissionMode,
     pub command_id: CommandId,
     pub id: ThreadId,
     pub project_id: Option<ProjectId>,
@@ -100,6 +101,7 @@ pub enum SnoozeDuration {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThreadAction {
+    SetPermissionMode(crate::PermissionMode),
     Archive,
     Unarchive,
     Snooze(SnoozeDuration),
@@ -163,4 +165,11 @@ pub struct PairResponse {
 pub struct PairingToken {
     pub token: String,
     pub expires_at: Timestamp,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AnswerApproval {
+    pub command_id: CommandId,
+    pub decision: crate::ApprovalDecision,
+    pub feedback: Option<String>,
 }

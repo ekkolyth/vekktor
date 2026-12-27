@@ -40,6 +40,13 @@ pub async fn update(thread_id: ThreadId, input: UpdateThread) -> laravel::Result
     commands::once(input.command_id, async move {
         let mut thread = live_thread(thread_id.0).await?;
         match input.action {
+            ThreadAction::SetPermissionMode(mode) => {
+                update!(thread {
+                    permission_mode: laravel::db::Json(mode)
+                })
+                .await?;
+                save(&thread).await?;
+            }
             ThreadAction::Archive => {
                 update!(thread {
                     archived_at: Some(now()),

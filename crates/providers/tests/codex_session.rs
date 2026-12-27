@@ -41,6 +41,7 @@ impl sandbox::Sandbox for Prefix {
 
 fn config(prefix: Vec<OsString>, resume: Option<String>) -> SessionConfig {
     SessionConfig {
+        permission_mode: Default::default(),
         cwd: std::env::temp_dir(),
         sandbox: Arc::new(Prefix(prefix)),
         policy: sandbox::Policy::default(),
@@ -134,13 +135,19 @@ async fn start_then_resume() {
         ]
     );
     let start = sent.iter().find(|r| r["method"] == "thread/start").unwrap();
-    assert_eq!(start["params"]["approvalPolicy"], "never");
+    assert_eq!(
+        start["params"]["approvalPolicy"],
+        serde_json::json!({"granular":{"mcp_elicitations":true,"request_permissions":false,"rules":false,"sandbox_approval":false,"skill_approval":false}})
+    );
     assert_eq!(start["params"]["sandbox"], "danger-full-access");
     assert_eq!(start["params"]["developerInstructions"], "thread rules");
     let resume = sent
         .iter()
         .find(|r| r["method"] == "thread/resume")
         .unwrap();
+    for key in ["approvalPolicy", "approvalsReviewer", "sandbox"] {
+        assert_eq!(start["params"][key], resume["params"][key]);
+    }
     assert_eq!(
         (
             resume["params"]["threadId"].as_str(),

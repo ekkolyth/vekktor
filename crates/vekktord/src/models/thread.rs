@@ -11,6 +11,8 @@ pub struct Thread {
     pub worktree_id: Option<Ulid>,
     pub title: String,
     pub provider: Provider,
+    #[default]
+    pub permission_mode: laravel::db::Json<protocol::PermissionMode>,
     pub model: String,
     pub provider_session_id: Option<String>,
     pub archived_at: Option<Timestamp>,
@@ -31,6 +33,7 @@ impl From<&Thread> for protocol::Thread {
             worktree_id: thread.worktree_id.map(protocol::WorktreeId),
             title: thread.title.clone(),
             provider: thread.provider.into(),
+            permission_mode: thread.permission_mode.0,
             model: thread.model.clone(),
             provider_session_id: thread.provider_session_id.clone(),
             archived_at: thread.archived_at,
