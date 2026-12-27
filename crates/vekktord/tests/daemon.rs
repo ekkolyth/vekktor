@@ -244,3 +244,25 @@ async fn a_pid_file_naming_this_process_is_stale(_app: Application) -> laravel::
     );
     Ok(())
 }
+
+#[laravel::test]
+async fn a_second_runner_cannot_start_before_the_first_writes_its_pid(
+    _app: Application,
+) -> laravel::Result<()> {
+    let home = tempfile::tempdir()?;
+    let dir = home.path().join("run");
+    platform::private_dir(&dir)?;
+    let held = platform::private_file()
+        .write(true)
+        .create_new(true)
+        .open(dir.join("vekktord.lock"))?;
+    held.try_lock().unwrap();
+    let processes = process::fake();
+    let _queue = queue::fake();
+    assert_eq!(
+        app::daemon::run(home.path(), Path::new(EXE), std::future::ready(())).await?,
+        1
+    );
+    assert!(processes.ran().is_empty());
+    Ok(())
+}

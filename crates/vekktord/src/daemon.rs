@@ -196,6 +196,22 @@ pub async fn start_up(home: &Path) -> laravel::Result<()> {
 /// Migrates, recovers what a dead runner left, then runs `serve` and `queue:work` until `stop`,
 /// restarting either when it dies. Returns the process exit code.
 pub async fn run(home: &Path, exe: &Path, stop: impl Future<Output = ()>) -> laravel::Result<u8> {
+    // the launcher holds launch.lock until readiness, so the daemon needs its own lock
+    let dir = home.join("run");
+    platform::private_dir(&dir)?;
+    let lock = platform::private_file()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("vekktord.lock"))?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            tracing::error!("runner already running");
+            return Ok(1);
+        }
+        Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+    }
     if let Some(pid) = protocol::home::live_daemon_pid(home, exe) {
         tracing::error!(pid, "runner already running");
         return Ok(1);
