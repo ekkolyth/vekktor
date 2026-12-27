@@ -545,6 +545,12 @@ pub async fn promote_queued(thread_id: Ulid, stopped: bool) -> laravel::Result<b
                 return Ok(false);
             };
             let mut thread = Thread::find_or_fail(thread_id).await?;
+            if let Some(id) = thread.worktree_id {
+                let worktree = Worktree::find_or_fail(id).await?;
+                if worktree.removed_at.is_none() && worktree.setup_status != SetupStatus::Ready {
+                    return Ok(false);
+                }
+            }
             let attachments = Attachment::query()
                 .filter(Attachment::queued_message_id.eq(next.id))
                 .order_by(Attachment::created_at.asc())

@@ -469,7 +469,7 @@ pub async fn mark(
         changes::record(Entity::Worktree((&worktree).into())).await?;
         if matches!(status, SetupStatus::Ready | SetupStatus::Failed) {
             // a failed setup lets the claim fail the waiting turns with the setup message
-            crate::turns::dispatch_pending(worktree.id).await?;
+            crate::turns::dispatch_pending(worktree.id, status).await?;
         }
         Ok(worktree)
     })

@@ -1492,3 +1492,40 @@ async fn redaction_covers_events_recorded_late_in_the_turn(
     assert_no_secret_values().await?;
     Ok(())
 }
+
+#[laravel::test(app = support::in_temp_home)]
+async fn a_setup_failure_holds_the_queue_until_retry_succeeds(
+    app: Application,
+) -> laravel::Result<()> {
+    use app::models::SetupStatus;
+    let _queue = queue::fake();
+    let seeded = support::seed().await?;
+    let mut turn = seeded.turn;
+    laravel::model::update!(turn {
+        status: TurnStatus::Pending,
+        started_at: None
+    })
+    .await?;
+    let worktree = seeded.worktree.id;
+    app::worktrees::mark(worktree, SetupStatus::Failed, Some("setup".into())).await?;
+    app.job(RunTurn {
+        turn_id: TurnId(turn.id),
+    })
+    .await
+    .assert_succeeded();
+    let latest = || app::threads::latest_turn(seeded.thread.id);
+    let failed = latest().await?.unwrap();
+    assert_eq!(failed.id, turn.id);
+    assert_eq!(failed.status, TurnStatus::Failed);
+    assert_eq!(failed.error.as_deref(), Some(app::threads::SETUP_FAILED));
+    app::worktrees::mark(worktree, SetupStatus::Running, None).await?;
+    assert_eq!(latest().await?.unwrap().id, turn.id);
+    app::worktrees::mark(worktree, SetupStatus::Ready, None).await?;
+    let next = latest().await?.unwrap();
+    assert_eq!(next.status, TurnStatus::Pending);
+    assert_eq!(
+        Message::find_or_fail(next.user_message_id).await?.content,
+        "Also update the tests."
+    );
+    Ok(())
+}

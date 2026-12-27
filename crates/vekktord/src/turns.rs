@@ -672,24 +672,27 @@ fn kill_process_group(turn_id: Ulid, identity: &ProcessIdentity) {
 }
 
 /// Dispatches the open turn of each live thread in the worktree; called when its setup ends.
-pub async fn dispatch_pending(worktree_id: Ulid) -> laravel::Result<()> {
+pub async fn dispatch_pending(worktree_id: Ulid, setup: SetupStatus) -> laravel::Result<()> {
     let threads = Thread::query()
         .filter(Thread::worktree_id.eq(worktree_id) & Thread::deleted_at.is_null())
         .get()
         .await?;
     for thread in threads {
-        let latest = Turn::query()
-            .filter(Turn::thread_id.eq(thread.id))
-            .order_by(Turn::created_at.desc())
-            .order_by(Turn::id.desc())
-            .first()
-            .await?;
-        if let Some(turn) = latest.filter(|turn| turn.status == TurnStatus::Pending) {
+        let Some(turn) = threads::latest_turn(thread.id).await? else {
+            continue;
+        };
+        if turn.status == TurnStatus::Pending {
             RunTurn {
                 turn_id: TurnId(turn.id),
             }
             .dispatch()
             .await?;
+        } else if setup == SetupStatus::Ready
+            && turn.status == TurnStatus::Failed
+            && turn.started_at.is_none()
+            && turn.error.as_deref() == Some(SETUP_FAILED)
+        {
+            threads::promote_unless_archived(&thread, false).await?;
         }
     }
     Ok(())
