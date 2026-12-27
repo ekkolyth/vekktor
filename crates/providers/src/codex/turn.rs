@@ -7,7 +7,7 @@ use crate::{
         projection::Projection,
     },
     messages::{
-        CODEX_DIFFERENT_TURN_ID, CODEX_SUBAGENT_ATTACH_FAILED, FAILED_TO_RUN_TURN,
+        CODEX_DIFFERENT_TURN_ID, CODEX_SUBAGENT_ATTACH_FAILED, INVALID_SESSION,
         codex_request_failed,
     },
 };
@@ -483,7 +483,7 @@ impl CodexTurn {
             }
             Pending::Thread => {
                 let Some(thread_id) = value["thread"]["id"].as_str().map(str::to_owned) else {
-                    self.request_failure = Some(FAILED_TO_RUN_TURN.to_owned());
+                    self.request_failure = Some(INVALID_SESSION.to_owned());
                     return;
                 };
                 out.events.extend(self.normalizer.bind_session(&thread_id));
@@ -1010,6 +1010,20 @@ mod tests {
                 state: checklist_state(state),
             }),
         }
+    }
+
+    #[test]
+    fn a_missing_thread_id_reports_an_invalid_session() {
+        let mut turn = CodexTurn::new(checklist_launch("empty"), None);
+        let start = turn.start();
+        let init = turn.response(requests(&start)[0].0, Ok(json!({})), NOW);
+        let out = turn.response(requests(&init)[0].0, Ok(json!({"thread": {}})), NOW);
+        assert_eq!(
+            out.events.last(),
+            Some(&ProviderEvent::Failed(
+                "The agent sent an invalid session identifier.".into()
+            ))
+        );
     }
 
     /// A Checklist turn whose handshake is done up to the `turn/start` request; returns its tag.

@@ -1,6 +1,7 @@
 pub const AGENT_STOPPED_RESPONDING: &str = "The agent stopped responding.";
 pub const AGENT_EXITED: &str = "The agent exited before finishing.";
 pub const AGENT_OVERSIZED_FRAME: &str = "The agent sent an oversized protocol frame.";
+pub const INVALID_SESSION: &str = "The agent sent an invalid session identifier.";
 pub const FAILED_TO_RUN_TURN: &str = "Failed to run turn.";
 pub const UNSUPPORTED_IMAGE_MIME: &str = "Unsupported image MIME type.";
 pub const IMAGE_INPUT_TOO_LARGE: &str = "Image input exceeds the size limit.";

@@ -74,7 +74,6 @@ tracing = "0.1"
 tower = { version = "0.5", features = ["util"] }
 typify = "0.10.2"
 ulid = { version = "1", features = ["serde"] }
-vktr = { path = "crates/vktr" }
 windows-sys = "0.61"
 
 [workspace.lints.rust]

@@ -168,8 +168,7 @@ impl Supervisor {
                 "child exited unexpectedly; restart scheduled"
             );
             if child.backoff.startup_failed() {
-                let reason = format!("{} kept exiting before it was ready", child.name);
-                tracing::error!("The server could not start ({reason}).");
+                tracing::error!(child = child.name, "child kept exiting before it was ready");
             }
             child.restart_at = Some(Instant::now() + delay);
             return Ok(());

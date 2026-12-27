@@ -5,6 +5,7 @@ use laravel::time::{SignedDuration, Timestamp};
 use protocol::Entity;
 use protocol::checklist::{ChecklistChange, ChecklistTaskRecord};
 use providers::limits::{EventsBudget, cap_output};
+use providers::messages::INVALID_SESSION;
 use providers::{ChecklistUpdate, ProviderEvent, TaskUpdate, ToolStart};
 
 use crate::changes;
@@ -15,8 +16,6 @@ use crate::models::{Message, Task, TaskStatus, Thread, ToolEvent, ToolStatus, Tu
 use crate::secrets;
 use crate::threads::TurnEnd;
 use crate::worktrees::stored_precision;
-
-const INVALID_SESSION: &str = "The agent sent an invalid session identifier.";
 
 /// Trailing-edge write window: the first change starts the timer and later changes ride the
 /// same write.
