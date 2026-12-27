@@ -67,8 +67,7 @@ impl ThreadView {
                     (Ok(_), None) => Preview::Failed,
                     (Err(error), _) => {
                         log::warn!(
-                            "failed to fetch attachment attachment_id={} error={error:#}",
-                            id.0
+                            attachment_id:% = id.0, error = error.log_kind(); "failed to fetch attachment"
                         );
                         Preview::Failed
                     }

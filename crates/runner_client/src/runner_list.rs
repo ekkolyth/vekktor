@@ -118,7 +118,7 @@ impl RunnerList {
         let forget = cx.delete_credentials(&credential_url(id));
         cx.background_spawn(async move {
             if let Err(error) = forget.await {
-                log::warn!("failed to delete session token error={error:#}");
+                log::warn!(error:? = error.downcast_ref::<std::io::Error>().map(std::io::Error::kind); "failed to delete session token");
             }
         })
         .detach();
@@ -186,7 +186,7 @@ impl RunnerList {
         let contents = match serde_json::to_vec_pretty(&self.file) {
             Ok(contents) => contents,
             Err(error) => {
-                log::error!("failed to encode client file error={error:#}");
+                log::error!(error:? = error.classify(); "failed to encode client file");
                 return;
             }
         };
@@ -198,10 +198,7 @@ impl RunnerList {
                 previous.await;
             }
             if let Err(error) = write_atomically(&path, &contents) {
-                log::error!(
-                    "failed to save client file path={} error={error:#}",
-                    path.display()
-                );
+                log::error!(error:? = error.kind(), path:% = path.display(); "failed to save client file");
             }
         }));
     }
@@ -226,10 +223,7 @@ fn read_client_file(path: &Path) -> ClientFile {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return ClientFile::default(),
         Err(error) => {
-            log::error!(
-                "failed to read client file path={} error={error:#}",
-                path.display()
-            );
+            log::error!(error:? = error.kind(), path:% = path.display(); "failed to read client file");
             return ClientFile::default();
         }
     };
@@ -237,15 +231,10 @@ fn read_client_file(path: &Path) -> ClientFile {
         // The next save would overwrite the file, so keep the user's runners next to it.
         let moved_to = free_bad_path(path);
         log::error!(
-            "failed to parse client file path={} moved_to={} error={error:#}",
-            path.display(),
-            moved_to.display()
+            error:? = error.classify(), line = error.line(), column = error.column(), path:% = path.display(), moved_to:% = moved_to.display(); "failed to parse client file"
         );
         if let Err(error) = std::fs::rename(path, &moved_to) {
-            log::error!(
-                "failed to move client file path={} error={error:#}",
-                path.display()
-            );
+            log::error!(error:? = error.kind(), path:% = path.display(); "failed to move client file");
         }
         ClientFile::default()
     })

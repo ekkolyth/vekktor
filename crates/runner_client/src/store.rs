@@ -270,9 +270,7 @@ impl RunnerStore {
             (ChangeOp::Upsert, Some(row)) => self.upsert(row, cx),
             (ChangeOp::Upsert, None) => {
                 log::warn!(
-                    "ignored upsert without row sequence={} entity={}",
-                    change.sequence,
-                    change.entity.as_str()
+                    sequence = change.sequence, entity = change.entity.as_str(); "ignored upsert without row"
                 );
             }
             (ChangeOp::Delete, _) => self.delete(change.entity, &change.entity_id, cx),

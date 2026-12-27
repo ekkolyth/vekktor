@@ -10577,6 +10577,8 @@ dependencies = [
  "anyhow",
  "composer",
  "gpui-kit",
+ "log",
+ "platform",
  "runner_client",
  "serde",
  "serde_json",
