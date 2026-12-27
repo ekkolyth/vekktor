@@ -31,8 +31,8 @@ impl SessionKey {
 
 struct Entry {
     key: SessionKey,
-    /// grows when the stored session is replaced, so a lease of an older session knows it was superseded
-    generation: u64,
+    // a thread may be removed and recreated while a previous lease still exists
+    generation: Arc<()>,
     /// `None` while leased
     session: Option<Box<dyn Session>>,
     idle: Option<AbortHandle>,
@@ -66,41 +66,42 @@ impl SessionRegistry {
         provider: Arc<dyn Provider>,
     ) -> anyhow::Result<SessionLease> {
         let key = SessionKey::of(&config);
-        let (stale, generation) = {
-            let mut entries = lock(&self.entries);
-            let entry = entries.entry(thread).or_insert_with(|| Entry {
+        let generation = Arc::new(());
+        let previous = lock(&self.entries).insert(
+            thread,
+            Entry {
                 key: key.clone(),
-                generation: 0,
+                generation: generation.clone(),
                 session: None,
                 idle: None,
-            });
-            if let Some(idle) = entry.idle.take() {
-                idle.abort();
-            }
-            let reusable = entry.key == key
-                && entry
-                    .session
-                    .as_ref()
-                    .is_some_and(|session| session.is_reusable());
-            if reusable {
-                let session = entry.session.take();
-                return Ok(self.lease(thread, entry.generation, session));
-            }
-            entry.generation += 1;
-            entry.key = key;
-            (entry.session.take(), entry.generation)
+            },
+        );
+        let mut lease = SessionLease {
+            thread,
+            generation,
+            session: None,
+            idle: self.idle,
+            entries: Arc::downgrade(&self.entries),
         };
-        if let Some(stale) = stale {
-            stale.close().await;
+        if let Some(mut entry) = previous
+            && let Some(stored) = retire(&mut entry)
+        {
+            if entry.key == key && stored.is_reusable() {
+                lease.session = Some(stored);
+                return Ok(lease);
+            }
+            stored.close().await;
         }
-        let session = provider.open(config).await?;
-        Ok(self.lease(thread, generation, Some(session)))
+        lease.session = Some(provider.open(config).await?);
+        Ok(lease)
     }
 
     pub async fn close(&self, thread: ThreadId) {
         let stored = {
             let mut entries = lock(&self.entries);
-            entries.get_mut(&thread).and_then(retire)
+            entries
+                .remove(&thread)
+                .and_then(|mut entry| retire(&mut entry))
         };
         if let Some(session) = stored {
             session.close().await;
@@ -109,26 +110,11 @@ impl SessionRegistry {
 
     pub async fn close_all(&self) {
         let stored: Vec<_> = lock(&self.entries)
-            .values_mut()
-            .filter_map(retire)
+            .drain()
+            .filter_map(|(_, mut entry)| retire(&mut entry))
             .collect();
         for session in stored {
             session.close().await;
-        }
-    }
-
-    fn lease(
-        &self,
-        thread: ThreadId,
-        generation: u64,
-        session: Option<Box<dyn Session>>,
-    ) -> SessionLease {
-        SessionLease {
-            thread,
-            generation,
-            session,
-            idle: self.idle,
-            entries: Arc::downgrade(&self.entries),
         }
     }
 }
@@ -144,7 +130,6 @@ fn retire(entry: &mut Entry) -> Option<Box<dyn Session>> {
     if let Some(idle) = entry.idle.take() {
         idle.abort();
     }
-    entry.generation += 1;
     entry.session.take()
 }
 
@@ -156,7 +141,7 @@ fn lock(entries: &Entries) -> MutexGuard<'_, HashMap<ThreadId, Entry>> {
 /// idle timer, or closes it when it can no longer take a turn or was superseded.
 pub struct SessionLease {
     thread: ThreadId,
-    generation: u64,
+    generation: Arc<()>,
     session: Option<Box<dyn Session>>,
     idle: Duration,
     entries: Weak<Mutex<HashMap<ThreadId, Entry>>>,
@@ -182,44 +167,116 @@ impl DerefMut for SessionLease {
 
 impl Drop for SessionLease {
     fn drop(&mut self) {
-        let Some(session) = self.session.take() else {
-            return;
-        };
         let Some(entries) = self.entries.upgrade() else {
-            tokio::spawn(session.close());
+            if let Some(session) = self.session.take() {
+                tokio::spawn(session.close());
+            }
             return;
         };
         let mut guard = lock(&entries);
-        match guard.get_mut(&self.thread) {
-            Some(entry) if entry.generation == self.generation && session.is_reusable() => {
-                entry.session = Some(session);
-                let (thread, generation, idle) = (self.thread, self.generation, self.idle);
+        if let Some(entry) = guard.get_mut(&self.thread)
+            && Arc::ptr_eq(&entry.generation, &self.generation)
+        {
+            if self
+                .session
+                .as_ref()
+                .is_some_and(|session| session.is_reusable())
+            {
+                entry.session = self.session.take();
+                let (thread, generation, idle) = (self.thread, self.generation.clone(), self.idle);
                 let timer_entries = Arc::clone(&entries);
                 let timer = tokio::spawn(async move {
                     tokio::time::sleep(idle).await;
                     close_if_idle(&timer_entries, thread, generation).await;
                 });
                 entry.idle = Some(timer.abort_handle());
+                return;
             }
-            _ => {
-                tokio::spawn(session.close());
-            }
+            guard.remove(&self.thread);
+        }
+        drop(guard);
+        if let Some(session) = self.session.take() {
+            tokio::spawn(session.close());
         }
     }
 }
 
-async fn close_if_idle(entries: &Entries, thread: ThreadId, generation: u64) {
+async fn close_if_idle(entries: &Entries, thread: ThreadId, generation: Arc<()>) {
     let session = {
         let mut guard = lock(entries);
-        match guard.get_mut(&thread) {
-            Some(entry) if entry.generation == generation => {
-                entry.idle = None;
-                entry.session.take()
-            }
-            _ => None,
+        if !guard
+            .get(&thread)
+            .is_some_and(|entry| Arc::ptr_eq(&entry.generation, &generation))
+        {
+            return;
         }
+        guard.remove(&thread).and_then(|entry| entry.session)
     };
     if let Some(session) = session {
         session.close().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{McpConfig, fake::FakeProvider};
+
+    fn config() -> SessionConfig {
+        SessionConfig {
+            cwd: std::env::temp_dir(),
+            sandbox: sandbox::native().into(),
+            policy: sandbox::Policy::default(),
+            model: "model".into(),
+            resume: None,
+            instructions: String::new(),
+            mcp: McpConfig {
+                url: String::new(),
+                bearer: String::new(),
+            },
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expiring_a_replacement_does_not_revive_the_old_lease() {
+        let registry = SessionRegistry::default();
+        let fake = FakeProvider::new(protocol::Provider::Claude);
+        let thread = ThreadId::new();
+        let first = registry
+            .session(thread, config(), fake.clone())
+            .await
+            .unwrap();
+        drop(
+            registry
+                .session(thread, config(), fake.clone())
+                .await
+                .unwrap(),
+        );
+        tokio::time::sleep(SessionRegistry::IDLE + Duration::from_secs(1)).await;
+        assert!(lock(&registry.entries).is_empty());
+        let current = registry
+            .session(thread, config(), fake.clone())
+            .await
+            .unwrap();
+        drop(first);
+        assert_eq!(fake.closed(), 2);
+        drop(current);
+        registry.close(thread).await;
+        assert!(lock(&registry.entries).is_empty());
+        assert_eq!(fake.closed(), 3);
+    }
+
+    #[tokio::test]
+    async fn an_open_failure_releases_the_registry_entry() {
+        let registry = SessionRegistry::default();
+        let fake = FakeProvider::new(protocol::Provider::Claude);
+        fake.fail_open("sandbox refused");
+        assert!(
+            registry
+                .session(ThreadId::new(), config(), fake)
+                .await
+                .is_err()
+        );
+        assert!(lock(&registry.entries).is_empty());
     }
 }
