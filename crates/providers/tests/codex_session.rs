@@ -566,3 +566,48 @@ async fn a_secret_question_reaches_the_handler_as_secret() {
     ask_turn(&user_input_request(true), Some(Arc::clone(&handler))).await;
     assert!(handler.seen.lock().unwrap()[0].questions[0].is_secret);
 }
+
+#[tokio::test]
+async fn steer_targets_the_bound_turn() {
+    let report = tempfile::NamedTempFile::new().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut replies: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(Path::new(DIR).join("responses.json")).unwrap())
+            .unwrap();
+    replies["turn/steer"] = serde_json::json!({"turnId":replies["turn/start"]["turn"]["id"]});
+    std::fs::write(dir.path().join("responses.json"), replies.to_string()).unwrap();
+    std::fs::copy(
+        Path::new(DIR).join("turn.jsonl"),
+        dir.path().join("turn.jsonl"),
+    )
+    .unwrap();
+    let mut session = stub(Duration::from_secs(5), None)
+        .open(config(
+            vec![
+                dir.path().into(),
+                "--echo-args".into(),
+                report.path().into(),
+            ],
+            None,
+        ))
+        .await
+        .unwrap();
+    assert!(session.steer(prompt("early")).await.is_err());
+    let mut events = session.send(prompt("start")).await.unwrap();
+    while let Some(event) = events.next().await {
+        if matches!(
+            event,
+            ProviderEvent::Text(_) | ProviderEvent::ToolStarted(_)
+        ) {
+            session.steer(prompt("also check tests")).await.unwrap();
+            break;
+        }
+    }
+    let sent = requests(report.path());
+    let steer = sent.iter().find(|r| r["method"] == "turn/steer").unwrap();
+    assert_eq!(
+        steer["params"]["expectedTurnId"],
+        replies["turn/start"]["turn"]["id"]
+    );
+    assert_eq!(steer["params"]["input"][0]["text"], "also check tests");
+}

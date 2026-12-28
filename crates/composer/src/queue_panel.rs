@@ -15,7 +15,7 @@ use gpui_kit::{
     KeyDownEvent, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
     Styled as _, Subscription, Window, div, prelude::FluentBuilder as _, rems,
 };
-use protocol::{Provider, QueuedMessage, QueuedMessageId, ThreadId, TurnStatus};
+use protocol::{QueuedMessage, QueuedMessageId, ThreadId, TurnStatus};
 use runner_client::commands::{
     CancelEditQueued, RemoveQueued, SendQueuedNow, StartEditQueued, SteerQueued, UpdateQueuedCmd,
 };
@@ -81,13 +81,11 @@ impl QueuePanel {
             .collect()
     }
 
-    /// Only a running Claude turn can take a message into itself.
+    /// Only a running turn can take a message into itself.
     fn can_steer(&self, cx: &Context<Self>) -> bool {
         let store = self.runner.read(cx).store();
         let store = store.read(cx);
-        store
-            .thread(self.thread_id)
-            .is_some_and(|thread| thread.provider == Provider::Claude)
+        store.thread(self.thread_id).is_some()
             && store.latest_turn(self.thread_id).is_some_and(|turn| {
                 matches!(turn.status, TurnStatus::Pending | TurnStatus::Running)
             })
@@ -237,7 +235,16 @@ impl QueuePanel {
             .collect::<Vec<_>>();
         let edit_row = row.clone();
         let actions = row.turn_id.is_none().then(|| {
-            let steer = (can_steer && !is_editing).then(|| {
+            let store = self.runner.read(cx).store();
+            let store = store.read(cx);
+            let skills = store
+                .thread(self.thread_id)
+                .and_then(|thread| store.provider(thread.provider))
+                .map_or(&[][..], |s| s.skills.as_slice());
+            let steer = (can_steer
+                && !is_editing
+                && !protocol::skill_mention::requires_new_turn(&row.content, skills))
+            .then(|| {
                 Button::new(SharedString::from(format!("queue-steer-{key}")))
                     .ghost()
                     .xsmall()
@@ -424,7 +431,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn steer_shows_only_on_a_running_claude_thread(cx: &mut TestAppContext) {
+    fn steer_shows_for_both_providers_while_running(cx: &mut TestAppContext) {
         let (harness, rows) = open_queue(cx, unchanged);
         let first = rows[0].id.0;
         cx.update_window(harness.window, |_, window, cx| {
@@ -459,7 +466,7 @@ mod tests {
             assert!(
                 window
                     .try_find(format!("queue-steer-{}", rows[0].id.0))
-                    .is_none()
+                    .is_some()
             );
             assert!(
                 window

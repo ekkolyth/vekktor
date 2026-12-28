@@ -6,7 +6,7 @@ use crate::attachments;
 use crate::changes;
 use crate::commands;
 use crate::errors::ApiError;
-use crate::models::{Attachment, Provider, QueuedMessage, Thread, TurnStatus};
+use crate::models::{Attachment, ProviderStatus, QueuedMessage, Thread, TurnStatus};
 use crate::secrets;
 use crate::threads::{self, live_thread, parse_content};
 use crate::workflows::ReleaseEditHold;
@@ -136,14 +136,24 @@ fn now() -> Timestamp {
 }
 
 /// Puts the message into the running reply. With no reply running it goes out as the next
-/// turn instead. A Codex reply can't take another message, so nothing changes.
+/// turn instead.
 pub async fn steer(id: QueuedMessageId, command_id: CommandId) -> laravel::Result<()> {
     require_queued(id).await?;
     commands::once(command_id, async move {
         let (mut queued, thread) = require_queued(id).await?;
         if queued.turn_id.is_some()
             || is_edit_held(&queued, now())
-            || thread.provider == Provider::Codex
+            || protocol::skill_mention::requires_new_turn(
+                &queued.content,
+                ProviderStatus::find(
+                    protocol::Provider::from(thread.provider)
+                        .as_str()
+                        .to_owned(),
+                )
+                .await?
+                .as_ref()
+                .map_or(&[], |s| s.skills.0.as_slice()),
+            )
         {
             return Ok(());
         }

@@ -158,6 +158,22 @@ impl CodexTurn {
         self.finished
     }
 
+    pub(super) fn steer_target(&self) -> Option<(String, String)> {
+        if self.finished
+            || self.interrupt_requested
+            || self.turn_start_pending
+            || self.terminal.is_some()
+            || self.request_failure.is_some()
+            || self
+                .wire
+                .as_ref()
+                .is_some_and(|w| !w.compacting.is_empty() || w.steering.is_some())
+        {
+            return None;
+        }
+        Some((self.thread_id.clone()?, self.turn_id.clone()?))
+    }
+
     pub fn thread_id(&self) -> Option<&str> {
         self.thread_id.as_deref()
     }

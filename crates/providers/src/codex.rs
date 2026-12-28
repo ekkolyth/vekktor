@@ -107,6 +107,7 @@ struct CodexSession {
 /// its handles only while it is still the newest turn, so `generation` counts the sends.
 #[derive(Default)]
 struct Handles {
+    target: Option<(std::sync::Weak<CodexClient>, String, String)>,
     generation: u64,
     group: Option<Arc<platform::ProcessGroup>>,
     /// wakes the running turn's stream so it can interrupt
@@ -191,6 +192,7 @@ impl Session for CodexSession {
             let generation = {
                 let mut handles = self.handles.lock().expect("handles lock");
                 handles.generation += 1;
+                handles.target = None;
                 handles.group = Some(client.process_group());
                 handles.interrupt = Some(Arc::clone(&wake));
                 handles.generation
@@ -260,8 +262,28 @@ impl Session for CodexSession {
         .boxed()
     }
 
-    fn steer(&mut self, _prompt: Prompt) -> BoxFuture<'_, anyhow::Result<()>> {
-        async { Err(anyhow::anyhow!("steer is not supported")) }.boxed()
+    fn steer(&mut self, prompt: Prompt) -> BoxFuture<'_, anyhow::Result<()>> {
+        let target = self.handles.lock().expect("handles lock").target.clone();
+        async move {
+            let (client, thread, turn) = target.context("No Codex turn is ready for steering.")?;
+            let client = client.upgrade().context("Codex has stopped.")?;
+            let mut request =
+                params::turn_steer(thread, turn, prompt.text + &prompt.attachment_text);
+            request.input.extend(prompt.images.into_iter().map(|path| {
+                UserInput::LocalImageUserInput {
+                    detail: None,
+                    path: path.to_string_lossy().into_owned(),
+                    type_: LocalImageUserInputType::LocalImage,
+                }
+            }));
+            timeout(
+                Duration::from_secs(10),
+                client.request::<_, Value>("turn/steer", request),
+            )
+            .await??;
+            Ok(())
+        }
+        .boxed()
     }
 
     fn close(self: Box<Self>) -> BoxFuture<'static, ()> {
@@ -370,6 +392,16 @@ impl Run {
                 self.turn.fail(exit_message(self.client.clone()).await, now)
             }
         };
+        {
+            let mut handles = self.handles.lock().expect("handles lock");
+            if handles.generation == self.generation {
+                handles.target = self.client.as_ref().and_then(|client| {
+                    self.turn
+                        .steer_target()
+                        .map(|(thread, turn)| (Arc::downgrade(client), thread, turn))
+                });
+            }
+        }
         self.dispatch(out);
         if self.turn.finished() {
             self.shut_down().await;
@@ -497,6 +529,7 @@ impl Run {
     fn release_handles(&self) {
         let mut handles = self.handles.lock().expect("handles lock");
         if handles.generation == self.generation {
+            handles.target = None;
             handles.group = None;
             handles.interrupt = None;
         }

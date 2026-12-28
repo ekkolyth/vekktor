@@ -316,15 +316,19 @@ async fn steer_without_a_running_reply_sends_it_as_the_next_turn(
 }
 
 #[laravel::test]
-async fn steer_on_a_codex_thread_changes_nothing(app: Application) -> laravel::Result<()> {
+async fn steer_on_a_codex_thread_targets_its_running_turn(app: Application) -> laravel::Result<()> {
     let _queue = queue::fake();
     let token = support::token().await;
-    let (_, _, queued) = running_with_queued(&app, &token, Provider::Codex, "gpt-6.2-sol").await?;
+    let (_, turn, queued) =
+        running_with_queued(&app, &token, Provider::Codex, "gpt-6.2-sol").await?;
 
     post(&app, &token, format!("/api/queued/{}/steer", queued.id)).await;
 
     let row = QueuedMessage::find(queued.id).await?.unwrap();
-    assert_eq!((row.turn_id, row.send_now_requested), (None, false));
+    assert_eq!(
+        (row.turn_id, row.send_now_requested),
+        (Some(turn.id), false)
+    );
     assert_eq!(Turn::query().count().await?, 1);
     Ok(())
 }
