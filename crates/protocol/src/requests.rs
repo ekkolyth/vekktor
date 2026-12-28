@@ -74,6 +74,8 @@ pub struct CreateThread {
     pub worktree: WorktreeChoice,
     pub provider: Provider,
     pub model: String,
+    #[serde(default)]
+    pub model_options: crate::ModelOptions,
     pub content: String,
     pub attachment_ids: Vec<AttachmentId>,
 }
@@ -83,6 +85,8 @@ pub struct SendMessage {
     pub command_id: CommandId,
     pub content: String,
     pub model: String,
+    #[serde(default)]
+    pub model_options: crate::ModelOptions,
     pub attachment_ids: Vec<AttachmentId>,
 }
 
@@ -123,6 +127,8 @@ pub struct UpdateQueued {
     pub command_id: CommandId,
     pub content: String,
     pub model: String,
+    #[serde(default)]
+    pub model_options: crate::ModelOptions,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

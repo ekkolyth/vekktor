@@ -15,6 +15,7 @@ use support::Client;
 
 fn chat(thread_id: ThreadId, content: &str) -> CreateThread {
     CreateThread {
+        model_options: Default::default(),
         permission_mode: Default::default(),
         command_id: support::command_id(),
         id: thread_id,
@@ -29,6 +30,7 @@ fn chat(thread_id: ThreadId, content: &str) -> CreateThread {
 
 async fn send(app: &Application, token: &str, thread_id: ThreadId, content: &str) {
     let message = protocol::SendMessage {
+        model_options: Default::default(),
         command_id: support::command_id(),
         content: content.into(),
         model: "claude-sonnet-5-5".into(),
@@ -60,6 +62,7 @@ async fn queued_messages_can_be_edited_and_removed(app: Application) -> laravel:
     let queued = QueuedMessage::query().first().await?.unwrap();
 
     let edit = protocol::UpdateQueued {
+        model_options: Default::default(),
         command_id: support::command_id(),
         content: " edited ".into(),
         model: "claude-haiku-5-5".into(),
@@ -235,6 +238,7 @@ async fn running_with_queued(
         .await
         .assert_no_content();
     let message = protocol::SendMessage {
+        model_options: Default::default(),
         command_id: support::command_id(),
         content: "second".into(),
         model: model.into(),
@@ -338,6 +342,7 @@ async fn a_steered_row_ignores_edit_remove_and_send_now(app: Application) -> lar
     app.patch(&format!("/api/queued/{}", queued.id))
         .client(&token)
         .json(&protocol::UpdateQueued {
+            model_options: Default::default(),
             command_id: support::command_id(),
             content: "changed".into(),
             model: "claude-sonnet-5-5".into(),
@@ -427,6 +432,7 @@ async fn saving_an_edit_clears_the_hold(app: Application) -> laravel::Result<()>
     app.patch(&format!("/api/queued/{}", queued.id))
         .client(&token)
         .json(&protocol::UpdateQueued {
+            model_options: Default::default(),
             command_id: support::command_id(),
             content: "edited".into(),
             model: "claude-sonnet-5-5".into(),
@@ -530,6 +536,7 @@ async fn saving_an_edit_after_a_stopped_reply_keeps_the_queue(
     app.patch(&format!("/api/queued/{}", queued.id))
         .client(&token)
         .json(&protocol::UpdateQueued {
+            model_options: Default::default(),
             command_id: support::command_id(),
             content: "edited".into(),
             model: "claude-sonnet-5-5".into(),
@@ -656,5 +663,63 @@ async fn send_now_on_an_edit_held_row_does_nothing(app: Application) -> laravel:
             .send_now_requested
     );
     assert!(!Turn::find(turn.id).await?.unwrap().interrupt_requested);
+    Ok(())
+}
+
+#[laravel::test]
+async fn queued_model_settings_survive_promotion(app: Application) -> laravel::Result<()> {
+    use app::models::ProviderStatus;
+    use laravel::db::Json;
+    let _queue = queue::fake();
+    let token = support::token().await;
+    let id = ThreadId::new();
+    laravel::model::create!(ProviderStatus {
+        provider: "claude",
+        signed_in: true,
+        skills: Json(Vec::new()),
+        models: Json(vec![protocol::AvailableModel {
+            id: "live".into(),
+            label: "Live".into(),
+            efforts: vec!["low".into()],
+            ..Default::default()
+        }]),
+        checked_at: laravel::now().timestamp(),
+    })
+    .await?;
+    app.post("/api/threads")
+        .client(&token)
+        .json(&chat(id, "first"))
+        .await
+        .assert_no_content();
+    let mut input = protocol::SendMessage {
+        command_id: support::command_id(),
+        content: "second".into(),
+        model: "live".into(),
+        model_options: protocol::ModelOptions {
+            effort: Some("high".into()),
+            ..Default::default()
+        },
+        attachment_ids: vec![],
+    };
+    let path = format!("/api/threads/{}/messages", id.0);
+    app.post(&path)
+        .client(&token)
+        .json(&input)
+        .await
+        .assert_unprocessable();
+    input.model_options.effort = Some("low".into());
+    app.post(&path)
+        .client(&token)
+        .json(&input)
+        .await
+        .assert_no_content();
+    let first = Turn::query().first().await?.unwrap();
+    app::threads::finish_turn(first, app::threads::TurnEnd::Completed).await?;
+    let promoted = Turn::query()
+        .filter(Turn::model.eq("live"))
+        .first()
+        .await?
+        .unwrap();
+    assert_eq!(promoted.model_options.0, input.model_options);
     Ok(())
 }

@@ -60,6 +60,7 @@ async fn chat(app: &Application, token: &str) -> ThreadId {
     app.post("/api/threads")
         .client(token)
         .json(&protocol::CreateThread {
+            model_options: Default::default(),
             permission_mode: Default::default(),
             command_id: support::command_id(),
             id,
@@ -79,6 +80,7 @@ async fn send(app: &Application, token: &str, thread_id: ThreadId, content: &str
     app.post(&format!("/api/threads/{}/messages", thread_id.0))
         .client(token)
         .json(&protocol::SendMessage {
+            model_options: Default::default(),
             command_id: support::command_id(),
             content: content.into(),
             model: "claude-sonnet-5-5".into(),
@@ -865,6 +867,7 @@ fn with_fake(app: &Application, fake: &Arc<FakeProvider>) {
 async fn pending_chat(content: &str) -> laravel::Result<(Thread, Turn)> {
     let thread_id = ThreadId(laravel::str::Ulid::new());
     app::threads::create(protocol::CreateThread {
+        model_options: Default::default(),
         permission_mode: Default::default(),
         command_id: support::command_id(),
         id: thread_id,

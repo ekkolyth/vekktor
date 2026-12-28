@@ -10,6 +10,7 @@ use support::Client;
 
 fn chat(thread_id: ThreadId, content: &str) -> CreateThread {
     CreateThread {
+        model_options: Default::default(),
         permission_mode: Default::default(),
         command_id: support::command_id(),
         id: thread_id,
@@ -24,6 +25,7 @@ fn chat(thread_id: ThreadId, content: &str) -> CreateThread {
 
 fn message(content: &str, model: &str) -> protocol::SendMessage {
     protocol::SendMessage {
+        model_options: Default::default(),
         command_id: support::command_id(),
         content: content.into(),
         model: model.into(),

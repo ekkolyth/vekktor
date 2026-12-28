@@ -46,6 +46,7 @@ pub(super) struct Output {
 /// What the first `thread/start` or `thread/resume` and `turn/start` carry.
 pub(super) struct Launch {
     pub cwd: String,
+    pub model_options: protocol::ModelOptions,
     pub permission_mode: protocol::PermissionMode,
     pub model: String,
     pub instructions: Option<String>,
@@ -322,6 +323,21 @@ impl CodexTurn {
         }
     }
 
+    fn turn_params(&self, thread_id: String, input: Vec<UserInput>) -> Value {
+        let options = &self.launch.model_options;
+        let mut params = params::turn_start(thread_id, input);
+        params.effort = options.effort.as_deref().and_then(|s| s.parse().ok());
+        params.summary = options.summary.as_deref().and_then(|s| s.parse().ok());
+        params.service_tier = options.fast.map(|enabled| {
+            if enabled {
+                "fast".into()
+            } else {
+                "default".into()
+            }
+        });
+        to_value(params)
+    }
+
     fn request(&mut self, out: &mut Output, method: &'static str, pending: Pending, params: Value) {
         self.next_tag += 1;
         self.pending.insert(self.next_tag, pending);
@@ -389,7 +405,7 @@ impl CodexTurn {
                 out,
                 "turn/start",
                 Pending::TurnStart,
-                to_value(params::turn_start(thread_id, vec![params::text(prompt)])),
+                self.turn_params(thread_id, vec![params::text(prompt)]),
             );
         } else if !self.tasks.active() {
             self.terminal = Some(vec![ProviderEvent::Completed]);
@@ -538,7 +554,7 @@ impl CodexTurn {
                     out,
                     "turn/start",
                     Pending::TurnStart,
-                    to_value(params::turn_start(thread_id, input)),
+                    self.turn_params(thread_id, input),
                 );
             }
             Pending::TurnStart => {
@@ -853,6 +869,7 @@ mod tests {
         let mut turn = CodexTurn::new(
             Launch {
                 cwd: "/".into(),
+                model_options: Default::default(),
                 permission_mode: Default::default(),
                 model: "model".into(),
                 instructions: None,
@@ -1032,6 +1049,7 @@ mod tests {
     fn checklist_launch(state: &str) -> Launch {
         Launch {
             cwd: "/".into(),
+            model_options: Default::default(),
             permission_mode: Default::default(),
             model: "model".into(),
             instructions: None,

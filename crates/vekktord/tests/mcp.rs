@@ -12,6 +12,7 @@ async fn running_thread(app: &Application) -> laravel::Result<(Thread, String)> 
     let token = support::token().await;
     let id = ThreadId(laravel::str::Ulid::new());
     let body = protocol::CreateThread {
+        model_options: Default::default(),
         permission_mode: Default::default(),
         command_id: support::command_id(),
         id,

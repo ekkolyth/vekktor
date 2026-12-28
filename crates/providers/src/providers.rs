@@ -20,6 +20,7 @@ pub use registry::{SessionKey, SessionLease, SessionRegistry};
 
 #[derive(Clone)]
 pub struct SessionConfig {
+    pub model_options: protocol::ModelOptions,
     pub permission_mode: protocol::PermissionMode,
     pub cwd: PathBuf,
     pub sandbox: Arc<dyn sandbox::Sandbox>,

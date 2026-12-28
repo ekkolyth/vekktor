@@ -213,6 +213,8 @@ pub struct Thread {
     pub title: String,
     pub provider: Provider,
     pub model: String,
+    #[serde(default)]
+    pub model_options: ModelOptions,
     pub provider_session_id: Option<String>,
     pub archived_at: Option<Timestamp>,
     pub snoozed_until: Option<Timestamp>,
@@ -230,6 +232,8 @@ pub struct Turn {
     pub thread_id: ThreadId,
     pub status: TurnStatus,
     pub model: String,
+    #[serde(default)]
+    pub model_options: ModelOptions,
     pub interrupt_requested: bool,
     pub waiting_on_tasks: bool,
     pub user_message_id: MessageId,
@@ -301,6 +305,8 @@ pub struct QueuedMessage {
     pub thread_id: ThreadId,
     pub content: String,
     pub model: String,
+    #[serde(default)]
+    pub model_options: ModelOptions,
     pub send_now_requested: bool,
     /// Set once the message was steered into the running turn.
     pub turn_id: Option<TurnId>,
@@ -434,6 +440,8 @@ pub struct ProviderStatus {
     pub latest_version: Option<String>,
     pub pinned_version: Option<String>,
     pub skills: Vec<Skill>,
+    #[serde(default)]
+    pub models: Vec<AvailableModel>,
     pub usage: Option<ProviderUsage>,
     pub checked_at: Timestamp,
 }
@@ -531,4 +539,26 @@ pub struct Approval {
     pub decision: Option<ApprovalDecision>,
     pub created_at: Timestamp,
     pub answered_at: Option<Timestamp>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelOptions {
+    pub effort: Option<String>,
+    pub thinking: Option<bool>,
+    pub summary: Option<String>,
+    pub fast: Option<bool>,
+    pub context_tokens: Option<u32>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AvailableModel {
+    pub id: String,
+    pub label: String,
+    pub efforts: Vec<String>,
+    pub summaries: Vec<String>,
+    pub adaptive_thinking: bool,
+    pub thinking_toggle: bool,
+    pub fast: bool,
+    pub context_windows: Vec<u32>,
+    pub requires_version: Option<String>,
 }

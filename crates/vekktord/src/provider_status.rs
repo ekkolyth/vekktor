@@ -222,6 +222,11 @@ fn claude_channel(user_home: &Path, managed: &Path) -> &'static str {
 
 async fn store(provider: Provider, probe: Probe) -> laravel::Result<()> {
     let key = provider.as_str();
+    let models = if probe.signed_in {
+        crate::model_catalog::discover(provider, probe.version.as_deref()).await
+    } else {
+        Vec::new()
+    };
     let account = probe.account.filter(|_| probe.signed_in);
     db::transaction_with_attempts(WRITE_ATTEMPTS, async |_tx| {
         let checked_at = stored_precision(laravel::now().timestamp());
@@ -233,6 +238,7 @@ async fn store(provider: Provider, probe: Probe) -> laravel::Result<()> {
                     version: probe.version.clone(),
                     latest_version: probe.latest_version.clone(),
                     pinned_version: probe.pinned_version.clone(),
+                    models: Json(models.clone()),
                     skills: Json(probe.skills.clone()),
                     checked_at,
                 })
@@ -247,6 +253,7 @@ async fn store(provider: Provider, probe: Probe) -> laravel::Result<()> {
                     version: probe.version.clone(),
                     latest_version: probe.latest_version.clone(),
                     pinned_version: probe.pinned_version.clone(),
+                    models: Json(models.clone()),
                     skills: Json(probe.skills.clone()),
                     checked_at,
                 })

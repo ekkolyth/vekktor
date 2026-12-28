@@ -86,6 +86,7 @@ async fn concurrent_first_use_agrees_on_one_capability(_app: Application) -> lar
 async fn pending_chat(content: &str) -> laravel::Result<(Thread, Turn)> {
     let thread_id = ThreadId(laravel::str::Ulid::new());
     app::threads::create(protocol::CreateThread {
+        model_options: Default::default(),
         permission_mode: Default::default(),
         command_id: support::command_id(),
         id: thread_id,
@@ -874,6 +875,7 @@ async fn attachments_reach_the_prompt(app: Application) -> laravel::Result<()> {
         .await
         .expect("store");
     app::threads::create(protocol::CreateThread {
+        model_options: Default::default(),
         permission_mode: Default::default(),
         command_id: support::command_id(),
         id: thread,
@@ -1232,6 +1234,7 @@ async fn a_value_stays_redacted_after_the_thread_is_archived_and_used_again(
     app::threads::send(
         ThreadId(thread.id),
         protocol::SendMessage {
+            model_options: Default::default(),
             command_id: support::command_id(),
             content: "again".into(),
             model: "claude-sonnet-5-5".into(),

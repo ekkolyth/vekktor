@@ -22,6 +22,7 @@ impl sandbox::Sandbox for Open {
 }
 fn config(model: &str) -> SessionConfig {
     SessionConfig {
+        model_options: Default::default(),
         permission_mode: Default::default(),
         cwd: "/w".into(),
         sandbox: Arc::new(Open),

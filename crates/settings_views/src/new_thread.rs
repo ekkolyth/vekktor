@@ -11,7 +11,7 @@ use gpui_kit::{
     App, AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, SharedString,
     Styled as _, Subscription, Window, prelude::FluentBuilder as _, rems,
 };
-use protocol::{AttachmentId, ProjectId, Provider, ThreadId, Worktree, WorktreeChoice};
+use protocol::{AttachmentId, ProjectId, ThreadId, Worktree, WorktreeChoice};
 use runner_client::Runner;
 use runner_client::commands::{CreateThreadCmd, RemoveWorktree};
 use runner_client::runner_list::RunnerList;
@@ -258,7 +258,7 @@ impl NewThread {
         } else {
             WorktreeChoice::New
         };
-        let provider = models::provider_of(&model).unwrap_or(Provider::Claude);
+        let provider = composer.read(cx).selected_provider;
         let mut command = CreateThreadCmd::new(
             id,
             project_id,
@@ -268,6 +268,7 @@ impl NewThread {
             content,
             attachment_ids,
         );
+        command.body.model_options = composer.read(cx).model_options.clone();
         command.body.permission_mode = composer.read(cx).permission_mode();
         let request = self
             .runner

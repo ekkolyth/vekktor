@@ -210,6 +210,7 @@ impl Inner {
 }
 
 pub struct Query {
+    models: Value,
     inner: Arc<Inner>,
     messages: Mutex<Option<mpsc::UnboundedReceiver<Result<Message>>>>,
 }
@@ -240,7 +241,8 @@ impl Query {
             stderr_task: tokio::sync::Mutex::new(None),
             max_buffer_size: options.max_buffer_size,
         });
-        let query = Query {
+        let mut query = Query {
+            models: Value::Null,
             inner: Arc::clone(&inner),
             messages: Mutex::new(Some(message_receiver)),
         };
@@ -267,8 +269,13 @@ impl Query {
         if options.forward_subagent_text {
             request["forwardSubagentText"] = Value::Bool(true);
         }
-        inner.control_request("initialize", request).await?;
+        let mut init = inner.control_request("initialize", request).await?;
+        query.models = init.get_mut("models").map(Value::take).unwrap_or_default();
         Ok(query)
+    }
+
+    pub fn models(&self) -> &Value {
+        &self.models
     }
 
     pub async fn send(&self, message: UserMessage) -> Result<()> {

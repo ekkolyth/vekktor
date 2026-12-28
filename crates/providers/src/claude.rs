@@ -177,10 +177,17 @@ impl ClaudeSession {
         let ring = Arc::clone(&stderr);
         let hook_turn = HookTurnSlot::default();
         let questions = Arc::new(Questions::default());
+        let selected = config.model_options;
+        let model = if selected.context_tokens == Some(1_000_000) && !config.model.ends_with("[1m]")
+        {
+            format!("{}[1m]", config.model)
+        } else {
+            config.model
+        };
         let options = Options {
             cli_path: bin,
             cwd: config.cwd,
-            model: Some(config.model),
+            model: Some(model),
             resume: config.resume,
             append_system_prompt: (!config.instructions.is_empty()).then_some(config.instructions),
             mcp_config: Some(serde_json::json!({"mcpServers": {"vekktor": {
@@ -198,7 +205,24 @@ impl ClaudeSession {
             ]
             .map(|(name, value)| (name.into(), value.into()))
             .into(),
-            wrap: Some(Box::new(move |program, args| {
+            wrap: Some(Box::new(move |program, mut args| {
+                let mut settings = serde_json::Map::new();
+                if let Some(effort) = &selected.effort {
+                    args.push(format!("--effort={effort}").into());
+                }
+                if let Some(fast) = selected.fast {
+                    settings.insert("fastMode".into(), json!(fast));
+                }
+                if let Some(thinking) = selected.thinking {
+                    settings.insert("alwaysThinkingEnabled".into(), json!(thinking));
+                }
+                if selected.thinking != Some(false) {
+                    args.push("--thinking-display=summarized".into());
+                }
+                if !settings.is_empty() {
+                    args.push("--settings".into());
+                    args.push(Value::Object(settings).to_string().into());
+                }
                 let wrapped = sandbox.wrap(&program, &args, &cwd, &policy)?;
                 if let Some(dir) = wrapped.temp_dir {
                     wrap_dirs.lock().expect("temp dirs lock").push(dir);

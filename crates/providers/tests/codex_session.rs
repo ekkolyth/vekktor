@@ -41,6 +41,7 @@ impl sandbox::Sandbox for Prefix {
 
 fn config(prefix: Vec<OsString>, resume: Option<String>) -> SessionConfig {
     SessionConfig {
+        model_options: Default::default(),
         permission_mode: Default::default(),
         cwd: std::env::temp_dir(),
         sandbox: Arc::new(Prefix(prefix)),
@@ -92,7 +93,14 @@ async fn start_then_resume() {
         Duration::from_secs(900),
         Some(tempfile::tempdir().unwrap().keep()),
     );
-    let mut session = provider.open(config(prefix, None)).await.unwrap();
+    let mut options = config(prefix, None);
+    options.model_options = protocol::ModelOptions {
+        effort: Some("high".into()),
+        summary: Some("detailed".into()),
+        fast: Some(true),
+        ..Default::default()
+    };
+    let mut session = provider.open(options).await.unwrap();
     let first: Vec<String> = collapse_text(
         session
             .send(prompt("list the files"))
@@ -134,6 +142,11 @@ async fn start_then_resume() {
             "turn/start"
         ]
     );
+    for turn in sent.iter().filter(|r| r["method"] == "turn/start") {
+        assert_eq!(turn["params"]["effort"], "high");
+        assert_eq!(turn["params"]["summary"], "detailed");
+        assert_eq!(turn["params"]["serviceTier"], "fast");
+    }
     let start = sent.iter().find(|r| r["method"] == "thread/start").unwrap();
     assert_eq!(
         start["params"]["approvalPolicy"],

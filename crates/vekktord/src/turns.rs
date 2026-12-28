@@ -509,6 +509,7 @@ async fn session_config(
     ]
     .join("\n\n");
     Ok(SessionConfig {
+        model_options: turn.model_options.0.clone(),
         permission_mode: thread.permission_mode.0,
         policy: policy(&home, &cwd, git_dirs.as_ref(), thread.id),
         cwd,

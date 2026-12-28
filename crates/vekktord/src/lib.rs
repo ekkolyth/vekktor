@@ -17,6 +17,7 @@ pub mod home;
 pub mod http;
 pub mod jobs;
 pub mod mcp;
+mod model_catalog;
 pub mod models;
 pub mod pr_links;
 pub mod projects;

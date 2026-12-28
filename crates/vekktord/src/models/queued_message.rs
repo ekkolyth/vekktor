@@ -7,6 +7,8 @@ pub struct QueuedMessage {
     pub id: Ulid,
     pub thread_id: Ulid,
     pub content: String,
+    #[default]
+    pub model_options: laravel::db::Json<protocol::ModelOptions>,
     pub model: String,
     #[default]
     pub send_now_requested: bool,
@@ -21,6 +23,7 @@ impl From<&QueuedMessage> for protocol::QueuedMessage {
             id: protocol::QueuedMessageId(queued.id),
             thread_id: protocol::ThreadId(queued.thread_id),
             content: queued.content.clone(),
+            model_options: queued.model_options.0.clone(),
             model: queued.model.clone(),
             send_now_requested: queued.send_now_requested,
             turn_id: queued.turn_id.map(protocol::TurnId),

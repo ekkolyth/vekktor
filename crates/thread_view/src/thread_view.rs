@@ -269,12 +269,13 @@ impl ThreadView {
                 attachment_ids,
                 draft,
             } => {
-                let command = SendMessage::new(
+                let mut command = SendMessage::new(
                     self.thread_id,
                     content.clone(),
                     model.clone(),
                     attachment_ids.clone(),
                 );
+                command.body.model_options = composer.read(cx).model_options.clone();
                 let request = self
                     .runner
                     .update(cx, |runner, cx| runner.send(command, cx));

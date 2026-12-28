@@ -82,13 +82,13 @@ pub struct Draft {
 
 #[derive(Clone)]
 struct ModelItem {
-    id: &'static str,
+    id: (Provider, String),
     label: SharedString,
     provider: Provider,
 }
 
 impl SearchableListItem for ModelItem {
-    type Value = &'static str;
+    type Value = (Provider, String);
 
     fn title(&self) -> SharedString {
         self.label.clone()
@@ -108,6 +108,63 @@ impl SearchableListItem for ModelItem {
     fn value(&self) -> &Self::Value {
         &self.id
     }
+}
+
+fn model_items(
+    store: &runner_client::RunnerStore,
+    provider_lock: Option<Provider>,
+    model: &str,
+) -> (
+    SearchableVec<SearchableGroup<ModelItem>>,
+    Option<IndexPath>,
+    Provider,
+) {
+    let providers: Vec<(Provider, &str)> = PROVIDER_NAMES
+        .into_iter()
+        .filter(|(provider, _)| provider_lock.is_none_or(|lock| lock == *provider))
+        .collect();
+    let mut selected = None;
+    let mut selected_provider = provider_lock.unwrap_or(Provider::Claude);
+    let groups = SearchableVec::new(
+        providers
+            .into_iter()
+            .enumerate()
+            .map(|(section, (provider, name))| {
+                let mut items: Vec<_> = models::models(provider)
+                    .iter()
+                    .map(|m| ModelItem {
+                        id: (provider, m.id.to_owned()),
+                        label: m.label.into(),
+                        provider,
+                    })
+                    .collect();
+                if let Some(status) = store.provider(provider) {
+                    for live in &status.models {
+                        let label = match &live.requires_version {
+                            Some(version) => format!("{} (requires {version})", live.label),
+                            None => live.label.clone(),
+                        };
+                        let item = ModelItem {
+                            id: (provider, live.id.clone()),
+                            label: label.into(),
+                            provider,
+                        };
+                        if let Some(index) = items.iter().position(|m| m.id == item.id) {
+                            items[index] = item;
+                        } else {
+                            items.push(item);
+                        }
+                    }
+                }
+                if let Some(row) = items.iter().position(|m| m.id.1 == model) {
+                    selected = Some(IndexPath::new(row).section(section));
+                    selected_provider = provider;
+                }
+                SearchableGroup::new(name).items(items)
+            })
+            .collect::<Vec<_>>(),
+    );
+    (groups, selected, selected_provider)
 }
 
 type ModelSelect = SelectState<SearchableVec<SearchableGroup<ModelItem>>>;
@@ -140,6 +197,8 @@ pub struct Composer {
     dismissed: Option<usize>,
     /// Where the input was last painted; the picker opens above its top left.
     field: Bounds<Pixels>,
+    pub model_options: protocol::ModelOptions,
+    pub selected_provider: Provider,
     model_select: Entity<ModelSelect>,
     model: String,
     attachments: Vec<PendingAttachment>,
@@ -175,35 +234,41 @@ impl Composer {
             state.set_submit_on_enter(true, cx);
             state
         });
-        let providers: Vec<(Provider, &str)> = PROVIDER_NAMES
-            .into_iter()
-            .filter(|(provider, _)| provider_lock.is_none_or(|lock| lock == *provider))
-            .collect();
-        let selected = providers
-            .iter()
-            .enumerate()
-            .find_map(|(section, (provider, _))| {
-                models::models(*provider)
-                    .iter()
-                    .position(|candidate| candidate.id == model)
-                    .map(|row| IndexPath::new(row).section(section))
-            });
-        let groups = SearchableVec::new(
-            providers
-                .into_iter()
-                .map(|(provider, name)| {
-                    SearchableGroup::new(name).items(models::models(provider).iter().map(|model| {
-                        ModelItem {
-                            id: model.id,
-                            label: model.label.into(),
-                            provider,
-                        }
-                    }))
-                })
-                .collect::<Vec<_>>(),
-        );
+        let store = runner.read(cx).store();
+        let store = store.read(cx);
+        let model_options = store
+            .thread(thread_id)
+            .map(|thread| thread.model_options.clone())
+            .unwrap_or_default();
+        let (groups, selected, selected_provider) = model_items(store, provider_lock, &model);
+        let mut revisions = PROVIDER_NAMES
+            .map(|(provider, _)| store.provider(provider).map(|status| status.checked_at));
         let model_select = cx.new(|cx| SelectState::new(groups, selected, window, cx));
         let subscriptions = vec![
+            cx.observe_in(
+                &runner.read(cx).store(),
+                window,
+                move |this, store, window, cx| {
+                    let store = store.read(cx);
+                    let next = PROVIDER_NAMES.map(|(provider, _)| {
+                        store.provider(provider).map(|status| status.checked_at)
+                    });
+                    if next == revisions {
+                        return;
+                    }
+                    revisions = next;
+                    let (items, _, _) = model_items(store, this.provider_lock, &this.model);
+                    this.model_select.update(cx, |select, cx| {
+                        select.set_items(items, window, cx);
+                        select.set_selected_value(
+                            &(this.selected_provider, this.model.clone()),
+                            window,
+                            cx,
+                        );
+                    });
+                    cx.notify();
+                },
+            ),
             cx.subscribe_in(
                 &input,
                 window,
@@ -218,7 +283,11 @@ impl Composer {
                 &model_select,
                 |this, _, event: &SelectEvent<SearchableVec<SearchableGroup<ModelItem>>>, cx| {
                     if let SelectEvent::Confirm(Some(id)) = event {
-                        this.model = id.to_string();
+                        if this.model != id.1 || this.selected_provider != id.0 {
+                            this.model_options = Default::default();
+                            this.selected_provider = id.0;
+                            this.model = id.1.clone();
+                        }
                         cx.notify();
                     }
                 },
@@ -237,6 +306,8 @@ impl Composer {
             dismissed: None,
             field: Bounds::default(),
             model_select,
+            model_options,
+            selected_provider,
             model,
             attachments: Vec::new(),
             reserved: 0,
@@ -316,6 +387,76 @@ impl Composer {
 
     pub fn permission_mode(&self) -> PermissionMode {
         self.permission_mode
+    }
+
+    fn traits_menu(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        use gpui_kit::component::menu::PopupMenuItem;
+        let store = self.runner.read(cx).store();
+        let model = store
+            .read(cx)
+            .provider(self.selected_provider)?
+            .models
+            .iter()
+            .find(|m| m.id == self.model)?;
+        let current = &self.model_options;
+        let mut entries = Vec::new();
+        for effort in &model.efforts {
+            let mut next = current.clone();
+            next.effort = Some(effort.clone());
+            entries.push((format!("Effort · {effort}"), next));
+        }
+        for summary in &model.summaries {
+            let mut next = current.clone();
+            next.summary = Some(summary.clone());
+            entries.push((format!("Summary · {summary}"), next));
+        }
+        for tokens in &model.context_windows {
+            let mut next = current.clone();
+            next.context_tokens = Some(*tokens);
+            entries.push((format!("Context · {}k", tokens / 1000), next));
+        }
+        for enabled in [true, false] {
+            let label = if enabled { "On" } else { "Off" };
+            if model.thinking_toggle {
+                let mut next = current.clone();
+                next.thinking = Some(enabled);
+                entries.push((format!("Thinking · {label}"), next));
+            }
+            if model.fast {
+                let mut next = current.clone();
+                next.fast = Some(enabled);
+                entries.push((format!("Fast mode · {label}"), next));
+            }
+        }
+        if entries.is_empty() {
+            return None;
+        }
+        let entity = cx.entity();
+        entries.push(("Model defaults".to_owned(), Default::default()));
+        let current = current.clone();
+        Some(
+            Button::new("composer-options")
+                .ghost()
+                .label("Options")
+                .dropdown_menu(move |mut menu, _, _| {
+                    for (label, next) in &entries {
+                        let entity = entity.clone();
+                        let next = next.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(label.clone())
+                                .checked(next == current)
+                                .on_click(move |_, _, cx| {
+                                    entity.update(cx, |this, cx| {
+                                        this.model_options = next.clone();
+                                        cx.notify();
+                                    });
+                                }),
+                        );
+                    }
+                    menu
+                })
+                .into_any_element(),
+        )
     }
 
     fn permissions(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
@@ -695,6 +836,7 @@ impl Render for Composer {
                                     .id("composer-model")
                                     .disabled(self.running),
                             )
+                            .children(self.traits_menu(cx))
                             .child(self.permissions(cx))
                             .child(attach),
                     )
@@ -1106,7 +1248,7 @@ pub(crate) mod tests {
     fn the_model_button_shows_the_provider_logo(cx: &mut TestAppContext) {
         for provider in [protocol::Provider::Claude, protocol::Provider::Codex] {
             let item = ModelItem {
-                id: "m",
+                id: (provider, "m".into()),
                 label: "Model".into(),
                 provider,
             };

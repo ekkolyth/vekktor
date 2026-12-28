@@ -8,7 +8,7 @@ use crate::commands;
 use crate::errors::ApiError;
 use crate::models::{Attachment, Provider, QueuedMessage, Thread, TurnStatus};
 use crate::secrets;
-use crate::threads::{self, live_thread, parse_content, require_model};
+use crate::threads::{self, live_thread, parse_content};
 use crate::workflows::ReleaseEditHold;
 use crate::worktrees::stored_precision;
 
@@ -56,10 +56,12 @@ pub async fn update(id: QueuedMessageId, input: UpdateQueued) -> laravel::Result
         if queued.turn_id.is_some() {
             return Ok(());
         }
-        require_model(thread.provider.into(), &input.model)?;
+        crate::model_catalog::validate(thread.provider.into(), &input.model, &input.model_options)
+            .await?;
         let content = parse_content(&input.content)?;
         update!(queued {
             content,
+            model_options: laravel::db::Json(input.model_options),
             model: input.model.as_str(),
             editing_at: None,
         })

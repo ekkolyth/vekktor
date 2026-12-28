@@ -28,6 +28,7 @@ fn titles_are_normalized_like_ekkoos() {
 async fn chat(app: &Application, token: &str) -> ThreadId {
     let id = ThreadId(laravel::str::Ulid::new());
     let body = protocol::CreateThread {
+        model_options: Default::default(),
         permission_mode: Default::default(),
         command_id: support::command_id(),
         id,

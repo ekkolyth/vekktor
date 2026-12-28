@@ -238,6 +238,7 @@ impl CreateThreadCmd {
     ) -> Self {
         Self {
             body: CreateThread {
+                model_options: Default::default(),
                 permission_mode: Default::default(),
                 command_id: CommandId::new(),
                 id,
@@ -278,6 +279,7 @@ impl SendMessage {
         Self {
             thread_id,
             body: protocol::SendMessage {
+                model_options: Default::default(),
                 command_id: CommandId::new(),
                 content,
                 model,
@@ -336,6 +338,7 @@ impl UpdateQueuedCmd {
         Self {
             queued_id,
             body: UpdateQueued {
+                model_options: Default::default(),
                 command_id: CommandId::new(),
                 content,
                 model,

@@ -107,7 +107,7 @@ pub async fn create(input: CreateThread) -> laravel::Result<()> {
     if input.project_id.is_none() && matches!(input.worktree, WorktreeChoice::Existing(_)) {
         return Err(ApiError::Invalid(WORKTREES_NEED_A_PROJECT.to_owned()).into());
     }
-    require_model(input.provider, &input.model)?;
+    crate::model_catalog::validate(input.provider, &input.model, &input.model_options).await?;
     let message = parse_content(&input.content)?;
 
     commands::once(input.command_id, async move {
@@ -124,6 +124,7 @@ pub async fn create(input: CreateThread) -> laravel::Result<()> {
             title: placeholder_title(&message),
             provider: models::Provider::from(input.provider),
             permission_mode: laravel::db::Json(input.permission_mode),
+            model_options: db::Json(input.model_options.clone()),
             model: input.model.as_str(),
             provider_session_id: None,
             read_at: Some(now),
@@ -175,7 +176,8 @@ pub async fn send(thread_id: ThreadId, input: SendMessage) -> laravel::Result<()
     live_thread(thread_id.0).await?;
     commands::once(input.command_id, async move {
         let mut thread = live_thread(thread_id.0).await?;
-        require_model(thread.provider.into(), &input.model)?;
+        crate::model_catalog::validate(thread.provider.into(), &input.model, &input.model_options)
+            .await?;
         let content = parse_content(&input.content)?;
         if let Some(worktree_id) = thread.worktree_id {
             let worktree = Worktree::find_or_fail(worktree_id).await?;
@@ -185,6 +187,7 @@ pub async fn send(thread_id: ThreadId, input: SendMessage) -> laravel::Result<()
             }
         }
         let attachments = attachments::consume(&input.attachment_ids, thread.id).await?;
+        thread.model_options = db::Json(input.model_options);
         send_thread_message(&mut thread, &content, &input.model, &attachments).await?;
         Ok(())
     })
@@ -227,13 +230,14 @@ pub async fn limited_turn(thread_id: Ulid) -> laravel::Result<Option<Turn>> {
 }
 
 async fn insert_turn(
-    thread_id: Ulid,
+    thread: &Thread,
     content: &str,
     model: &str,
     attachments: &[Attachment],
     hidden: bool,
 ) -> laravel::Result<Turn> {
     let now = now();
+    let thread_id = thread.id;
     let message = create!(Message {
         thread_id,
         role: Role::User,
@@ -252,6 +256,7 @@ async fn insert_turn(
     let turn = create!(Turn {
         thread_id,
         status: TurnStatus::Pending,
+        model_options: thread.model_options.clone(),
         model,
         interrupt_requested: false,
         waiting_on_tasks: false,
@@ -276,7 +281,7 @@ pub async fn start_thread_turn(
     // kept out of the conversation view: a late answer or a continue the user didn't type
     hidden: bool,
 ) -> laravel::Result<Turn> {
-    let turn = insert_turn(thread.id, content, model, attachments, hidden).await?;
+    let turn = insert_turn(thread, content, model, attachments, hidden).await?;
     if let Some(queued_id) = queued {
         secrets::bind_queued(queued_id, turn.id).await?;
     }
@@ -294,7 +299,9 @@ pub async fn start_thread_turn(
             changes::record(Entity::Worktree((&worktree).into())).await?;
         }
     }
+    let model_options = thread.model_options.clone();
     update!(thread {
+        model_options,
         archived_at: None,
         snoozed_until: None,
         continue_at: None,
@@ -333,6 +340,7 @@ pub async fn send_thread_message(
         thread_id: thread.id,
         content,
         model,
+        model_options: thread.model_options.clone(),
         send_now_requested: false,
         created_at: now(),
     })
@@ -559,6 +567,7 @@ pub async fn promote_queued(thread_id: Ulid, stopped: bool) -> laravel::Result<b
                 .get()
                 .await?;
             // The attachments move from the queued row to the new message before the row goes.
+            thread.model_options = next.model_options.clone();
             start_thread_turn(
                 &mut thread,
                 &next.content,

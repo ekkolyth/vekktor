@@ -362,7 +362,7 @@ pub async fn read(provider: protocol::Provider) -> laravel::Result<()> {
 }
 
 /// A bare session: no hooks, no MCP servers, no permission callback. It only reads usage.
-async fn read_claude() -> UsageRead {
+pub(crate) async fn claude_probe(models: bool) -> Option<Value> {
     let cwd = crate::home::user_home();
     let cli_path = PathBuf::from("claude");
     let temp_dirs = Arc::new(Mutex::new(Vec::new()));
@@ -396,7 +396,11 @@ async fn read_claude() -> UsageRead {
     };
     let read = laravel::task::timeout(READ_TIMEOUT_SECONDS.seconds(), async {
         let query = Query::start(options).await?;
-        let response = query.control("get_usage", serde_json::Map::new()).await;
+        let response = if models {
+            Ok(query.models().clone())
+        } else {
+            query.control("get_usage", serde_json::Map::new()).await
+        };
         query.close().await;
         response
     })
@@ -406,16 +410,23 @@ async fn read_claude() -> UsageRead {
         tokio::fs::remove_dir_all(dir).await.ok();
     }
     match read {
-        Ok(Ok(response)) => claude_windows(&response),
+        Ok(Ok(response)) => Some(response),
         Ok(Err(error)) => {
-            tracing::warn!(error = %error, "failed to read claude usage");
-            UsageRead::ProbeFailed
+            tracing::warn!(error = %error, "failed to read claude probe");
+            None
         }
         Err(_) => {
-            tracing::warn!("claude usage read timed out");
-            UsageRead::ProbeFailed
+            tracing::warn!("claude probe read timed out");
+            None
         }
     }
+}
+
+async fn read_claude() -> UsageRead {
+    claude_probe(false)
+        .await
+        .as_ref()
+        .map_or(UsageRead::ProbeFailed, claude_windows)
 }
 
 async fn read_codex() -> UsageRead {

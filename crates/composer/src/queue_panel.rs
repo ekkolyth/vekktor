@@ -113,7 +113,7 @@ impl QueuePanel {
             state.set_cursor_position(Position::new(last_line, u32::MAX), window, cx);
             state
         });
-        let (id, model) = (row.id, row.model.clone());
+        let (id, model) = (row.id, (row.model.clone(), row.model_options.clone()));
         let subscription = cx.subscribe_in(
             &input,
             window,
@@ -145,12 +145,14 @@ impl QueuePanel {
         &mut self,
         id: QueuedMessageId,
         content: String,
-        model: String,
+        model: (String, protocol::ModelOptions),
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let request = self.runner.update(cx, |runner, cx| {
-            runner.send(UpdateQueuedCmd::new(id, content, model), cx)
+            let mut command = UpdateQueuedCmd::new(id, content, model.0);
+            command.body.model_options = model.1;
+            runner.send(command, cx)
         });
         cx.spawn_in(window, async move |this, cx| match request.await {
             Ok(_) => {

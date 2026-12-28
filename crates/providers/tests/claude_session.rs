@@ -37,6 +37,7 @@ const DIR: &str = concat!(
 
 fn config(prefix: Vec<OsString>) -> SessionConfig {
     SessionConfig {
+        model_options: Default::default(),
         permission_mode: Default::default(),
         cwd: std::env::temp_dir(),
         sandbox: Arc::new(Prefix(prefix)),
@@ -78,13 +79,20 @@ fn prompt(text: &str) -> Prompt {
 #[tokio::test]
 async fn a_turn_streams_events_and_passes_launch_settings() {
     let report = tempfile::NamedTempFile::new().unwrap();
+    let mut options = config(files(
+        &format!("{DIR}/turn.jsonl"),
+        &format!("{DIR}/interrupt.jsonl"),
+        report.path(),
+        &[],
+    ));
+    options.model_options = protocol::ModelOptions {
+        effort: Some("high".into()),
+        fast: Some(true),
+        context_tokens: Some(1_000_000),
+        ..Default::default()
+    };
     let mut session = provider(Duration::from_secs(900))
-        .open(config(files(
-            &format!("{DIR}/turn.jsonl"),
-            &format!("{DIR}/interrupt.jsonl"),
-            report.path(),
-            &[],
-        )))
+        .open(options)
         .await
         .unwrap();
     let identity = session.process_group_id().expect("the CLI runs from open");
@@ -126,6 +134,12 @@ async fn a_turn_streams_events_and_passes_launch_settings() {
     let args: Vec<String> = serde_json::from_value(first["args"].clone()).unwrap();
     assert!(args.contains(&"--append-system-prompt=thread rules".into()));
     assert!(args.contains(&"--permission-mode=bypassPermissions".into()));
+    assert!(args.contains(&"--effort=high".into()));
+    assert!(
+        args.iter()
+            .any(|arg| arg.starts_with("--model=") && arg.ends_with("[1m]"))
+    );
+    assert!(args.contains(&r#"{"fastMode":true}"#.into()));
     let mcp = &args[args.iter().position(|a| a == "--mcp-config").unwrap() + 1];
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(mcp).unwrap(),
