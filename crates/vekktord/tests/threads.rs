@@ -11,6 +11,7 @@ use support::Client;
 fn chat(thread_id: ThreadId, content: &str) -> CreateThread {
     CreateThread {
         model_options: Default::default(),
+        interaction_mode: Default::default(),
         permission_mode: Default::default(),
         command_id: support::command_id(),
         id: thread_id,
@@ -683,5 +684,64 @@ async fn an_expired_upload_is_refused(app: Application) -> laravel::Result<()> {
             "message": "That file is missing or its details do not match. Attach it again."
         }));
     assert_eq!(Turn::query().count().await?, 1);
+    Ok(())
+}
+
+#[laravel::test]
+async fn accepting_an_active_plan_starts_one_normal_turn(app: Application) -> laravel::Result<()> {
+    use protocol::{ImplementPlan, InteractionMode, PlanStatus, TurnId};
+    let _queue = queue::fake();
+    let token = support::token().await;
+    for new_thread_id in [None, Some(ThreadId::new())] {
+        let id = ThreadId::new();
+        let mut create = chat(id, "Plan this");
+        create.interaction_mode = InteractionMode::Plan;
+        app::threads::create(create).await?;
+        let thread = Thread::find_or_fail(id.0).await?;
+        let turn = app::threads::latest_turn(id.0).await?.unwrap();
+        let input = Message::find_or_fail(turn.user_message_id).await?;
+        let mut writer =
+            app::turn_writer::TurnWriter::new(&turn, &thread, input, vec!["private".into()]);
+        writer.apply(providers::ProviderEvent::Plan("# Ship private".into()));
+        writer.flush().await?;
+        let turn_id = TurnId(turn.id);
+        app::threads::finish_turn(turn, app::threads::TurnEnd::Completed).await?;
+        let plan = Thread::find_or_fail(id.0).await?.active_plan.unwrap().0;
+        assert_eq!(plan.status, PlanStatus::Active);
+        assert!(!plan.markdown.contains("private"));
+        let path = format!("/api/threads/{}/implement-plan", id.0);
+        let mut command = ImplementPlan {
+            command_id: support::command_id(),
+            turn_id,
+            new_thread_id,
+        };
+        for _ in 0..2 {
+            app.post(&path)
+                .client(&token)
+                .json(&command)
+                .await
+                .assert_no_content();
+        }
+        command.command_id = support::command_id();
+        app.post(&path)
+            .client(&token)
+            .json(&command)
+            .await
+            .assert_status(409);
+        let destination = new_thread_id.unwrap_or(id);
+        let thread = Thread::find_or_fail(destination.0).await?;
+        assert_eq!(thread.interaction_mode.0, InteractionMode::Default);
+        assert!(thread.active_plan.is_none());
+        assert_eq!(
+            Turn::find_or_fail(turn_id.0).await?.plan.unwrap().0.status,
+            PlanStatus::Completed
+        );
+        let next = app::threads::active_turn(destination.0).await?.unwrap();
+        let content = Message::find_or_fail(next.user_message_id).await?.content;
+        assert_eq!(
+            content,
+            format!("PLEASE IMPLEMENT THIS PLAN:\n\n{}", plan.markdown)
+        );
+    }
     Ok(())
 }

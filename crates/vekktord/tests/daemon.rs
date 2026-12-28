@@ -123,6 +123,7 @@ async fn a_dead_worker_fails_the_replies_it_was_running(_app: Application) -> la
     let thread_id = ThreadId(laravel::str::Ulid::new());
     app::threads::create(protocol::CreateThread {
         model_options: Default::default(),
+        interaction_mode: Default::default(),
         permission_mode: Default::default(),
         command_id: support::command_id(),
         id: thread_id,

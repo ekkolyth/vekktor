@@ -19,6 +19,7 @@ pub mod jobs;
 pub mod mcp;
 mod model_catalog;
 pub mod models;
+mod plans;
 pub mod pr_links;
 pub mod projects;
 pub mod provider_sandbox;

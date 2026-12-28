@@ -269,6 +269,7 @@ impl NewThread {
             attachment_ids,
         );
         command.body.model_options = composer.read(cx).model_options.clone();
+        command.body.interaction_mode = composer.read(cx).interaction_mode;
         command.body.permission_mode = composer.read(cx).permission_mode();
         let request = self
             .runner

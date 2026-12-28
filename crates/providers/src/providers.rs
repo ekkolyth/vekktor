@@ -21,6 +21,7 @@ pub use registry::{SessionKey, SessionLease, SessionRegistry};
 #[derive(Clone)]
 pub struct SessionConfig {
     pub model_options: protocol::ModelOptions,
+    pub interaction_mode: protocol::InteractionMode,
     pub permission_mode: protocol::PermissionMode,
     pub cwd: PathBuf,
     pub sandbox: Arc<dyn sandbox::Sandbox>,
@@ -55,6 +56,7 @@ pub enum ProviderEvent {
     SessionId(String),
     /// the assistant message's full current content; the stored content is replaced, never appended to
     Text(String),
+    Plan(String),
     /// the full current thinking; replaces
     Thinking(String),
     ToolStarted(ToolStart),

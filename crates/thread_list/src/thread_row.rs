@@ -27,7 +27,11 @@ use crate::{OpenThread, ThreadList, thread_menu};
 /// The status colours of the EkkoOS harness (`code-thread-status.ts`).
 pub fn status_color(status: ThreadStatus, theme: &Theme) -> Hsla {
     match status {
-        ThreadStatus::Question | ThreadStatus::Secret | ThreadStatus::Unread => theme.success,
+        ThreadStatus::PlanReady
+        | ThreadStatus::Approval
+        | ThreadStatus::Question
+        | ThreadStatus::Secret
+        | ThreadStatus::Unread => theme.success,
         ThreadStatus::Working => theme.info,
         ThreadStatus::Waiting => theme.sidebar_primary,
         ThreadStatus::Failed => theme.danger,

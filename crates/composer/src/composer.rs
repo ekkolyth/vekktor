@@ -182,6 +182,7 @@ fn max_rows(line_height: Pixels) -> usize {
 pub struct Composer {
     runner: Entity<Runner>,
     thread_id: ThreadId,
+    pub interaction_mode: protocol::InteractionMode,
     permission_mode: PermissionMode,
     provider_lock: Option<Provider>,
     input: Entity<TextareaState>,
@@ -297,6 +298,7 @@ impl Composer {
             runner,
             thread_id,
             provider_lock,
+            interaction_mode: Default::default(),
             permission_mode: PermissionMode::default(),
             input,
             input_max_rows: max_rows(line_height),
@@ -457,6 +459,42 @@ impl Composer {
                 })
                 .into_any_element(),
         )
+    }
+
+    fn plan_button(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        use protocol::InteractionMode::{Default, Plan};
+        let mode = self
+            .runner
+            .read(cx)
+            .store()
+            .read(cx)
+            .thread(self.thread_id)
+            .map_or(self.interaction_mode, |thread| thread.interaction_mode);
+        let next = if mode == Plan { Default } else { Plan };
+        Button::new("composer-plan")
+            .ghost()
+            .label(if mode == Plan { "Planning" } else { "Plan" })
+            .tooltip(if mode == Plan {
+                "Leave plan mode"
+            } else {
+                "Ask for a plan before making changes"
+            })
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if this.provider_lock.is_some() {
+                    runner_client::send(
+                        &this.runner,
+                        runner_client::commands::UpdateThreadCmd::new(
+                            this.thread_id,
+                            protocol::ThreadAction::SetInteractionMode(next),
+                        ),
+                        window,
+                        cx,
+                    );
+                } else {
+                    this.interaction_mode = next;
+                    cx.notify();
+                }
+            }))
     }
 
     fn permissions(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
@@ -837,6 +875,7 @@ impl Render for Composer {
                                     .disabled(self.running),
                             )
                             .children(self.traits_menu(cx))
+                            .child(self.plan_button(cx))
                             .child(self.permissions(cx))
                             .child(attach),
                     )

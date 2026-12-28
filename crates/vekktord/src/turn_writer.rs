@@ -72,6 +72,7 @@ struct TaskSlot {
 
 /// The in-memory state of one claimed turn's reply, written by `flush`.
 pub struct TurnWriter {
+    plan: Option<String>,
     turn_id: Ulid,
     thread_id: Ulid,
     message_id: Ulid,
@@ -96,6 +97,7 @@ pub struct TurnWriter {
 impl TurnWriter {
     pub fn new(turn: &Turn, thread: &Thread, message: Message, redactions: Vec<String>) -> Self {
         Self {
+            plan: None,
             turn_id: turn.id,
             thread_id: thread.id,
             stored_session_id: thread.provider_session_id.clone(),
@@ -123,7 +125,8 @@ impl TurnWriter {
 
     /// Whether `flush` has anything to write.
     pub fn is_dirty(&self) -> bool {
-        self.message_dirty
+        self.plan.is_some()
+            || self.message_dirty
             || self.session_id.is_some()
             || self.waiting_on_tasks.is_some()
             || !self.checklist.is_empty()
@@ -141,6 +144,7 @@ impl TurnWriter {
                 Some(stored) if *stored == id => {}
                 Some(_) => return Some(failed(INVALID_SESSION, false, None)),
             },
+            ProviderEvent::Plan(full) => self.plan = Some(full),
             ProviderEvent::Text(full) => {
                 self.content = full;
                 self.message_dirty = true;
@@ -266,6 +270,7 @@ impl TurnWriter {
         }
         let writer = Redacted { writer: self };
         db::transaction_with_attempts(WRITE_ATTEMPTS, async |_tx| writer.write().await).await?;
+        self.plan = None;
         self.message_dirty = false;
         self.session_id = None;
         self.waiting_on_tasks = None;
@@ -306,6 +311,19 @@ impl Redacted<'_> {
                 .await?;
                 changes::record(Entity::Thread((&thread).into())).await?;
             }
+        }
+        if let Some(markdown) = &self.writer.plan {
+            let mut turn = Turn::find_or_fail(self.writer.turn_id).await?;
+            let plan = protocol::ProposedPlan {
+                turn_id: protocol::TurnId(turn.id),
+                status: protocol::PlanStatus::Draft,
+                markdown: self.text(markdown),
+            };
+            update!(turn {
+                plan: Some(db::Json(plan))
+            })
+            .await?;
+            changes::record(Entity::Turn((&turn).into())).await?;
         }
         if self.writer.message_dirty {
             let mut message = Message::find_or_fail(self.writer.message_id).await?;

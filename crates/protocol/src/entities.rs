@@ -206,6 +206,9 @@ pub struct Worktree {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Thread {
     #[serde(default)]
+    pub interaction_mode: InteractionMode,
+    pub active_plan: Option<ProposedPlan>,
+    #[serde(default)]
     pub permission_mode: PermissionMode,
     pub id: ThreadId,
     pub project_id: Option<ProjectId>,
@@ -228,6 +231,7 @@ pub struct Thread {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Turn {
+    pub plan: Option<ProposedPlan>,
     pub id: TurnId,
     pub thread_id: ThreadId,
     pub status: TurnStatus,
@@ -561,4 +565,26 @@ pub struct AvailableModel {
     pub fast: bool,
     pub context_windows: Vec<u32>,
     pub requires_version: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InteractionMode {
+    #[default]
+    Default,
+    Plan,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanStatus {
+    Draft,
+    Active,
+    Completed,
+    Superseded,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProposedPlan {
+    pub turn_id: crate::TurnId,
+    pub markdown: String,
+    pub status: PlanStatus,
 }

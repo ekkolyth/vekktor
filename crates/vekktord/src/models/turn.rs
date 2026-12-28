@@ -8,6 +8,7 @@ use super::TurnStatus;
 #[model]
 pub struct Turn {
     pub id: Ulid,
+    pub plan: Option<Json<protocol::ProposedPlan>>,
     pub thread_id: Ulid,
     #[default]
     pub status: TurnStatus,
@@ -35,6 +36,7 @@ impl From<&Turn> for protocol::Turn {
     fn from(turn: &Turn) -> Self {
         Self {
             id: protocol::TurnId(turn.id),
+            plan: turn.plan.as_ref().map(|p| p.0.clone()),
             thread_id: protocol::ThreadId(turn.thread_id),
             status: turn.status.into(),
             model_options: turn.model_options.0.clone(),

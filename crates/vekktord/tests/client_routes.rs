@@ -56,6 +56,21 @@ async fn every_client_command_reaches_its_own_daemon_route(app: Application) {
             vec![],
         )),
         route(Interrupt::new(thread_id)),
+        route(ImplementPlanCmd {
+            thread_id,
+            body: protocol::ImplementPlan {
+                command_id: protocol::CommandId::new(),
+                turn_id: protocol::TurnId::new(),
+                new_thread_id: None,
+            },
+        }),
+        route(SavePlanCmd {
+            thread_id,
+            body: protocol::SavePlan {
+                command_id: protocol::CommandId::new(),
+                turn_id: protocol::TurnId::new(),
+            },
+        }),
         route(UpdateQueuedCmd::new(queued, String::new(), String::new())),
         route(RemoveQueued::new(queued)),
         route(SendQueuedNow::new(queued)),

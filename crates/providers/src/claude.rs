@@ -104,6 +104,8 @@ const ASK_USER_QUESTION: &str = "AskUserQuestion";
 /// What `can_use_tool` reads of the turn that streams: the CLI calls it out of band.
 #[derive(Default)]
 struct Questions {
+    planning: bool,
+    plan: Mutex<Option<String>>,
     handler: Mutex<Option<Arc<dyn AskHandler>>>,
     /// questions the handler has not answered yet; the CLI is silent while it waits
     open: AtomicUsize,
@@ -114,6 +116,7 @@ struct Questions {
 impl Questions {
     fn clear_handler(&self) {
         *self.handler.lock().expect("questions lock") = None;
+        *self.plan.lock().expect("plan lock") = None;
     }
 }
 
@@ -176,7 +179,11 @@ impl ClaudeSession {
         );
         let ring = Arc::clone(&stderr);
         let hook_turn = HookTurnSlot::default();
-        let questions = Arc::new(Questions::default());
+        let planning = config.interaction_mode == protocol::InteractionMode::Plan;
+        let questions = Arc::new(Questions {
+            planning,
+            ..Default::default()
+        });
         let selected = config.model_options;
         let model = if selected.context_tokens == Some(1_000_000) && !config.model.ends_with("[1m]")
         {
@@ -233,11 +240,15 @@ impl ClaudeSession {
                     env_remove: wrapped.env_remove,
                 })
             })),
-            permission_mode: Some(match config.permission_mode {
-                protocol::PermissionMode::Supervised => PermissionMode::Default,
-                protocol::PermissionMode::AutoAcceptEdits => PermissionMode::AcceptEdits,
-                protocol::PermissionMode::Auto => PermissionMode::Auto,
-                protocol::PermissionMode::FullAccess => PermissionMode::BypassPermissions,
+            permission_mode: Some(if planning {
+                PermissionMode::Plan
+            } else {
+                match config.permission_mode {
+                    protocol::PermissionMode::Supervised => PermissionMode::Default,
+                    protocol::PermissionMode::AutoAcceptEdits => PermissionMode::AcceptEdits,
+                    protocol::PermissionMode::Auto => PermissionMode::Auto,
+                    protocol::PermissionMode::FullAccess => PermissionMode::BypassPermissions,
+                }
             }),
             forward_subagent_text: true,
             max_buffer_size: MAX_FRAME_BYTES,
@@ -472,6 +483,9 @@ impl Turn {
             },
         };
         let now = jiff::Timestamp::now();
+        if let Some(plan) = self.questions.plan.lock().expect("plan lock").take() {
+            self.pending.push_back(ProviderEvent::Plan(plan));
+        }
         match step {
             Step::Stopped => {
                 if let Some(checklist) = &mut self.checklist {
@@ -595,6 +609,17 @@ async fn decide(
     let Some(handler) = handler else {
         return Ok(deny(QUESTIONS_UNAVAILABLE));
     };
+    if tool_name == "ExitPlanMode" && questions.planning {
+        if let Some(plan) = input["plan"].as_str().filter(|s| !s.trim().is_empty()) {
+            *questions.plan.lock().expect("plan lock") = Some(plan.to_owned());
+            return Ok(deny(
+                "Vekktor captured the plan. Stop here and wait for the user.",
+            ));
+        }
+        return Ok(deny(
+            "Include the proposed plan as Markdown in the plan field.",
+        ));
+    }
     if tool_name != ASK_USER_QUESTION {
         use protocol::{ApprovalDecision as D, ApprovalKind as K};
         let rules: Vec<_> = context

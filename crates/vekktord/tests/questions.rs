@@ -61,6 +61,7 @@ async fn chat(app: &Application, token: &str) -> ThreadId {
         .client(token)
         .json(&protocol::CreateThread {
             model_options: Default::default(),
+            interaction_mode: Default::default(),
             permission_mode: Default::default(),
             command_id: support::command_id(),
             id,
@@ -868,6 +869,7 @@ async fn pending_chat(content: &str) -> laravel::Result<(Thread, Turn)> {
     let thread_id = ThreadId(laravel::str::Ulid::new());
     app::threads::create(protocol::CreateThread {
         model_options: Default::default(),
+        interaction_mode: Default::default(),
         permission_mode: Default::default(),
         command_id: support::command_id(),
         id: thread_id,

@@ -204,6 +204,7 @@ impl Session for CodexSession {
                 Launch {
                     cwd: self.config.cwd.to_string_lossy().into_owned(),
                     model_options: self.config.model_options.clone(),
+                    interaction_mode: self.config.interaction_mode,
                     permission_mode: self.config.permission_mode,
                     model: self.config.model.clone(),
                     instructions: (!self.config.instructions.is_empty())

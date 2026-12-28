@@ -7,6 +7,7 @@ mod file_viewer;
 mod link_preview;
 mod markdown_images;
 mod message_row;
+mod plan_card;
 mod preview_http;
 mod question_card;
 mod question_rows;
@@ -58,6 +59,7 @@ fn column(id: &'static str) -> impl gpui_kit::Styled + gpui_kit::ParentElement +
 }
 
 pub struct ThreadView {
+    collapsed_plan: Option<protocol::TurnId>,
     runner: Entity<Runner>,
     thread_id: ThreadId,
     scroller: Entity<MessageScrollerState>,
@@ -124,6 +126,7 @@ impl ThreadView {
         let checklist = cx.new(|cx| ChecklistPanel::new(runner.clone(), thread_id, cx));
         let queue = cx.new(|cx| QueuePanel::new(runner.clone(), thread_id, window, cx));
         let mut view = ThreadView {
+            collapsed_plan: None,
             runner,
             thread_id,
             scroller,
@@ -619,7 +622,15 @@ impl Render for ThreadView {
         } else {
             match store.open_question(self.thread_id) {
                 Some(question) => question_card::render(self, &view, question, cx),
-                None => self.checklist.clone().into_any_element(),
+                None => match store
+                    .latest_turn(thread.id)
+                    .and_then(|turn| turn.plan.as_ref())
+                    .filter(|plan| plan.status == protocol::PlanStatus::Draft)
+                    .or(thread.active_plan.as_ref())
+                {
+                    Some(plan) => plan_card::render(self, thread, plan, cx),
+                    None => self.checklist.clone().into_any_element(),
+                },
             }
         };
         let setup_alert = details_row::setup_alert(&self.runner, thread, store);

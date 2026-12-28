@@ -13,6 +13,7 @@ async fn pending_secret(app: &Application, token: &str) -> laravel::Result<(Thre
     let id = ThreadId(laravel::str::Ulid::new());
     let body = protocol::CreateThread {
         model_options: Default::default(),
+        interaction_mode: Default::default(),
         permission_mode: Default::default(),
         command_id: support::command_id(),
         id,

@@ -29,6 +29,8 @@ pub fn routes(route: &mut Router) {
         route.get("/threads/{thread}/messages", threads::messages_page);
         route.get("/threads/{thread}/file", files::show);
         route.post("/threads/{thread}/messages", threads::messages);
+        route.post("/threads/{thread}/implement-plan", threads::implement_plan);
+        route.post("/threads/{thread}/save-plan", threads::save_plan);
         route.post("/threads/{thread}/interrupt", threads::interrupt);
         route.patch("/queued/{queued}", queued::update);
         route.delete("/queued/{queued}", queued::destroy);

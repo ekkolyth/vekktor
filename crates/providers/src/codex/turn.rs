@@ -47,6 +47,7 @@ pub(super) struct Output {
 pub(super) struct Launch {
     pub cwd: String,
     pub model_options: protocol::ModelOptions,
+    pub interaction_mode: protocol::InteractionMode,
     pub permission_mode: protocol::PermissionMode,
     pub model: String,
     pub instructions: Option<String>,
@@ -92,6 +93,7 @@ struct Steering {
 /// notifications and sends the actions it returns. A turn can outlive its first `turn/start`,
 /// because the parent thread wakes again when its subagents finish.
 pub(super) struct CodexTurn {
+    plan: String,
     launch: Launch,
     normalizer: CodexNormalizer,
     tasks: CodexTasks,
@@ -130,6 +132,7 @@ impl CodexTurn {
         let mut normalizer = CodexNormalizer::root();
         normalizer.set_usage_resets_at(usage_resets_at);
         Self {
+            plan: String::new(),
             launch,
             normalizer,
             tasks: CodexTasks::new(),
@@ -195,6 +198,14 @@ impl CodexTurn {
         let mut out = Output::default();
         if self.finished {
             return out;
+        }
+        if self.launch.interaction_mode == protocol::InteractionMode::Plan
+            && let ServerNotification::Variant36 { params, .. } = frame
+            && self.thread_id.as_ref() == Some(&params.thread_id)
+            && self.turn_id.as_ref().is_none_or(|id| *id == params.turn_id)
+        {
+            self.plan.push_str(&params.delta);
+            out.events.push(ProviderEvent::Plan(self.plan.clone()));
         }
         self.route(frame, now, &mut out);
         self.subscribe(&mut out);
@@ -335,7 +346,11 @@ impl CodexTurn {
                 "default".into()
             }
         });
-        to_value(params)
+        let mut value = to_value(params);
+        if self.launch.interaction_mode == protocol::InteractionMode::Plan {
+            value["collaborationMode"] = json!({"mode":"plan","settings":{"model":self.launch.model,"reasoning_effort":options.effort,"developer_instructions":null}});
+        }
+        value
     }
 
     fn request(&mut self, out: &mut Output, method: &'static str, pending: Pending, params: Value) {
@@ -870,6 +885,7 @@ mod tests {
             Launch {
                 cwd: "/".into(),
                 model_options: Default::default(),
+                interaction_mode: Default::default(),
                 permission_mode: Default::default(),
                 model: "model".into(),
                 instructions: None,
@@ -1050,6 +1066,7 @@ mod tests {
         Launch {
             cwd: "/".into(),
             model_options: Default::default(),
+            interaction_mode: Default::default(),
             permission_mode: Default::default(),
             model: "model".into(),
             instructions: None,

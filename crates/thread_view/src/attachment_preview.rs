@@ -177,7 +177,7 @@ fn safe_file_name(name: &str) -> String {
         .to_string()
 }
 
-fn download_directory() -> PathBuf {
+pub(crate) fn download_directory() -> PathBuf {
     let Some(home) = platform::user_home() else {
         return std::env::temp_dir();
     };

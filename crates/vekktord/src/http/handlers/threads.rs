@@ -61,3 +61,16 @@ pub async fn messages_page(
     };
     Ok(Json(threads::page(ThreadId(id), before).await?))
 }
+
+pub async fn implement_plan(
+    Params(id): Params<Ulid>,
+    request: Request,
+) -> laravel::Result<NoContent> {
+    crate::plans::implement(id, input::body(&request)?).await?;
+    Ok(NoContent)
+}
+
+pub async fn save_plan(Params(id): Params<Ulid>, request: Request) -> laravel::Result<NoContent> {
+    crate::plans::save(id, input::body(&request)?).await?;
+    Ok(NoContent)
+}

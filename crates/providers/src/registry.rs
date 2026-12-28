@@ -13,6 +13,7 @@ use tokio::task::AbortHandle;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionKey {
     pub model_options: protocol::ModelOptions,
+    pub interaction_mode: protocol::InteractionMode,
     pub permission_mode: protocol::PermissionMode,
     pub cwd: PathBuf,
     pub model: String,
@@ -24,6 +25,7 @@ impl SessionKey {
     fn of(config: &SessionConfig) -> Self {
         Self {
             model_options: config.model_options.clone(),
+            interaction_mode: config.interaction_mode,
             permission_mode: config.permission_mode,
             cwd: config.cwd.clone(),
             model: config.model.clone(),
@@ -229,6 +231,7 @@ mod tests {
     fn config() -> SessionConfig {
         SessionConfig {
             model_options: Default::default(),
+            interaction_mode: Default::default(),
             permission_mode: Default::default(),
             cwd: std::env::temp_dir(),
             sandbox: sandbox::native().into(),

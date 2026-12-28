@@ -239,6 +239,7 @@ impl CreateThreadCmd {
         Self {
             body: CreateThread {
                 model_options: Default::default(),
+                interaction_mode: Default::default(),
                 permission_mode: Default::default(),
                 command_id: CommandId::new(),
                 id,
@@ -294,6 +295,36 @@ impl Command for SendMessage {
     const METHOD: Method = Method::POST;
     fn path(&self) -> String {
         format!("/threads/{}/messages", self.thread_id.0)
+    }
+}
+
+#[derive(Serialize)]
+pub struct ImplementPlanCmd {
+    #[serde(skip)]
+    pub thread_id: ThreadId,
+    #[serde(flatten)]
+    pub body: protocol::ImplementPlan,
+}
+impl Command for ImplementPlanCmd {
+    type Response = IgnoredAny;
+    const METHOD: Method = Method::POST;
+    fn path(&self) -> String {
+        format!("/threads/{}/implement-plan", self.thread_id.0)
+    }
+}
+
+#[derive(Serialize)]
+pub struct SavePlanCmd {
+    #[serde(skip)]
+    pub thread_id: ThreadId,
+    #[serde(flatten)]
+    pub body: protocol::SavePlan,
+}
+impl Command for SavePlanCmd {
+    type Response = IgnoredAny;
+    const METHOD: Method = Method::POST;
+    fn path(&self) -> String {
+        format!("/threads/{}/save-plan", self.thread_id.0)
     }
 }
 

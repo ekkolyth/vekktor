@@ -123,6 +123,7 @@ pub async fn create(input: CreateThread) -> laravel::Result<()> {
             worktree_id: worktree.map(|worktree| worktree.id),
             title: placeholder_title(&message),
             provider: models::Provider::from(input.provider),
+            interaction_mode: db::Json(input.interaction_mode),
             permission_mode: laravel::db::Json(input.permission_mode),
             model_options: db::Json(input.model_options.clone()),
             model: input.model.as_str(),
@@ -429,6 +430,7 @@ async fn finish(turn: Turn, end: TurnEnd, writer_id: Option<&str>) -> laravel::R
                     return Ok(());
                 }
             }
+            crate::plans::finish(&mut turn, status).await?;
             crate::approvals::cancel(turn.id).await?;
             let now = now();
             update!(turn {

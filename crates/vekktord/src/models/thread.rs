@@ -7,6 +7,9 @@ use super::Provider;
 #[model]
 pub struct Thread {
     pub id: Ulid,
+    #[default]
+    pub interaction_mode: laravel::db::Json<protocol::InteractionMode>,
+    pub active_plan: Option<laravel::db::Json<protocol::ProposedPlan>>,
     pub project_id: Option<Ulid>,
     pub worktree_id: Option<Ulid>,
     pub title: String,
@@ -31,6 +34,8 @@ impl From<&Thread> for protocol::Thread {
     fn from(thread: &Thread) -> Self {
         Self {
             id: protocol::ThreadId(thread.id),
+            interaction_mode: thread.interaction_mode.0,
+            active_plan: thread.active_plan.as_ref().map(|p| p.0.clone()),
             project_id: thread.project_id.map(protocol::ProjectId),
             worktree_id: thread.worktree_id.map(protocol::WorktreeId),
             title: thread.title.clone(),

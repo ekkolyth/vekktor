@@ -6,6 +6,7 @@ pub fn describe(event: &ProviderEvent) -> String {
     let head = |s: &str| s.lines().next().unwrap_or("").to_string();
     match event {
         ProviderEvent::SessionId(id) => format!("session {id}"),
+        ProviderEvent::Plan(t) => format!("plan {}B", t.len()),
         ProviderEvent::Text(t) => format!("text {}B {}", t.len(), head(t)),
         ProviderEvent::Thinking(t) => format!("thinking {}B", t.len()),
         ProviderEvent::ToolStarted(s) => format!(

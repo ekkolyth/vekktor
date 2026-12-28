@@ -42,6 +42,7 @@ impl sandbox::Sandbox for Prefix {
 fn config(prefix: Vec<OsString>, resume: Option<String>) -> SessionConfig {
     SessionConfig {
         model_options: Default::default(),
+        interaction_mode: Default::default(),
         permission_mode: Default::default(),
         cwd: std::env::temp_dir(),
         sandbox: Arc::new(Prefix(prefix)),

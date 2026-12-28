@@ -4,12 +4,15 @@ use runner_client::RunnerStore;
 /// What a thread is waiting on the user for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PendingInput {
+    Approval,
     Question,
     Secret,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThreadStatus {
+    PlanReady,
+    Approval,
     Question,
     Secret,
     Working,
@@ -25,6 +28,8 @@ pub enum ThreadStatus {
 impl ThreadStatus {
     pub fn label(self) -> &'static str {
         match self {
+            Self::PlanReady => "Plan ready",
+            Self::Approval => "Approval",
             Self::Question => "Question",
             Self::Secret => "Secret",
             Self::Working => "Working",
@@ -48,7 +53,9 @@ pub fn is_working(turn: Option<&Turn>) -> bool {
 
 /// An open question comes before a pending secret.
 pub fn pending_input(store: &RunnerStore, thread_id: ThreadId) -> Option<PendingInput> {
-    if store.open_question(thread_id).is_some() {
+    if store.open_approval(thread_id).is_some() {
+        Some(PendingInput::Approval)
+    } else if store.open_question(thread_id).is_some() {
         Some(PendingInput::Question)
     } else if !store.pending_secrets(thread_id).is_empty() {
         Some(PendingInput::Secret)
@@ -66,6 +73,7 @@ pub fn thread_status(
     pending: Option<PendingInput>,
 ) -> ThreadStatus {
     match pending {
+        Some(PendingInput::Approval) => return ThreadStatus::Approval,
         Some(PendingInput::Question) => return ThreadStatus::Question,
         Some(PendingInput::Secret) => return ThreadStatus::Secret,
         None => {}
@@ -76,6 +84,9 @@ pub fn thread_status(
         } else {
             ThreadStatus::Working
         };
+    }
+    if thread.active_plan.is_some() {
+        return ThreadStatus::PlanReady;
     }
     match turn.map(|turn| turn.status) {
         Some(TurnStatus::Failed) => return ThreadStatus::Failed,
