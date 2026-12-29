@@ -222,7 +222,7 @@ impl ClaudeSession {
             mcp_config: Some(serde_json::json!({"mcpServers": {"vekktor": {
                 "type": "http",
                 "url": config.mcp.url,
-                "headers": {"Authorization": format!("Bearer {}", config.mcp.bearer)},
+                "headers": {"Authorization": "Bearer ${VKTR_MCP_BEARER}"},
             }}})),
             hooks: checklist_hooks(&hook_turn),
             can_use_tool: Some(can_use_tool(&questions)),
@@ -283,6 +283,9 @@ impl ClaudeSession {
             })),
         };
 
+        options
+            .env
+            .push(("VKTR_MCP_BEARER".into(), config.mcp.bearer.into()));
         if let Some(home) = home {
             options
                 .env

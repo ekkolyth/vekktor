@@ -143,10 +143,11 @@ async fn a_turn_streams_events_and_passes_launch_settings() {
             .any(|arg| arg.starts_with("--model=") && arg.ends_with("[1m]"))
     );
     assert!(args.contains(&r#"{"fastMode":true}"#.into()));
+    assert!(!args.iter().any(|arg| arg.contains("Bearer cap")));
     let mcp = &args[args.iter().position(|a| a == "--mcp-config").unwrap() + 1];
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(mcp).unwrap(),
-        serde_json::json!({"mcpServers": {"vekktor": {"type": "http", "url": "http://127.0.0.1:4000/mcp", "headers": {"Authorization": "Bearer cap"}}}})
+        serde_json::json!({"mcpServers": {"vekktor": {"type": "http", "url": "http://127.0.0.1:4000/mcp", "headers": {"Authorization": "Bearer ${VKTR_MCP_BEARER}"}}}})
     );
     assert_eq!(first["env"]["mcpNonblocking"], "0");
 }
