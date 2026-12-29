@@ -508,13 +508,18 @@ async fn session_config(
         checklist_instructions(thread.provider.into()),
     ]
     .join("\n\n");
+    let mut policy = policy(&home, &cwd, git_dirs.as_ref(), thread.id);
+    policy.writable.push(crate::provider_sandbox::prepare(
+        &home,
+        thread.provider.into(),
+    )?);
     Ok(SessionConfig {
         thread_id: ThreadId(thread.id),
         permission_revision: thread.permission_revision,
         model_options: turn.model_options.0.clone(),
         interaction_mode: thread.interaction_mode.0,
         permission_mode: thread.permission_mode.0,
-        policy: policy(&home, &cwd, git_dirs.as_ref(), thread.id),
+        policy,
         cwd,
         sandbox: Arc::from(sandbox::native()),
         model: turn.model.clone(),
@@ -542,10 +547,8 @@ pub fn policy(
     git_dirs: Option<&GitDirs>,
     thread_id: Ulid,
 ) -> sandbox::Policy {
-    let user_home = crate::home::user_home();
     let mut writable = vec![cwd.to_path_buf()];
     writable.extend(git_dirs.map(|dirs| dirs.common.clone()));
-    writable.extend(crate::provider_sandbox::config_paths(&user_home));
     let thread = thread_id.to_string();
     let mut readable = vec![
         home.join("attachments").join(&thread),
@@ -556,7 +559,7 @@ pub fn policy(
     sandbox::Policy {
         writable,
         readable,
-        hidden: vec![home.to_path_buf()],
+        hidden: crate::provider_sandbox::hidden(home),
         memory_max_bytes: Some(MEMORY_MAX_BYTES),
         allow_network: true,
     }

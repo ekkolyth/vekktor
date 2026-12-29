@@ -196,10 +196,14 @@ async fn arguments(provider: Provider) -> Option<Vec<String>> {
             }
         },
         Provider::Claude => {
-            let installed =
-                provider_sandbox::run(["claude", "--version"], &std::env::temp_dir(), 4)
-                    .await
-                    .is_ok_and(|result| result.successful());
+            let installed = provider_sandbox::run(
+                protocol::Provider::Claude,
+                ["claude", "--version"],
+                &std::env::temp_dir(),
+                4,
+            )
+            .await
+            .is_ok_and(|result| result.successful());
             Some(if installed {
                 words(&["provider", "update", "claude"])
             } else {

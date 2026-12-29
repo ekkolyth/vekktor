@@ -377,9 +377,10 @@ pub(crate) async fn claude_probe(models: bool) -> Option<Value> {
         mcp_config: None,
         hooks: Vec::new(),
         can_use_tool: None,
-        env: Vec::new(),
+        env: provider_sandbox::env(protocol::Provider::Claude),
         wrap: Some(Box::new(move |program, args| {
-            let wrapped = provider_sandbox::wrap(&program, &args, &wrap_cwd)?;
+            let wrapped =
+                provider_sandbox::wrap(protocol::Provider::Claude, &program, &args, &wrap_cwd)?;
             if let Some(dir) = wrapped.temp_dir {
                 wrap_dirs.lock().expect("temp dirs lock").push(dir);
             }
@@ -468,8 +469,17 @@ async fn read_codex() -> UsageRead {
 /// A sandboxed `codex app-server` in the user's home.
 pub fn spawn_codex(binary: &Path) -> anyhow::Result<CodexClient> {
     let home = crate::home::user_home();
-    let command = provider_sandbox::wrap(binary, &["app-server".into()], &home)?;
-    CodexClient::spawn(&command, &home, &[])
+    let command = provider_sandbox::wrap(
+        protocol::Provider::Codex,
+        binary,
+        &["app-server".into()],
+        &home,
+    )?;
+    CodexClient::spawn(
+        &command,
+        &home,
+        &provider_sandbox::env(protocol::Provider::Codex),
+    )
 }
 
 pub async fn initialize_codex(client: &CodexClient) -> anyhow::Result<()> {

@@ -73,15 +73,21 @@ impl Provider for ClaudeProvider {
     fn open(&self, config: SessionConfig) -> BoxFuture<'static, anyhow::Result<Box<dyn Session>>> {
         let bin = self.bin.clone();
         let stall = self.stall;
+        let home = self.home.clone();
         let skills_root = self
             .home
             .clone()
             .or_else(platform::user_home)
             .map(|home| home.join(CLAUDE_ROOT));
         async move {
-            let mut session =
-                ClaudeSession::open(bin.clone(), stall, skills_root.clone(), config.clone())
-                    .await?;
+            let mut session = ClaudeSession::open(
+                bin.clone(),
+                stall,
+                skills_root.clone(),
+                home.clone(),
+                config.clone(),
+            )
+            .await?;
             if session.query.is_none()
                 && config.permission_mode == protocol::PermissionMode::FullAccess
                 && config.interaction_mode != protocol::InteractionMode::Plan
@@ -93,7 +99,7 @@ impl Provider for ClaudeProvider {
                 );
                 let mut supervised = config;
                 supervised.permission_mode = protocol::PermissionMode::Supervised;
-                session = ClaudeSession::open(bin, stall, skills_root, supervised).await?;
+                session = ClaudeSession::open(bin, stall, skills_root, home, supervised).await?;
             }
             Ok(Box::new(session) as Box<dyn Session>)
         }
@@ -182,6 +188,7 @@ impl ClaudeSession {
         bin: PathBuf,
         stall: Duration,
         skills_root: Option<PathBuf>,
+        home: Option<PathBuf>,
         config: SessionConfig,
     ) -> anyhow::Result<Self> {
         let stderr = StderrTail::default();
@@ -206,7 +213,7 @@ impl ClaudeSession {
         } else {
             config.model
         };
-        let options = Options {
+        let mut options = Options {
             cli_path: bin,
             cwd: config.cwd,
             model: Some(model),
@@ -276,6 +283,11 @@ impl ClaudeSession {
             })),
         };
 
+        if let Some(home) = home {
+            options
+                .env
+                .extend(crate::home_env(protocol::Provider::Claude, &home));
+        }
         let (query, messages) = match Query::start(options).await {
             Ok(query) => {
                 let messages = query.messages().boxed();

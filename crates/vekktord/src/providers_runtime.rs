@@ -45,15 +45,20 @@ pub fn codex_binary(home: &std::path::Path) -> PathBuf {
 }
 
 pub fn codex_provider(home: PathBuf) -> Arc<dyn Provider> {
-    Arc::new(providers::codex::CodexProvider::new(Arc::new(move || {
-        Some(codex_binary(&home))
-    })))
+    let mut provider = providers::codex::CodexProvider::new(Arc::new({
+        let home = home.clone();
+        move || Some(codex_binary(&home))
+    }));
+    provider.home = Some(home.join("providers"));
+    Arc::new(provider)
 }
 
 #[singleton]
 pub async fn provider_factory() -> laravel::Result<ProviderFactory> {
+    let mut claude = providers::claude::ClaudeProvider::new("claude".into());
+    claude.home = Some(crate::git::runner_home().join("providers"));
     Ok(ProviderFactory::new(
-        Arc::new(providers::claude::ClaudeProvider::new("claude".into())),
+        Arc::new(claude),
         codex_provider(crate::git::runner_home()),
     ))
 }

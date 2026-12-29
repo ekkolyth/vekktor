@@ -2,6 +2,27 @@ use futures::{future::BoxFuture, stream::BoxStream};
 use std::{path::PathBuf, sync::Arc};
 
 pub mod checklist;
+
+/// The same CLI overrides apply to probes, interactive sign-in and turns.
+pub fn home_env(
+    provider: protocol::Provider,
+    root: &std::path::Path,
+) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    match provider {
+        protocol::Provider::Claude => vec![(
+            "CLAUDE_CONFIG_DIR".into(),
+            root.join(".claude").into_os_string(),
+        )],
+        protocol::Provider::Codex => {
+            let path = root.join(".codex").into_os_string();
+            vec![
+                ("CODEX_HOME".into(), path.clone()),
+                ("CODEX_SQLITE_HOME".into(), path),
+            ]
+        }
+    }
+}
+
 pub mod claude;
 pub mod codex;
 pub mod fake;

@@ -42,7 +42,12 @@ const AUTH_LINK: &str = "https://claude.ai/oauth/authorize?";
 pub async fn claude(task_id: Ulid, bin: &Path) -> laravel::Result<()> {
     let home = crate::home::user_home();
     let arguments: Vec<OsString> = script_arguments(bin).into_iter().map(Into::into).collect();
-    let wrapped = match provider_sandbox::wrap(Path::new("script"), &arguments, &home) {
+    let wrapped = match provider_sandbox::wrap(
+        protocol::Provider::Claude,
+        Path::new("script"),
+        &arguments,
+        &home,
+    ) {
         Ok(wrapped) => wrapped,
         Err(error) => {
             tracing::warn!(error = %error, "failed to sandbox claude sign-in");
@@ -69,6 +74,7 @@ async fn claude_flow(
     command
         .args(&wrapped.args)
         .current_dir(home)
+        .envs(provider_sandbox::env(protocol::Provider::Claude))
         .env("TERM", "xterm-256color")
         .env("COLUMNS", "400")
         .env("LINES", "60")

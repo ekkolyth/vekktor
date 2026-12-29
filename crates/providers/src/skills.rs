@@ -63,6 +63,9 @@ fn skill_names(skills: &[SkillRef]) -> Vec<&str> {
 /// The invocable skills under `root`: one folder (or link) each, holding a `SKILL.md`. A skill is
 /// named by its frontmatter `name`, else its folder; the first of a name wins.
 pub fn scan(root: &Path) -> Vec<SkillRef> {
+    if root.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
+        return Vec::new();
+    }
     let Ok(entries) = std::fs::read_dir(root) else {
         return Vec::new();
     };
@@ -80,6 +83,11 @@ pub fn scan(root: &Path) -> Vec<SkillRef> {
     let mut skills: Vec<SkillRef> = Vec::new();
     for folder in folders {
         let path = root.join(&folder).join("SKILL.md");
+        if !path.symlink_metadata().is_ok_and(|m| m.is_file())
+            || !platform::canonicalize(&path).is_ok_and(|p| p.starts_with(root))
+        {
+            continue;
+        }
         let Ok(text) = std::fs::read_to_string(&path) else {
             continue;
         };

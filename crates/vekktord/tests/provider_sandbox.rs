@@ -39,6 +39,16 @@ fn quoted(path: &Path) -> String {
 // one test, so one PATH: tests running in parallel would race on setting it
 #[laravel::test(app = support::in_temp_home)]
 async fn provider_calls_cannot_read_the_runner_home(_app: Application) -> laravel::Result<()> {
+    let home = app::git::runner_home();
+    let claude = app::provider_sandbox::prepare(&home, protocol::Provider::Claude)?;
+    let codex = app::provider_sandbox::prepare(&home, protocol::Provider::Codex)?;
+    std::fs::write(codex.join("sibling"), "private")?;
+    let status=app::provider_sandbox::run(protocol::Provider::Claude,[
+        "/bin/sh","-c",r#"test ! -r "$1/sibling" && test "$CLAUDE_CONFIG_DIR" = "$2" && touch "$CLAUDE_CONFIG_DIR/own""#,
+        "test",codex.to_str().unwrap(),claude.to_str().unwrap()
+    ],&std::env::temp_dir(),5).await?;
+    assert!(status.successful(), "{}", status.error_output());
+    assert!(claude.join("own").is_file());
     let secret = app::git::runner_home().join("secret-capability-key");
     std::fs::write(&secret, SECRET)?;
     // the sandbox gives its process a private /tmp, so only an unsandboxed copy lands here

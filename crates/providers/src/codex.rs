@@ -72,6 +72,7 @@ impl Provider for CodexProvider {
             .or_else(platform::user_home)
             .map(|home| home.join(CODEX_ROOT));
         let session = CodexSession {
+            home: self.home.clone(),
             resolve_bin: Arc::clone(&self.resolve_bin),
             stall: self.stall,
             skills_root,
@@ -136,6 +137,7 @@ struct Carry {
 }
 
 struct CodexSession {
+    home: Option<PathBuf>,
     resolve_bin: ResolveBin,
     stall: Duration,
     skills_root: Option<PathBuf>,
@@ -216,10 +218,13 @@ impl Session for CodexSession {
                 &self.config.cwd,
                 &self.config.policy,
             )?;
-            let env = [(
+            let mut env = vec![(
                 OsString::from(BEARER_ENV),
                 OsString::from(&self.config.mcp.bearer),
             )];
+            if let Some(home) = &self.home {
+                env.extend(crate::home_env(protocol::Provider::Codex, home));
+            }
             let client = match CodexClient::spawn(&wrapped, &self.config.cwd, &env) {
                 Ok(client) => client,
                 Err(error) => {
@@ -732,7 +737,7 @@ mod approval_tests {
         let grants = Grants::open(thread, 0);
         grants.push(key.clone());
         let reopened = Grants::open(thread, 0);
-        let mut params = request.params.clone();
+        let mut params = request.params;
         params["turnId"] = json!("next");
         assert!(reopened.contains(&grant_key(&params, &approval).unwrap()));
         for field in ["command", "cwd", "threadId"] {

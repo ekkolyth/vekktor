@@ -1,6 +1,6 @@
 use std::fs::Metadata;
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Context, bail};
 use codex_app_server::generated::clientrequest::ThreadDeleteParams;
@@ -32,9 +32,8 @@ pub fn is_provider_session_id(id: &str) -> bool {
 }
 
 pub fn delete_claude_session(session_id: &str) -> anyhow::Result<()> {
-    let config = std::env::var_os("CLAUDE_CONFIG_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| crate::home::user_home().join(".claude"));
+    let config =
+        crate::provider_sandbox::prepare(&crate::git::runner_home(), protocol::Provider::Claude)?;
     delete_claude_session_in(&config, session_id)
 }
 

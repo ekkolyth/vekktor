@@ -47,10 +47,15 @@ pub async fn refresh() -> laravel::Result<()> {
 }
 
 async fn probe_claude(user_home: &Path) -> Probe {
+    let provider_home = git::runner_home().join("providers");
     let (version, auth, latest) = futures::join!(
-        run(user_home, ["claude", "--version"]),
-        run(user_home, ["claude", "auth", "status", "--json"]),
-        latest_claude(user_home),
+        run(Provider::Claude, user_home, ["claude", "--version"]),
+        run(
+            Provider::Claude,
+            user_home,
+            ["claude", "auth", "status", "--json"]
+        ),
+        latest_claude(&provider_home),
     );
     let auth = auth
         .and_then(|output| serde_json::from_str::<ClaudeAuth>(&output).ok())
@@ -62,12 +67,16 @@ async fn probe_claude(user_home: &Path) -> Probe {
         version: version.as_deref().and_then(parse_claude_version),
         latest_version: latest,
         pinned_version: None,
-        skills: scan_skills(&user_home.join(skills::CLAUDE_ROOT)),
+        skills: scan_skills(
+            &git::runner_home()
+                .join("providers")
+                .join(skills::CLAUDE_ROOT),
+        ),
     }
 }
 
 async fn probe_codex(user_home: &Path, runner_home: &Path) -> Probe {
-    let skills = scan_skills(&user_home.join(skills::CODEX_ROOT));
+    let skills = scan_skills(&runner_home.join("providers").join(skills::CODEX_ROOT));
     let pinned_version = Some(codex_app_server::CODEX_VERSION.to_owned());
     let Some(binary) = codex_install::executable(runner_home) else {
         return Probe {
@@ -81,8 +90,13 @@ async fn probe_codex(user_home: &Path, runner_home: &Path) -> Probe {
     };
     let binary = binary.into_os_string();
     let (version, login, latest) = futures::join!(
-        run(user_home, [binary.clone(), "--version".into()]),
+        run(
+            Provider::Codex,
+            user_home,
+            [binary.clone(), "--version".into()]
+        ),
         provider_sandbox::run(
+            Provider::Codex,
             [binary.clone(), "login".into(), "status".into()],
             user_home,
             COMMAND_TIMEOUT_SECONDS,
@@ -122,10 +136,11 @@ struct ClaudeAuth {
 
 /// Stdout of a successful sandboxed run; a missing program, a timeout, or a failure is `None`.
 async fn run<S: Into<std::ffi::OsString>>(
+    provider: Provider,
     cwd: &Path,
     command: impl IntoIterator<Item = S>,
 ) -> Option<String> {
-    let result = provider_sandbox::run(command, cwd, COMMAND_TIMEOUT_SECONDS)
+    let result = provider_sandbox::run(provider, command, cwd, COMMAND_TIMEOUT_SECONDS)
         .await
         .ok()?;
     result.successful().then(|| result.output().into_owned())
@@ -209,6 +224,9 @@ fn claude_channel(user_home: &Path, managed: &Path) -> &'static str {
         .iter()
         .rev()
         .find_map(|file| {
+            if !file.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                return None;
+            }
             let setting: ChannelSetting =
                 serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
             match setting.channel.as_str() {
