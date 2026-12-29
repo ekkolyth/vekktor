@@ -190,6 +190,8 @@ pub struct Project {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Worktree {
+    pub is_main: bool,
+    pub base_branch: Option<String>,
     pub id: WorktreeId,
     pub project_id: ProjectId,
     pub name: String,

@@ -12,8 +12,6 @@ pub const BAD_ENV_GLOB: &str = "Env file patterns must be paths inside the proje
 pub const RELATIVE_PATH: &str = "Enter the full path to the project folder.";
 pub const MISSING_FOLDER: &str = "That folder doesn't exist on this runner.";
 pub const NOT_A_REPOSITORY: &str = "That folder isn't the top of a Git repository.";
-pub const NO_ORIGIN_HEAD: &str = "That repository has no origin/HEAD. Run `git remote set-head origin --auto` in it, then add it again.";
-
 const KEY_LENGTHS: std::ops::RangeInclusive<usize> = 2..=10;
 const NAME_MAX: usize = 80;
 const ORIGIN_PREFIX: &str = "refs/remotes/origin/";
@@ -74,10 +72,10 @@ pub fn env_globs(input: &[String]) -> Result<Vec<String>, ApiError> {
 
 pub struct Repository {
     pub path: String,
-    pub default_branch: String,
+    pub default_branch: Option<String>,
 }
 
-/// The canonical repository root at `path` and its `origin/HEAD` branch.
+/// The canonical repository root at `path` and its remote default or local branch.
 pub async fn repository(path: &str) -> Result<Repository, ApiError> {
     if !Path::new(path).is_absolute() {
         return Err(invalid(RELATIVE_PATH));
@@ -92,15 +90,80 @@ pub async fn repository(path: &str) -> Result<Repository, ApiError> {
     if Path::new(&top_level) != canonical {
         return Err(invalid(NOT_A_REPOSITORY));
     }
-    let head = git::git(&canonical, &["symbolic-ref", "refs/remotes/origin/HEAD"])
-        .await
-        .map_err(|_| invalid(NO_ORIGIN_HEAD))?;
-    let default_branch = head
-        .strip_prefix(ORIGIN_PREFIX)
-        .filter(|branch| !branch.is_empty())
-        .ok_or_else(|| invalid(NO_ORIGIN_HEAD))?;
+    let default_branch =
+        match git::git(&canonical, &["symbolic-ref", "refs/remotes/origin/HEAD"]).await {
+            Ok(head) => head.strip_prefix(ORIGIN_PREFIX).map(str::to_owned),
+            Err(_)
+                if git::git(&canonical, &["rev-parse", "--verify", "HEAD"])
+                    .await
+                    .is_err() =>
+            {
+                None
+            }
+            Err(_) => git::git(&canonical, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+                .await
+                .ok(),
+        };
     Ok(Repository {
         path: canonical.to_string_lossy().into_owned(),
-        default_branch: default_branch.to_owned(),
+        default_branch,
     })
+}
+
+pub async fn branches(path: &Path) -> Result<Vec<String>, ApiError> {
+    let rows = git::git(
+        path,
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/heads",
+            "refs/remotes/origin",
+        ],
+    )
+    .await
+    .map_err(|e| invalid(&e.message))?;
+    Ok(rows
+        .lines()
+        .filter_map(|r| {
+            r.strip_prefix("refs/heads/")
+                .or_else(|| r.strip_prefix("refs/remotes/"))
+        })
+        .filter(|r| *r != "origin/HEAD")
+        .map(str::to_owned)
+        .collect())
+}
+
+pub async fn clone_to(url: &str, path: &str) -> Result<(), ApiError> {
+    let target = Path::new(path);
+    if !target.is_absolute() {
+        return Err(invalid(RELATIVE_PATH));
+    }
+    if !(url.starts_with("https://") || url.starts_with("ssh://") || url.starts_with("git@"))
+        || url.contains(char::is_whitespace)
+        || url.contains(char::is_control)
+        || url.contains(['?', '#'])
+        || url
+            .strip_prefix("https://")
+            .is_some_and(|u| u.split('/').next().is_some_and(|host| host.contains('@')))
+    {
+        return Err(invalid(
+            "Enter an HTTPS or SSH Git URL without embedded credentials.",
+        ));
+    }
+    tokio::fs::create_dir(target)
+        .await
+        .map_err(|_| invalid("Choose a new folder in an existing directory."))?;
+    let resolved = platform::canonicalize(target).map_err(|_| invalid(MISSING_FOLDER))?;
+    if let Err(error) = git::git_sandboxed(
+        &resolved,
+        &["clone", "--", url, "."],
+        git::NETWORK_TIMEOUT_SECONDS,
+        std::slice::from_ref(&resolved),
+    )
+    .await
+    {
+        tokio::fs::remove_dir(target).await.ok();
+        return Err(invalid(&error.message));
+    }
+    Ok(())
 }

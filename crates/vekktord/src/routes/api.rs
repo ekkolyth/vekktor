@@ -22,6 +22,7 @@ pub fn routes(route: &mut Router) {
         route.get("/snapshot", snapshot::show);
         route.get("/changes/stream", changes::stream);
         route.post("/projects", projects::store);
+        route.get("/projects/{project}/branches", projects::branches);
         route.patch("/projects/{project}", projects::update);
         route.delete("/projects/{project}", projects::destroy);
         route.get("/projects/{project}/worktrees", worktrees::index);

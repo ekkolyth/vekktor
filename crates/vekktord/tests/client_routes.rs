@@ -29,6 +29,7 @@ async fn every_client_command_reaches_its_own_daemon_route(app: Application) {
             body: serde_json::from_value(support::sample("pair.json")).unwrap(),
         }),
         route(GetSnapshot),
+        route(GetBranches { project }),
         route(GetMcp),
         route(McpLoginCmd {
             name: "docs".into(),

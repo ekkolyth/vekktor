@@ -104,7 +104,7 @@ pub(crate) async fn live_thread(id: Ulid) -> laravel::Result<Thread> {
 }
 
 pub async fn create(input: CreateThread) -> laravel::Result<()> {
-    if input.project_id.is_none() && matches!(input.worktree, WorktreeChoice::Existing(_)) {
+    if input.project_id.is_none() && !matches!(input.worktree, WorktreeChoice::New) {
         return Err(ApiError::Invalid(WORKTREES_NEED_A_PROJECT.to_owned()).into());
     }
     crate::model_catalog::validate(input.provider, &input.model, &input.model_options).await?;
@@ -153,10 +153,12 @@ pub async fn create(input: CreateThread) -> laravel::Result<()> {
 async fn thread_worktree(project_id: Ulid, choice: &WorktreeChoice) -> laravel::Result<Worktree> {
     let project = Project::find(project_id)
         .await?
-        .filter(|project| project.removed_at.is_none() && project.default_branch.is_some())
+        .filter(|project| project.removed_at.is_none())
         .ok_or_else(|| ApiError::Invalid(REPOSITORY_NOT_READY.to_owned()))?;
     match choice {
         WorktreeChoice::New => worktrees::create(&project).await,
+        WorktreeChoice::Main => worktrees::main_checkout(&project).await,
+        WorktreeChoice::FromBranch(branch) => worktrees::from_branch(&project, Some(branch)).await,
         WorktreeChoice::Existing(id) => {
             let worktree = Worktree::find(id.0)
                 .await?

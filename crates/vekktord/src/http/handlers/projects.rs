@@ -27,6 +27,22 @@ pub async fn store(request: Request) -> laravel::Result<NoContent> {
     let name = projects::project_name(&input.name)?;
     let setup_commands = projects::setup_commands(&input.setup_commands)?;
     let env_globs = projects::env_globs(&input.env_globs)?;
+    if let Some(url) = input.clone_url.as_deref() {
+        if laravel::db::table("command_receipts")
+            .filter(laravel::db::col("command_id").eq(input.command_id.0))
+            .exists()
+            .await?
+        {
+            return Ok(NoContent);
+        }
+        if Project::first_where(Project::key.eq(key.as_str()))
+            .await?
+            .is_some()
+        {
+            return Err(ApiError::Conflict(KEY_TAKEN.into()).into());
+        }
+        projects::clone_to(url, &input.path).await?;
+    }
     let repository = projects::repository(&input.path).await?;
 
     commands::once(input.command_id, async move {
@@ -41,7 +57,7 @@ pub async fn store(request: Request) -> laravel::Result<NoContent> {
             key,
             name,
             path: repository.path,
-            default_branch: Some(repository.default_branch),
+            default_branch: repository.default_branch,
             setup_commands: JsonColumn(setup_commands),
             env_globs: JsonColumn(env_globs),
         })
@@ -112,4 +128,13 @@ pub async fn destroy(Params(id): Params<Ulid>, request: Request) -> laravel::Res
     })
     .await?;
     Ok(NoContent)
+}
+
+pub async fn branches(
+    Params(id): Params<Ulid>,
+) -> laravel::Result<laravel::http::Json<Vec<String>>> {
+    let project = live(Project::find_or_fail(id).await?)?;
+    Ok(laravel::http::Json(
+        projects::branches(std::path::Path::new(&project.path)).await?,
+    ))
 }

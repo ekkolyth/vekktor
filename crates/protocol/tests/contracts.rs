@@ -258,3 +258,20 @@ fn checklist_rows_are_keyed_inside_their_checklist() {
         "01JF0000000000000000000003/01JF0000000000000000000004"
     );
 }
+
+#[test]
+fn workspace_choices_have_distinct_wire_forms() {
+    for (choice, value) in [
+        (WorktreeChoice::Main, serde_json::json!("main")),
+        (
+            WorktreeChoice::FromBranch("origin/next".into()),
+            serde_json::json!({"from_branch":"origin/next"}),
+        ),
+    ] {
+        assert_eq!(serde_json::to_value(&choice).unwrap(), value);
+        assert_eq!(
+            serde_json::from_value::<WorktreeChoice>(value).unwrap(),
+            choice
+        );
+    }
+}

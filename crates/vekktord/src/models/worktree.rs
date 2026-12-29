@@ -6,6 +6,9 @@ use super::{SetupStatus, Thread, Turn, TurnStatus};
 
 #[model]
 pub struct Worktree {
+    #[default]
+    pub is_main: bool,
+    pub base_branch: Option<String>,
     pub id: Ulid,
     pub project_id: Ulid,
     pub name: String,
@@ -24,6 +27,8 @@ impl From<&Worktree> for protocol::Worktree {
     fn from(worktree: &Worktree) -> Self {
         Self {
             id: protocol::WorktreeId(worktree.id),
+            is_main: worktree.is_main,
+            base_branch: worktree.base_branch.clone(),
             project_id: protocol::ProjectId(worktree.project_id),
             name: worktree.name.clone(),
             folder: worktree.folder.clone(),

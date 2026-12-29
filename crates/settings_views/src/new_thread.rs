@@ -60,6 +60,7 @@ pub struct NewThread {
     project: Option<ProjectId>,
     /// The worktree list the Select shows, so store changes rebuild it only when it changed.
     worktrees: Vec<Worktree>,
+    branches: Vec<String>,
     worktree: WorktreeChoice,
     /// A create is in flight, so its worktree must not be removed under it.
     creating: bool,
@@ -83,7 +84,7 @@ impl NewThread {
             SelectState::new(items, selected, window, cx)
         });
         let worktree_select = cx.new(|cx| {
-            let items = worktree_items(&[]);
+            let items = worktree_items(&[], &[]);
             let selected = items.position(&WorktreeChoice::New);
             SelectState::new(items, selected, window, cx)
         });
@@ -122,6 +123,7 @@ impl NewThread {
             projects,
             project: None,
             worktrees: Vec::new(),
+            branches: vec![],
             worktree: WorktreeChoice::New,
             creating: false,
             _composer_subscription: composer_subscription,
@@ -140,15 +142,49 @@ impl NewThread {
         cx: &mut Context<Self>,
     ) {
         self.project = project;
+        self.branches.clear();
         self.worktree = WorktreeChoice::New;
         self.project_select.update(cx, |select, cx| {
             select.set_selected_value(&project, window, cx)
         });
         self.sync_worktrees(window, cx);
+        self.set_worktrees(window, cx);
         self.worktree_select.update(cx, |select, cx| {
             select.set_selected_value(&WorktreeChoice::New, window, cx)
         });
         cx.notify();
+    }
+
+    fn load_branches(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(project) = self.project else { return };
+        let request = self.runner.update(cx, |runner, cx| {
+            runner.send(runner_client::commands::GetBranches { project }, cx)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = request.await;
+            this.update_in(cx, |this, window, cx| {
+                if this.project != Some(project) {
+                    return;
+                }
+                match result {
+                    Ok(branches) => {
+                        this.branches = branches;
+                        this.set_worktrees(window, cx);
+                        if this.branches.is_empty() {
+                            window.push_notification(
+                                Notification::error("No branches yet. Use the main checkout."),
+                                cx,
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        window.push_notification(Notification::error(error.user_message()), cx)
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn sync_projects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -181,7 +217,7 @@ impl NewThread {
     }
 
     fn set_worktrees(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let items = worktree_items(&self.worktrees);
+        let items = worktree_items(&self.worktrees, &self.branches);
         if items.position(&self.worktree).is_none() {
             self.worktree = WorktreeChoice::New;
         }
@@ -325,7 +361,7 @@ fn new_composer(runner: &Entity<Runner>, window: &mut Window, cx: &mut App) -> E
     })
 }
 
-fn worktree_items(worktrees: &[Worktree]) -> SearchableVec<WorktreeItem> {
+fn worktree_items(worktrees: &[Worktree], branches: &[String]) -> SearchableVec<WorktreeItem> {
     let new = WorktreeItem {
         label: "New worktree".into(),
         choice: WorktreeChoice::New,
@@ -333,11 +369,26 @@ fn worktree_items(worktrees: &[Worktree]) -> SearchableVec<WorktreeItem> {
     };
     SearchableVec::new(
         std::iter::once(new)
-            .chain(worktrees.iter().map(|worktree| WorktreeItem {
-                label: worktree.name.clone().into(),
-                choice: WorktreeChoice::Existing(worktree.id),
-                worktree: Some(worktree.clone()),
+            .chain(std::iter::once(WorktreeItem {
+                label: "Main checkout".into(),
+                choice: WorktreeChoice::Main,
+                worktree: None,
             }))
+            .chain(branches.iter().map(|branch| WorktreeItem {
+                label: format!("New from {branch}").into(),
+                choice: WorktreeChoice::FromBranch(branch.clone()),
+                worktree: None,
+            }))
+            .chain(
+                worktrees
+                    .iter()
+                    .filter(|w| !w.is_main)
+                    .map(|worktree| WorktreeItem {
+                        label: worktree.name.clone().into(),
+                        choice: WorktreeChoice::Existing(worktree.id),
+                        worktree: Some(worktree.clone()),
+                    }),
+            )
             .collect::<Vec<_>>(),
     )
 }
@@ -358,6 +409,14 @@ impl Render for NewThread {
                     Select::new(&self.worktree_select)
                         .id("new-thread-worktree")
                         .accessibility_label("Worktree"),
+                )
+                .child(
+                    Button::new("load-branches")
+                        .ghost()
+                        .label("Load branches")
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.load_branches(window, cx)),
+                        ),
                 )
                 .child(
                     Button::new("new-thread-remove-worktree")

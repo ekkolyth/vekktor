@@ -422,6 +422,7 @@ impl CreateProjectCmd {
     ) -> Self {
         Self {
             body: CreateProject {
+                clone_url: None,
                 command_id: CommandId::new(),
                 key,
                 name,
@@ -1014,5 +1015,18 @@ impl Command for McpLoginCmd {
     const METHOD: Method = Method::POST;
     fn path(&self) -> String {
         format!("/mcp-servers/{}/login", self.name)
+    }
+}
+
+#[derive(Serialize)]
+pub struct GetBranches {
+    #[serde(skip)]
+    pub project: ProjectId,
+}
+impl Command for GetBranches {
+    type Response = Vec<String>;
+    const METHOD: Method = Method::GET;
+    fn path(&self) -> String {
+        format!("/projects/{}/branches", self.project.0)
     }
 }

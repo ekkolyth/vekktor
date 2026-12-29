@@ -42,6 +42,7 @@ pub struct UploadAttachment {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CreateProject {
+    pub clone_url: Option<String>,
     pub command_id: CommandId,
     pub key: String,
     pub name: String,
@@ -61,6 +62,8 @@ pub struct UpdateProject {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorktreeChoice {
+    Main,
+    FromBranch(String),
     New,
     Existing(WorktreeId),
 }
