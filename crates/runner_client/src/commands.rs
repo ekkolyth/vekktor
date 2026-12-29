@@ -982,3 +982,37 @@ mod tests {
         assert_eq!(<RemovePrLink as Command>::METHOD, Method::DELETE);
     }
 }
+
+#[derive(Serialize)]
+pub struct GetMcp;
+impl Command for GetMcp {
+    type Response = Vec<protocol::McpStatus>;
+    const METHOD: Method = Method::GET;
+    fn path(&self) -> String {
+        "/mcp-servers".into()
+    }
+}
+#[derive(Serialize)]
+pub struct ChangeMcpCmd {
+    #[serde(flatten)]
+    pub body: protocol::ChangeMcp,
+}
+impl Command for ChangeMcpCmd {
+    type Response = IgnoredAny;
+    const METHOD: Method = Method::POST;
+    fn path(&self) -> String {
+        "/mcp-servers".into()
+    }
+}
+#[derive(Serialize)]
+pub struct McpLoginCmd {
+    #[serde(skip)]
+    pub name: String,
+}
+impl Command for McpLoginCmd {
+    type Response = protocol::McpLogin;
+    const METHOD: Method = Method::POST;
+    fn path(&self) -> String {
+        format!("/mcp-servers/{}/login", self.name)
+    }
+}

@@ -12,6 +12,25 @@ use runner_client::{ConnectionState, Runner, commands::AnswerApprovalCmd, send};
 pub(crate) fn render(runner: &Entity<Runner>, row: &Approval, cx: &App) -> AnyElement {
     let offline = runner.read(cx).state() != ConnectionState::Connected;
     let id = row.id;
+    let login = row
+        .tool_use_id
+        .strip_prefix("mcp-login/")
+        .filter(|name| {
+            row.kind == protocol::ApprovalKind::McpElicitation
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        })
+        .map(str::to_owned);
+    let sign_in = login.map(|name| {
+        let runner = runner.clone();
+        Button::new(SharedString::from(format!("login-{}", id.0)))
+            .label("Sign in")
+            .disabled(offline)
+            .on_click(move |_, window, cx| {
+                settings_views::mcp_settings::show(runner.clone(), Some(name.clone()), window, cx);
+            })
+    });
     let actions = row.choices.iter().copied().map(|decision| {
         let runner = runner.clone();
         let label = match decision {
@@ -55,7 +74,13 @@ pub(crate) fn render(runner: &Entity<Runner>, row: &Approval, cx: &App) -> AnyEl
                         .overflow_y_scroll()
                         .children(row.details.clone()),
                 )
-                .child(h_flex().gap_2().flex_wrap().children(actions)),
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .flex_wrap()
+                        .children(sign_in)
+                        .children(actions),
+                ),
         )
         .into_any_element()
 }

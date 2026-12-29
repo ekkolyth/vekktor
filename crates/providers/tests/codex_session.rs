@@ -53,6 +53,7 @@ fn config(prefix: Vec<OsString>, resume: Option<String>) -> SessionConfig {
         resume,
         instructions: "thread rules".into(),
         mcp: McpConfig {
+            servers: vec![],
             url: "http://127.0.0.1:4000/mcp".into(),
             bearer: "cap".into(),
         },

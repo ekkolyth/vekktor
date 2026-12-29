@@ -239,17 +239,23 @@ impl ClaudeSession {
         } else {
             config.model
         };
+        let mut servers = serde_json::Map::new();
+        for (name, url) in std::iter::once(("vekktor", config.mcp.url.clone())).chain(
+            config
+                .mcp
+                .servers
+                .iter()
+                .map(|name| (name.as_str(), format!("{}/up/{name}", config.mcp.url))),
+        ) {
+            servers.insert(name.to_owned(),serde_json::json!({"type":"http","url":url,"headers":{"Authorization":"Bearer ${VKTR_MCP_BEARER}"}}));
+        }
         let mut options = Options {
             cli_path: bin,
             cwd: config.cwd,
             model: Some(model),
             resume: config.resume,
             append_system_prompt: (!config.instructions.is_empty()).then_some(config.instructions),
-            mcp_config: Some(serde_json::json!({"mcpServers": {"vekktor": {
-                "type": "http",
-                "url": config.mcp.url,
-                "headers": {"Authorization": "Bearer ${VKTR_MCP_BEARER}"},
-            }}})),
+            mcp_config: Some(serde_json::json!({"mcpServers":servers})),
             hooks: checklist_hooks(&hook_turn),
             can_use_tool: Some(can_use_tool(&questions)),
             // without the first, the first request goes out before the MCP servers connect and

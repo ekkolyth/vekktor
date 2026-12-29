@@ -6575,6 +6575,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "oauth2"
+version = "5.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "05a0e31f877294b5b630067553a52688d8a937be3424887c49404b2fc3938cf6"
+dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "getrandom 0.2.17",
+ "http",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "serde_path_to_error",
+ "sha2 0.10.9",
+ "thiserror 1.0.69",
+ "url",
+]
+
+[[package]]
 name = "objc"
 version = "0.2.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7754,6 +7773,7 @@ version = "0.11.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e750cca55fe4f0439a15d0bb529da9651e79993e8e72c61a899a36d462befbe"
 dependencies = [
+ "aws-lc-rs",
  "bytes",
  "getrandom 0.4.3",
  "lru-slab",
@@ -8153,6 +8173,7 @@ dependencies = [
  "mime_guess",
  "percent-encoding",
  "pin-project-lite",
+ "quinn",
  "rustls",
  "rustls-pki-types",
  "rustls-platform-verifier",
@@ -8230,10 +8251,12 @@ dependencies = [
  "indexmap",
  "jiff 1.1.0",
  "libc",
+ "oauth2",
  "pastey 0.2.3",
  "percent-encoding",
  "pin-project-lite",
  "rand 0.10.4",
+ "reqwest",
  "rmcp-macros",
  "schemars 1.2.3",
  "serde",
@@ -8248,6 +8271,7 @@ dependencies = [
  "tracing",
  "unicode-general-category",
  "unicode-normalization",
+ "url",
  "uuid",
 ]
 
@@ -9792,6 +9816,7 @@ dependencies = [
  "runner_client",
  "serde",
  "serde_json",
+ "settings_views",
  "tempfile",
  "thread_list",
  "ulid",
@@ -10644,6 +10669,7 @@ dependencies = [
  "idna",
  "percent-encoding",
  "serde",
+ "serde_derive",
 ]
 
 [[package]]
@@ -10776,7 +10802,9 @@ dependencies = [
  "claude_agent_sdk",
  "codex_app_server",
  "futures",
+ "gpui-pre-reqwest",
  "hex",
+ "keyring",
  "laravel-rust",
  "libc",
  "mimalloc",
@@ -10794,6 +10822,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "toml 1.2.3+spec-1.1.0",
  "tower",
  "tracing",
 ]

@@ -604,7 +604,14 @@ impl Render for ProvidersSettings {
             }
             sections.push(self.render_provider(provider, name, window, cx));
         }
-        v_flex().gap_4().children(sections)
+        let runner = self.runner.clone();
+        v_flex().gap_4().children(sections).child(
+            Button::new("manage-mcp")
+                .label("MCP servers")
+                .on_click(move |_, window, cx| {
+                    crate::mcp_settings::open(runner.clone(), window, cx)
+                }),
+        )
     }
 }
 

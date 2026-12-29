@@ -13,6 +13,7 @@ doctest = false
 
 [dependencies]
 composer.workspace = true
+settings_views.workspace = true
 gpui-kit = { workspace = true, features = [
     "tree-sitter-typescript",
     "tree-sitter-tsx",

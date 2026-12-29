@@ -159,7 +159,7 @@ struct Handles {
 
 impl CodexSession {
     fn app_server_args(&self) -> Vec<OsString> {
-        [
+        let mut args: Vec<OsString> = [
             "app-server".to_owned(),
             "-c".to_owned(),
             "tools.update_plan.enabled=true".to_owned(),
@@ -173,7 +173,17 @@ impl CodexSession {
             format!("mcp_servers.vekktor.bearer_token_env_var=\"{BEARER_ENV}\""),
         ]
         .map(OsString::from)
-        .into()
+        .into();
+        for name in &self.config.mcp.servers {
+            let url = serde_json::Value::from(format!("{}/up/{name}", self.config.mcp.url));
+            args.extend([
+                "-c".into(),
+                format!("mcp_servers.{name}.url={url}").into(),
+                "-c".into(),
+                format!("mcp_servers.{name}.bearer_token_env_var=\"{BEARER_ENV}\"").into(),
+            ]);
+        }
+        args
     }
 }
 

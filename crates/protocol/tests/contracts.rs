@@ -35,6 +35,9 @@ macro_rules! samples {
 }
 
 samples! {
+    "mcp-change.json" => ChangeMcp,
+    "mcp-status.json" => Vec<McpStatus>,
+    "mcp-login.json" => McpLogin,
     "add-pr-link.json" => AddPrLink,
     "answer-approval.json" => AnswerApproval,
     "answer-question.json" => AnswerQuestion,

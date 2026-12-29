@@ -5,6 +5,8 @@ pub mod cli;
 mod entities;
 pub mod home;
 mod ids;
+mod mcp;
+pub use mcp::*;
 mod requests;
 pub mod skill_mention;
 mod stream;

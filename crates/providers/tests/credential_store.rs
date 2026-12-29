@@ -14,13 +14,14 @@ async fn unavailable_store_refuses_the_key() {
         assert!(std::fs::read_dir(root).unwrap().next().is_none());
         return;
     }
-    let status = std::process::Command::new(std::env::current_exe().unwrap())
+    let status = tokio::process::Command::new(std::env::current_exe().unwrap())
         .env(
             "DBUS_SESSION_BUS_ADDRESS",
             format!("unix:path={}", root.join("missing").display()),
         )
         .env("VKTR_TEST_NO_BUS", "1")
         .status()
+        .await
         .unwrap();
     assert!(status.success());
 }

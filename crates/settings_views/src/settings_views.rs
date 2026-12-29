@@ -1,3 +1,4 @@
+pub mod mcp_settings;
 mod new_thread;
 pub mod project_settings;
 pub mod providers_settings;

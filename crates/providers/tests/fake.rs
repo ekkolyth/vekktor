@@ -37,6 +37,7 @@ fn config(bearer: &str) -> SessionConfig {
         resume: None,
         instructions: "i".into(),
         mcp: McpConfig {
+            servers: vec![],
             url: "http://127.0.0.1:1/api/mcp".into(),
             bearer: bearer.into(),
         },

@@ -57,6 +57,7 @@ pub struct SessionConfig {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct McpConfig {
+    pub servers: Vec<String>,
     pub url: String,
     pub bearer: String,
 }

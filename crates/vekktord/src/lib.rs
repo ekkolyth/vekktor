@@ -17,6 +17,7 @@ pub mod home;
 pub mod http;
 pub mod jobs;
 pub mod mcp;
+mod mcp_servers;
 mod model_catalog;
 pub mod models;
 mod plans;

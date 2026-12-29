@@ -21,6 +21,7 @@ pub struct SessionKey {
     pub model: String,
     pub instructions: String,
     pub bearer: String,
+    pub servers: Vec<String>,
 }
 
 impl SessionKey {
@@ -35,6 +36,7 @@ impl SessionKey {
             model: config.model.clone(),
             instructions: config.instructions.clone(),
             bearer: config.mcp.bearer.clone(),
+            servers: config.mcp.servers.clone(),
         }
     }
 }
@@ -246,6 +248,7 @@ mod tests {
             resume: None,
             instructions: String::new(),
             mcp: McpConfig {
+                servers: vec![],
                 url: String::new(),
                 bearer: String::new(),
             },

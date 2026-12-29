@@ -67,6 +67,7 @@ fn config(cwd: PathBuf, model: &str, mcp_url: String) -> SessionConfig {
         resume: None,
         instructions: String::new(),
         mcp: McpConfig {
+            servers: vec![],
             url: mcp_url,
             bearer: "live-test".into(),
         },

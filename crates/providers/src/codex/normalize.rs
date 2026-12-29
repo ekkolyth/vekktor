@@ -273,6 +273,10 @@ impl CodexNormalizer {
     }
 
     fn apply_item(&mut self, item: &ThreadItem, complete: bool, hydrating: bool, now: Timestamp) {
+        let server = match item {
+            ThreadItem::Variant8 { server, .. } => Some(server),
+            _ => None,
+        };
         let item = view::item(item);
         if let Item::AgentMessage { id, text } = item {
             if hydrating && text.is_empty() {
@@ -316,7 +320,10 @@ impl CodexNormalizer {
             .unwrap_or(now);
         let record = ToolRecord {
             tool_id: id.to_owned(),
-            name: self.child_text(&draft.name),
+            name: match server {
+                Some(name) => self.child_text(&format!("mcp__{name}__{}", draft.name)),
+                None => self.child_text(&draft.name),
+            },
             preview: draft.preview.map(|preview| self.child_text(&preview)),
             output: draft
                 .output
@@ -364,7 +371,11 @@ impl CodexNormalizer {
                 preview: Some((*command).to_owned()),
                 output: aggregated_output.map(str::to_owned),
             }),
-            _ if !self.child_transcript && !matches!(item, Item::FileChange { .. }) => None,
+            _ if !self.child_transcript
+                && !matches!(item, Item::FileChange { .. } | Item::McpToolCall { .. }) =>
+            {
+                None
+            }
             Item::McpToolCall {
                 tool,
                 arguments,

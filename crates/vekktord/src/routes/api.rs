@@ -14,7 +14,11 @@ pub fn routes(route: &mut Router) {
     // called by the provider CLIs, which can't send the protocol header; the bearer is checked
     // by the handler
     route.any("/mcp", mcp::handle);
+    route.any("/mcp/up/{name}", crate::mcp_servers::gateway);
     guarded(route, |route| {
+        route.get("/mcp-servers", crate::mcp_servers::index);
+        route.post("/mcp-servers", crate::mcp_servers::change);
+        route.post("/mcp-servers/{name}/login", crate::mcp_servers::login);
         route.get("/snapshot", snapshot::show);
         route.get("/changes/stream", changes::stream);
         route.post("/projects", projects::store);

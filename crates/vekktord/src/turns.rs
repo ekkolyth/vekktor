@@ -535,6 +535,7 @@ async fn session_config(
         resume: thread.provider_session_id.clone(),
         instructions,
         mcp: McpConfig {
+            servers: crate::mcp_servers::enabled(thread.provider.into())?,
             url: format!("http://127.0.0.1:{}/api/mcp", laravel::config().server.port),
             bearer: capability.to_owned(),
         },

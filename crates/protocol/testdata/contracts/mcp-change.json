@@ -1,0 +1,20 @@
+{
+  "command_id": "01JF000000000000000000000E",
+  "action": {
+    "kind": "save",
+    "server": {
+      "name": "docs",
+      "transport": {
+        "kind": "http",
+        "url": "https://example.com/mcp",
+        "oauth": true
+      },
+      "providers": [
+        "claude"
+      ],
+      "source": null,
+      "secret_names": []
+    },
+    "secrets": null
+  }
+}

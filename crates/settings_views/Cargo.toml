@@ -16,6 +16,7 @@ composer.workspace = true
 gpui-kit.workspace = true
 jiff.workspace = true
 protocol.workspace = true
+serde_json.workspace = true
 runner_client.workspace = true
 thread_list.workspace = true
 
@@ -24,6 +25,5 @@ futures.workspace = true
 gpui-kit = { workspace = true, features = ["test-support"] }
 runner_client = { workspace = true, features = ["test-support"] }
 serde.workspace = true
-serde_json.workspace = true
 tempfile.workspace = true
 ulid.workspace = true
