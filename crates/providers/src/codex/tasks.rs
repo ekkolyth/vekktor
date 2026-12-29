@@ -602,7 +602,9 @@ impl CodexTasks {
                     start.task_native_id = Some(task_id.clone());
                     self.tool_events.push(ProviderEvent::ToolStarted(start));
                 }
-                completed @ ProviderEvent::ToolCompleted { .. } => self.tool_events.push(completed),
+                completed @ (ProviderEvent::ToolCompleted { .. }
+                | ProviderEvent::ToolResultDetails { .. }
+                | ProviderEvent::ToolOutput { .. }) => self.tool_events.push(completed),
                 _ => {}
             }
         }

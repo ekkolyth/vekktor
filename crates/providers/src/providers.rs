@@ -60,7 +60,11 @@ pub enum ProviderEvent {
     /// the full current thinking; replaces
     Thinking(String),
     ToolStarted(ToolStart),
-    /// reserved: neither provider streams tool output
+    ToolResultDetails {
+        tool_id: String,
+        exit_code: Option<i32>,
+        diff: Option<String>,
+    },
     ToolOutput {
         tool_id: String,
         output: String,

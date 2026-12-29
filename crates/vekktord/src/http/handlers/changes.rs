@@ -58,7 +58,32 @@ pub async fn step(cursor: i64) -> laravel::Result<Step> {
     Ok(Step::Changes(batch))
 }
 
+async fn previews(state: &mut FrameState) -> laravel::Result<()> {
+    use crate::models::{ToolEvent, ToolStatus};
+    let tools = ToolEvent::query()
+        .filter(ToolEvent::status.eq(ToolStatus::Running) & ToolEvent::progress.is_not_null())
+        .get()
+        .await?;
+    let mut current = std::collections::HashMap::new();
+    for tool in tools {
+        if let Some(progress) = tool.progress {
+            let id = protocol::ToolEventId(tool.id);
+            if state.last.get(&id) != Some(&progress) {
+                state.previews.push_back(StreamFrame::ToolProgress {
+                    id,
+                    progress: progress.clone(),
+                });
+            }
+            current.insert(id, progress);
+        }
+    }
+    state.last = current;
+    Ok(())
+}
+
 struct FrameState {
+    last: std::collections::HashMap<protocol::ToolEventId, String>,
+    previews: VecDeque<StreamFrame>,
     cursor: i64,
     queued: VecDeque<Change>,
     finished: bool,
@@ -70,6 +95,8 @@ struct FrameState {
 pub fn frames(cursor: i64) -> impl Stream<Item = StreamFrame> {
     let state = FrameState {
         cursor,
+        last: Default::default(),
+        previews: Default::default(),
         queued: VecDeque::new(),
         finished: false,
     };
@@ -79,12 +106,26 @@ pub fn frames(cursor: i64) -> impl Stream<Item = StreamFrame> {
                 state.cursor = change.sequence;
                 return Some((StreamFrame::Change(change), state));
             }
+            if let Some(frame) = state.previews.pop_front() {
+                return Some((frame, state));
+            }
             if state.finished {
                 return None;
             }
             match step(state.cursor).await {
-                Ok(Step::Changes(batch)) if batch.is_empty() => tokio::time::sleep(POLL).await,
-                Ok(Step::Changes(batch)) => state.queued = batch.into(),
+                Ok(Step::Changes(batch)) => {
+                    if batch.is_empty() {
+                        tokio::time::sleep(POLL).await;
+                    }
+                    let caught_up = batch.len() < BATCH as usize;
+                    state.queued = batch.into();
+                    if !caught_up {
+                        continue;
+                    }
+                    if let Err(error) = previews(&mut state).await {
+                        tracing::warn!(%error,"failed to load live tool output");
+                    }
+                }
                 Ok(Step::SnapshotRequired) => {
                     state.finished = true;
                     return Some((StreamFrame::SnapshotRequired, state));
@@ -102,6 +143,6 @@ pub fn frame_event(frame: &StreamFrame) -> laravel::Result<Event> {
     let event = Event::new(frame.event_name(), serde_json::to_string(frame)?);
     Ok(match frame {
         StreamFrame::Change(change) => event.id(change.sequence.to_string()),
-        StreamFrame::SnapshotRequired => event,
+        StreamFrame::ToolProgress { .. } | StreamFrame::SnapshotRequired => event,
     })
 }

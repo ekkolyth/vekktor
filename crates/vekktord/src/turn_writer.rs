@@ -54,6 +54,8 @@ struct ToolSlot {
     id: Ulid,
     start: ToolStart,
     status: ToolStatus,
+    exit_code: Option<i32>,
+    diff: Option<String>,
     progress: Option<String>,
     output: Option<String>,
     output_truncated: bool,
@@ -158,6 +160,8 @@ impl TurnWriter {
                 id: laravel::str::ulid(),
                 start,
                 status: ToolStatus::Running,
+                exit_code: None,
+                diff: None,
                 progress: None,
                 output: None,
                 output_truncated: false,
@@ -166,6 +170,29 @@ impl TurnWriter {
                 persisted: false,
                 dirty: true,
             }),
+            ProviderEvent::ToolResultDetails {
+                tool_id,
+                exit_code,
+                diff,
+            } => {
+                let mut truncated = false;
+                let diff = diff.map(|text| {
+                    let (capped, cut) = cap_output(&self.redact(&text));
+                    let (kept, over) = self.budget.take(&capped);
+                    truncated = cut || over;
+                    if over {
+                        self.events_truncated = true;
+                        self.message_dirty = true;
+                    }
+                    kept
+                });
+                if let Some(tool) = self.tool(&tool_id) {
+                    tool.exit_code = exit_code;
+                    tool.diff = diff;
+                    tool.output_truncated |= truncated;
+                    tool.dirty = true;
+                }
+            }
             ProviderEvent::ToolOutput { tool_id, output } => {
                 let progress = cap_output(&self.redact(&output)).0;
                 if let Some(tool) = self.tool(&tool_id) {
@@ -195,6 +222,7 @@ impl TurnWriter {
                     None => (None, false),
                 };
                 let tool = &mut self.tools[index];
+                tool.progress = None;
                 tool.status = ToolStatus::Complete;
                 tool.completed_at = Some(now());
                 tool.output = output;
@@ -452,6 +480,8 @@ impl Redacted<'_> {
             update!(tool {
                 task_id,
                 status: slot.status,
+                exit_code: slot.exit_code,
+                diff: self.optional(slot.diff.as_deref()),
                 progress: self.optional(slot.progress.as_deref()),
                 output: self.optional(slot.output.as_deref()),
                 output_truncated: slot.output_truncated,
@@ -468,6 +498,8 @@ impl Redacted<'_> {
                 name: slot.start.name.clone(),
                 preview: self.optional(slot.start.preview.as_deref()),
                 status: slot.status,
+                exit_code: slot.exit_code,
+                diff: self.optional(slot.diff.as_deref()),
                 progress: self.optional(slot.progress.as_deref()),
                 output: self.optional(slot.output.as_deref()),
                 output_truncated: slot.output_truncated,
@@ -477,7 +509,11 @@ impl Redacted<'_> {
             })
             .await?
         };
-        changes::record(Entity::ToolEvent((&tool).into())).await?;
+        if !slot.persisted || slot.status == ToolStatus::Complete {
+            let mut row = protocol::ToolEvent::from(&tool);
+            row.progress = None;
+            changes::record(Entity::ToolEvent(row)).await?;
+        }
         Ok(())
     }
 }

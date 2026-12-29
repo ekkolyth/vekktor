@@ -269,6 +269,8 @@ pub struct Message {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ToolEvent {
+    pub exit_code: Option<i32>,
+    pub diff: Option<String>,
     pub id: ToolEventId,
     pub message_id: MessageId,
     pub task_id: Option<TaskId>,

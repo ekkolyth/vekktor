@@ -36,6 +36,7 @@ fn turn() {
             "tool_completed toolu_01WaryAiJnPfiJhMsu7SCgJM 200B",
             "tool_started toolu_01LgTkiXoihRe3dyQxKxwguU Write /home/agent/tmp/spike/repo/hello.txt task=None",
             "tool_completed toolu_01LgTkiXoihRe3dyQxKxwguU 134B",
+            r#"result toolu_01LgTkiXoihRe3dyQxKxwguU exit=None diff=Some("+hi")"#,
             "text 178B The directory held two entries before I added anything:",
             "completed",
         ]

@@ -78,7 +78,8 @@ samples! {
 "save-plan.json"=>SavePlan,
 "send-message.json" => SendMessage,
     "snapshot.json" => Snapshot,
-    "stream-frame-change.json" => StreamFrame,
+    "stream-frame-tool-progress.json"=>StreamFrame,
+"stream-frame-change.json" => StreamFrame,
     "stream-frame-snapshot-required.json" => StreamFrame,
     "update-project.json" => UpdateProject,
     "update-queued.json" => UpdateQueued,
@@ -224,7 +225,9 @@ fn recorded_streams_hold_whole_frames() {
                 StreamFrame::Change(change) => {
                     assert_eq!(event.id, Some(change.sequence.to_string()), "{file}")
                 }
-                StreamFrame::SnapshotRequired => assert_eq!(event.id, None, "{file}"),
+                StreamFrame::ToolProgress { .. } | StreamFrame::SnapshotRequired => {
+                    assert_eq!(event.id, None, "{file}")
+                }
             }
         }
     }

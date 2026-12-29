@@ -16,6 +16,14 @@ pub fn describe(event: &ProviderEvent) -> String {
             s.preview.as_deref().map_or("-".to_string(), head),
             s.task_native_id
         ),
+        ProviderEvent::ToolResultDetails {
+            tool_id,
+            exit_code,
+            diff,
+        } => format!(
+            "result {tool_id} exit={exit_code:?} diff={:?}",
+            diff.as_deref().and_then(|s| s.lines().last())
+        ),
         ProviderEvent::ToolCompleted { tool_id, output } => format!(
             "tool_completed {tool_id} {}B",
             output.as_deref().map_or(0, str::len)

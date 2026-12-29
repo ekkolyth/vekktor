@@ -571,6 +571,12 @@ async fn connect_once(this: &WeakEntity<Runner>, cx: &mut AsyncApp) -> anyhow::R
             match futures::future::select(next, timeout).await {
                 Either::Right(_) | Either::Left((None, _)) => return Ok(Ended::StreamDropped),
                 Either::Left((Some(Err(error)), _)) => return Err(error),
+                Either::Left((
+                    Some(Ok(SseItem::Frame(StreamFrame::ToolProgress { id, progress }))),
+                    _,
+                )) => {
+                    store.update(cx, |store, cx| store.tool_progress(id, progress, cx));
+                }
                 Either::Left((Some(Ok(SseItem::Frame(StreamFrame::Change(change)))), _)) => {
                     store.update(cx, |store, cx| store.apply_change(change, cx));
                 }

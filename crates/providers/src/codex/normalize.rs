@@ -107,6 +107,24 @@ impl CodexNormalizer {
         if self.end.is_some() {
             return Vec::new();
         }
+        if let ServerNotification::Variant41 { params, .. } = frame
+            && !hydrating
+        {
+            if let Some(tool) = self
+                .tools
+                .iter_mut()
+                .find(|t| t.tool_id == params.item_id && !t.complete)
+            {
+                let output = tool.output.get_or_insert_default();
+                output.push_str(&params.delta);
+                *output = crate::limits::cap_output(output).0;
+                return vec![ProviderEvent::ToolOutput {
+                    tool_id: params.item_id.clone(),
+                    output: output.clone(),
+                }];
+            }
+            return Vec::new();
+        }
         match view::event(frame) {
             Event::ThreadStarted(params) => self.session = Some(params.thread.id.clone()),
             Event::TurnStarted(params) => self.session = Some(params.thread_id.clone()),
@@ -138,6 +156,33 @@ impl CodexNormalizer {
             _ => {}
         }
         let mut events = self.advance();
+        if let Event::ItemCompleted(params) = view::event(frame) {
+            match &params.item {
+                ThreadItem::Variant6 {
+                    id,
+                    exit_code: Some(code),
+                    ..
+                } => events.push(ProviderEvent::ToolResultDetails {
+                    tool_id: id.clone(),
+                    exit_code: Some(*code),
+                    diff: None,
+                }),
+                ThreadItem::Variant7 { id, changes, .. } => {
+                    events.push(ProviderEvent::ToolResultDetails {
+                        tool_id: id.clone(),
+                        exit_code: None,
+                        diff: Some(
+                            changes
+                                .iter()
+                                .map(|c| format!("--- a/{}\n+++ b/{}\n{}", c.path, c.path, c.diff))
+                                .collect::<Vec<_>>()
+                                .join("\n"),
+                        ),
+                    })
+                }
+                _ => {}
+            }
+        }
         match &self.end {
             Some(End::Completed) => events.push(ProviderEvent::Completed),
             Some(End::Interrupted) => events.push(ProviderEvent::Interrupted),
@@ -273,7 +318,9 @@ impl CodexNormalizer {
             tool_id: id.to_owned(),
             name: self.child_text(&draft.name),
             preview: draft.preview.map(|preview| self.child_text(&preview)),
-            output: draft.output,
+            output: draft
+                .output
+                .or_else(|| previous.and_then(|tool| tool.output.clone())),
             complete,
             started_at,
             completed_at: complete.then(|| {
@@ -317,7 +364,7 @@ impl CodexNormalizer {
                 preview: Some((*command).to_owned()),
                 output: aggregated_output.map(str::to_owned),
             }),
-            _ if !self.child_transcript => None,
+            _ if !self.child_transcript && !matches!(item, Item::FileChange { .. }) => None,
             Item::McpToolCall {
                 tool,
                 arguments,

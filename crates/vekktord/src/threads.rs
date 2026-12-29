@@ -430,6 +430,19 @@ async fn finish(turn: Turn, end: TurnEnd, writer_id: Option<&str>) -> laravel::R
                     return Ok(());
                 }
             }
+            if let Some(message_id) = turn.assistant_message_id {
+                for mut tool in models::ToolEvent::query()
+                    .filter(
+                        models::ToolEvent::message_id.eq(message_id)
+                            & models::ToolEvent::progress.is_not_null(),
+                    )
+                    .get()
+                    .await?
+                {
+                    update!(tool { progress: None }).await?;
+                    changes::record(Entity::ToolEvent((&tool).into())).await?;
+                }
+            }
             crate::plans::finish(&mut turn, status).await?;
             crate::approvals::cancel(turn.id).await?;
             let now = now();

@@ -268,6 +268,33 @@ impl RunnerStore {
         cx.notify();
     }
 
+    pub(crate) fn tool_progress(
+        &mut self,
+        id: protocol::ToolEventId,
+        progress: String,
+        cx: &mut Context<Self>,
+    ) {
+        for (thread, transcript) in &mut self.transcripts {
+            if let Some(row) = transcript
+                .tool_events
+                .values_mut()
+                .flatten()
+                .find(|row| row.id == id && row.status == protocol::ToolStatus::Running)
+            {
+                row.progress = Some(progress);
+                let message = row.message_id;
+                if let Some(ix) = transcript.index_of(message) {
+                    cx.emit(StoreEvent::EntryUpdated {
+                        thread: *thread,
+                        ix,
+                    });
+                    cx.notify();
+                }
+                break;
+            }
+        }
+    }
+
     /// Changes at or below the current sequence are replays after a resume and are
     /// ignored.
     pub fn apply_change(&mut self, change: Change, cx: &mut Context<Self>) {

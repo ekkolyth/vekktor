@@ -200,6 +200,9 @@ pub fn item(thread_item: &ThreadItem) -> Item<'_> {
 
 /// The thread a notification belongs to; `None` for notifications the providers do not read.
 pub fn thread_id(notification: &ServerNotification) -> Option<&str> {
+    if let ServerNotification::Variant41 { params, .. } = notification {
+        return Some(&params.thread_id);
+    }
     match event(notification) {
         Event::Error(p) => Some(&p.thread_id),
         Event::ThreadStarted(p) => Some(&p.thread.id),
@@ -215,6 +218,9 @@ pub fn thread_id(notification: &ServerNotification) -> Option<&str> {
 
 /// The turn a notification belongs to; `None` for notifications that carry no turn.
 pub fn turn_id(notification: &ServerNotification) -> Option<&str> {
+    if let ServerNotification::Variant41 { params, .. } = notification {
+        return Some(&params.turn_id);
+    }
     match event(notification) {
         Event::Error(p) => Some(&p.turn_id),
         Event::TurnStarted(p) => Some(&p.turn.id),

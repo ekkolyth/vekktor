@@ -166,6 +166,39 @@ impl ClaudeNormalizer {
         }
         self.apply_message(message, now);
         let mut events = self.advance();
+        match message {
+            Message::System(SystemMessage::TaskProgress(progress)) => {
+                if let (Some(id), Some(text)) = (&progress.tool_use_id, &progress.summary) {
+                    events.push(ProviderEvent::ToolOutput {
+                        tool_id: id.clone(),
+                        output: text.clone(),
+                    });
+                }
+            }
+            Message::User(frame) => {
+                if let (Some(result), UserContent::Blocks(blocks)) =
+                    (&frame.tool_use_result, &frame.message.content)
+                {
+                    let exit_code = result["exitCode"]
+                        .as_i64()
+                        .or_else(|| result["exit_code"].as_i64())
+                        .and_then(|n| i32::try_from(n).ok());
+                    let diff = edit_diff(result);
+                    if (exit_code.is_some() || diff.is_some())
+                        && let Some(UserBlock::ToolResult { tool_use_id, .. }) = blocks
+                            .iter()
+                            .find(|b| matches!(b, UserBlock::ToolResult { .. }))
+                    {
+                        events.push(ProviderEvent::ToolResultDetails {
+                            tool_id: tool_use_id.clone(),
+                            exit_code,
+                            diff,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
         match &self.turn_end {
             Some(TurnEnd::Completed) => events.push(ProviderEvent::Completed),
             Some(TurnEnd::Interrupted) => events.push(ProviderEvent::Interrupted),
@@ -814,6 +847,30 @@ fn frame_time(timestamp: Option<&str>, now: Timestamp) -> Timestamp {
     timestamp
         .and_then(|text| text.parse::<Timestamp>().ok())
         .unwrap_or(now)
+}
+
+fn edit_diff(result: &serde_json::Value) -> Option<String> {
+    let path = result["filePath"].as_str()?;
+    let mut lines = Vec::new();
+    if result["type"] == "create" {
+        let content = result["content"].as_str()?;
+        lines.push(format!("@@ -0,0 +1,{} @@", content.lines().count()));
+        lines.extend(content.lines().map(|l| format!("+{l}")));
+    } else {
+        for h in result["structuredPatch"].as_array()? {
+            lines.push(format!(
+                "@@ -{},{} +{},{} @@",
+                h["oldStart"], h["oldLines"], h["newStart"], h["newLines"]
+            ));
+            lines.extend(
+                h["lines"]
+                    .as_array()?
+                    .iter()
+                    .filter_map(|line| line.as_str().map(str::to_owned)),
+            );
+        }
+    }
+    (!lines.is_empty()).then(|| format!("--- a/{path}\n+++ b/{path}\n{}", lines.join("\n")))
 }
 
 fn result_text(content: &ToolResultContent) -> String {

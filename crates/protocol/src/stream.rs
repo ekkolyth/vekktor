@@ -156,6 +156,10 @@ pub struct Change {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum StreamFrame {
+    ToolProgress {
+        id: crate::ToolEventId,
+        progress: String,
+    },
     Change(Change),
     SnapshotRequired,
 }
@@ -164,6 +168,7 @@ impl StreamFrame {
     /// The SSE event name the frame is sent under; its data is the whole frame as JSON.
     pub fn event_name(&self) -> &'static str {
         match self {
+            Self::ToolProgress { .. } => "tool_progress",
             Self::Change(_) => "change",
             Self::SnapshotRequired => "snapshot_required",
         }

@@ -378,3 +378,63 @@ async fn a_change_frame_renders_as_the_recorded_stream(_app: Application) -> lar
     }
     Ok(())
 }
+
+#[laravel::test]
+async fn tool_previews_are_redacted_and_only_the_result_replays(
+    _app: Application,
+) -> laravel::Result<()> {
+    use providers::{ProviderEvent, ToolStart};
+    let seeded = support::seed().await?;
+    let mut writer = app::turn_writer::TurnWriter::new(
+        &seeded.turn,
+        &seeded.thread,
+        seeded.assistant_message,
+        vec!["private".into()],
+    );
+    let before = changes::latest_sequence().await?;
+    writer.apply(ProviderEvent::ToolStarted(ToolStart {
+        tool_id: "preview".into(),
+        name: "commandExecution".into(),
+        preview: None,
+        task_native_id: None,
+    }));
+    writer.apply(ProviderEvent::ToolOutput {
+        tool_id: "preview".into(),
+        output: "transient private".into(),
+    });
+    writer.flush().await?;
+    let frames = app::http::handlers::changes::frames(before);
+    tokio::pin!(frames);
+    let id = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(frame) = frames.next().await {
+            if let StreamFrame::ToolProgress { id, progress } = frame
+                && progress.starts_with("transient")
+            {
+                assert!(!progress.contains("private"));
+                return id;
+            }
+        }
+        panic!("stream ended");
+    })
+    .await
+    .unwrap();
+    writer.apply(ProviderEvent::ToolCompleted {
+        tool_id: "preview".into(),
+        output: Some("final".into()),
+    });
+    writer.apply(ProviderEvent::ToolResultDetails {
+        tool_id: "preview".into(),
+        exit_code: Some(7),
+        diff: Some("+private".into()),
+    });
+    writer.flush().await?;
+    let row = app::models::ToolEvent::find(id.0).await?.unwrap();
+    assert_eq!(row.exit_code, Some(7));
+    assert!(row.progress.is_none());
+    assert_eq!(row.output.as_deref(), Some("final"));
+    assert!(!row.diff.unwrap().contains("private"));
+    let history = serde_json::to_string(&changes::after(before, 500).await?)?;
+    assert!(!history.contains("transient"));
+    assert!(history.contains("final"));
+    Ok(())
+}

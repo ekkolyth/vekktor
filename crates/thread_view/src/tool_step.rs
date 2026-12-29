@@ -132,15 +132,38 @@ pub(crate) fn render(
                     .text_color(cx.theme().muted_foreground),
             )
         })
-        .when_some(event.output.as_deref(), |content, output| {
-            content.child(
-                TextView::markdown(
-                    SharedString::from(format!("tool-output-{}", event.id.0)),
-                    fenced(output),
-                )
-                .selectable(true),
-            )
+        .when_some(event.exit_code, |content, code| {
+            content.child(Label::new(format!("Exit code {code}")))
         })
+        .when_some(event.diff.as_ref(), |content, diff| {
+            content.child(v_flex().children(diff.lines().map(|line| {
+                let color = if line.starts_with('+') {
+                    cx.theme().success
+                } else if line.starts_with('-') {
+                    cx.theme().danger
+                } else {
+                    cx.theme().muted_foreground
+                };
+                Label::new(line.to_owned())
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_color(color)
+            })))
+        })
+        .when_some(
+            event
+                .output
+                .as_deref()
+                .filter(|_| event.name != "fileChange" || event.diff.is_none()),
+            |content, output| {
+                content.child(
+                    TextView::markdown(
+                        SharedString::from(format!("tool-output-{}", event.id.0)),
+                        fenced(output),
+                    )
+                    .selectable(true),
+                )
+            },
+        )
         .when(event.output_truncated, |content| {
             content.child(Label::new("Output shortened to fit."))
         });
