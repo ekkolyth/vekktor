@@ -366,6 +366,7 @@ fn message(entity: &Entity<ThreadView>, ix: usize, message_id: MessageId, cx: &A
                 .when_some(message.error.clone(), |column, error| {
                     column.child(Label::new(error).text_color(cx.theme().danger))
                 })
+                .children(turn.and_then(usage_label).map(|text|Label::new(text).text_color(cx.theme().muted_foreground)))
                 .children(usage_limit);
             let mut row = Message::new()
                 .id(SharedString::from(format!("message-{id}")))
@@ -407,4 +408,33 @@ mod tests {
             ]
         );
     }
+}
+
+fn usage_label(turn: &protocol::Turn) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(c) = &turn.compaction {
+        parts.push(match (c.before, c.after) {
+            (Some(a), Some(b)) => format!("Context compacted from {a} to {b} tokens"),
+            _ => "Context compacted".to_owned(),
+        });
+    }
+    if let Some(u) = &turn.usage {
+        if let Some(used) = u.context_used {
+            parts.push(match u.context_limit {
+                Some(limit) => format!("Context {used} / {limit}"),
+                None => format!("Context {used}"),
+            });
+        }
+        for (name, count) in [
+            ("input", u.input),
+            ("cached", u.cached),
+            ("output", u.output),
+            ("reasoning", u.reasoning),
+        ] {
+            if let Some(n) = count {
+                parts.push(format!("{n} {name}"));
+            }
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
 }

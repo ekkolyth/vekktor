@@ -57,6 +57,8 @@ pub enum ProviderEvent {
     /// the assistant message's full current content; the stored content is replaced, never appended to
     Text(String),
     Plan(String),
+    Usage(protocol::TurnUsage),
+    Compacted(protocol::Compaction),
     /// the full current thinking; replaces
     Thinking(String),
     ToolStarted(ToolStart),

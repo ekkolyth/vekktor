@@ -74,6 +74,8 @@ struct TaskSlot {
 
 /// The in-memory state of one claimed turn's reply, written by `flush`.
 pub struct TurnWriter {
+    usage: Option<protocol::TurnUsage>,
+    compaction: Option<protocol::Compaction>,
     plan: Option<String>,
     turn_id: Ulid,
     thread_id: Ulid,
@@ -99,6 +101,8 @@ pub struct TurnWriter {
 impl TurnWriter {
     pub fn new(turn: &Turn, thread: &Thread, message: Message, redactions: Vec<String>) -> Self {
         Self {
+            usage: None,
+            compaction: None,
             plan: None,
             turn_id: turn.id,
             thread_id: thread.id,
@@ -127,7 +131,9 @@ impl TurnWriter {
 
     /// Whether `flush` has anything to write.
     pub fn is_dirty(&self) -> bool {
-        self.plan.is_some()
+        self.usage.is_some()
+            || self.compaction.is_some()
+            || self.plan.is_some()
             || self.message_dirty
             || self.session_id.is_some()
             || self.waiting_on_tasks.is_some()
@@ -146,6 +152,8 @@ impl TurnWriter {
                 Some(stored) if *stored == id => {}
                 Some(_) => return Some(failed(INVALID_SESSION, false, None)),
             },
+            ProviderEvent::Usage(usage) => self.usage = Some(usage),
+            ProviderEvent::Compacted(data) => self.compaction = Some(data),
             ProviderEvent::Plan(full) => self.plan = Some(full),
             ProviderEvent::Text(full) => {
                 self.content = full;
@@ -298,6 +306,8 @@ impl TurnWriter {
         }
         let writer = Redacted { writer: self };
         db::transaction_with_attempts(WRITE_ATTEMPTS, async |_tx| writer.write().await).await?;
+        self.usage = None;
+        self.compaction = None;
         self.plan = None;
         self.message_dirty = false;
         self.session_id = None;
@@ -339,6 +349,44 @@ impl Redacted<'_> {
                 .await?;
                 changes::record(Entity::Thread((&thread).into())).await?;
             }
+        }
+        if self.writer.usage.is_some() || self.writer.compaction.is_some() {
+            let mut turn = Turn::find_or_fail(self.writer.turn_id).await?;
+            let usage = self
+                .writer
+                .usage
+                .clone()
+                .map(db::Json)
+                .or_else(|| turn.usage.clone());
+            let mut compaction = self
+                .writer
+                .compaction
+                .clone()
+                .map(db::Json)
+                .or_else(|| turn.compaction.clone());
+            if let Some(c) = &mut compaction {
+                if c.0.before.is_none() {
+                    c.0.before = Turn::query()
+                        .filter(
+                            Turn::thread_id.eq(turn.thread_id)
+                                & Turn::created_at.lt(turn.created_at)
+                                & Turn::usage.is_not_null(),
+                        )
+                        .order_by(Turn::created_at.desc())
+                        .first()
+                        .await?
+                        .and_then(|t| t.usage?.0.context_used);
+                }
+                if c.0.after.is_none() {
+                    c.0.after = self.writer.usage.as_ref().and_then(|u| u.context_used);
+                }
+            }
+            update!(turn {
+                usage: usage,
+                compaction: compaction
+            })
+            .await?;
+            changes::record(Entity::Turn((&turn).into())).await?;
         }
         if let Some(markdown) = &self.writer.plan {
             let mut turn = Turn::find_or_fail(self.writer.turn_id).await?;

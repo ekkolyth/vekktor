@@ -61,6 +61,7 @@ enum Pending {
     Initialize,
     Thread,
     TurnStart,
+    CompactStart,
     TurnInterrupt,
     /// a subagent's thread, resumed to read the turns it ran before we subscribed
     ChildResume(String),
@@ -93,6 +94,8 @@ struct Steering {
 /// notifications and sends the actions it returns. A turn can outlive its first `turn/start`,
 /// because the parent thread wakes again when its subagents finish.
 pub(super) struct CodexTurn {
+    usage: Option<protocol::TurnUsage>,
+    last_total: Option<i64>,
     plan: String,
     launch: Launch,
     normalizer: CodexNormalizer,
@@ -132,6 +135,8 @@ impl CodexTurn {
         let mut normalizer = CodexNormalizer::root();
         normalizer.set_usage_resets_at(usage_resets_at);
         Self {
+            usage: None,
+            last_total: None,
             plan: String::new(),
             launch,
             normalizer,
@@ -575,6 +580,20 @@ impl CodexTurn {
                 }
                 self.turn_start_pending = true;
                 let mut input = std::mem::take(&mut self.launch.input);
+                if matches!(input.as_slice(),[UserInput::TextUserInput{text,..}] if text.trim()=="/compact")
+                {
+                    self.request(
+                        out,
+                        "thread/compact/start",
+                        Pending::CompactStart,
+                        to_value(
+                            codex_app_server::generated::clientrequest::ThreadCompactStartParams {
+                                thread_id,
+                            },
+                        ),
+                    );
+                    return;
+                }
                 if let Some(wire) = &self.wire {
                     let context = checklist_context(wire.tracker.state());
                     if !context.is_empty() {
@@ -635,7 +654,11 @@ impl CodexTurn {
                 self.continuation_starting = false;
                 self.continue_parent(out);
             }
-            Pending::TurnInterrupt | Pending::ChildResume(_) | Pending::Steer => {}
+            // compact/start returns an empty acknowledgement. The turn id arrives in turn/started.
+            Pending::CompactStart
+            | Pending::TurnInterrupt
+            | Pending::ChildResume(_)
+            | Pending::Steer => {}
         }
     }
 
@@ -716,6 +739,37 @@ impl CodexTurn {
             if self.old_turns.contains(frame_turn) || self.turn_id.as_deref() != Some(frame_turn) {
                 return;
             }
+        }
+        if let ServerNotification::Variant22 { params, .. } = frame {
+            let u = &params.token_usage;
+            let last = &u.last;
+            if self.last_total != Some(u.total.total_tokens) {
+                self.last_total = Some(u.total.total_tokens);
+                let prev = self.usage.as_ref();
+                let add = |base: Option<u64>, v: i64| {
+                    base.unwrap_or_default().checked_add(u64::try_from(v).ok()?)
+                };
+                let usage = protocol::TurnUsage {
+                    input: add(prev.and_then(|p| p.input), last.input_tokens),
+                    cached: add(prev.and_then(|p| p.cached), last.cached_input_tokens),
+                    output: add(prev.and_then(|p| p.output), last.output_tokens),
+                    reasoning: add(prev.and_then(|p| p.reasoning), last.reasoning_output_tokens),
+                    context_used: last.total_tokens.try_into().ok(),
+                    context_limit: u.model_context_window.and_then(|v| v.try_into().ok()),
+                };
+                self.usage = Some(usage.clone());
+                out.events.push(ProviderEvent::Usage(usage));
+            }
+            return;
+        }
+        if let Event::ItemCompleted(p) = view::event(frame)
+            && matches!(view::item(&p.item), Item::ContextCompaction { .. })
+        {
+            out.events
+                .push(ProviderEvent::Compacted(protocol::Compaction {
+                    before: None,
+                    after: None,
+                }));
         }
         let idle = self.awaiting_parent();
         out.events
@@ -919,6 +973,42 @@ mod tests {
         let tag = requests(&out)[0].0;
         turn.response(tag, Ok(json!({"turn": {"id": "parent-turn"}})), NOW);
         turn
+    }
+
+    #[test]
+    fn compact_acknowledgement_can_precede_the_native_turn() {
+        let mut turn = running_turn();
+        turn.turn_id = None;
+        turn.launch.input = vec![params::text("/compact")];
+        turn.pending.insert(80, Pending::Thread);
+        let out = turn.response(80, Ok(json!({"thread":{"id":"root"}})), NOW);
+        let (tag, method, params) = requests(&out)[0];
+        assert_eq!(method, "thread/compact/start");
+        assert_eq!(params, &json!({"threadId":"root"}));
+        turn.response(tag, Ok(json!({})), NOW);
+        turn.notification(&frame(r#"{"method":"turn/started","params":{"threadId":"root","turn":{"id":"parent-turn","status":"inProgress","items":[]}}}"#),NOW);
+        assert!(turn.steer_target().is_none());
+        let out=turn.notification(&frame(r#"{"method":"item/completed","params":{"threadId":"root","turnId":"parent-turn","item":{"type":"contextCompaction","id":"compact"},"completedAtMs":1795992600000}}"#),NOW);
+        assert!(
+            out.events
+                .iter()
+                .any(|e| matches!(e, ProviderEvent::Compacted(_)))
+        );
+        let out = turn.notification(&frame(ROOT_COMPLETED), NOW);
+        assert!(out.events.contains(&ProviderEvent::Completed));
+    }
+
+    #[test]
+    fn usage_excludes_prior_turns_and_duplicate_reports() {
+        let mut turn = running_turn();
+        let frame = frame(
+            r#"{"method":"thread/tokenUsage/updated","params":{"threadId":"root","turnId":"parent-turn","tokenUsage":{"last":{"inputTokens":100,"cachedInputTokens":10,"outputTokens":40,"reasoningOutputTokens":30,"totalTokens":140},"total":{"inputTokens":300,"cachedInputTokens":20,"outputTokens":90,"reasoningOutputTokens":40,"totalTokens":390},"modelContextWindow":200000}}}"#,
+        );
+        let out = turn.notification(&frame, NOW);
+        assert!(
+            matches!(&out.events[..],[ProviderEvent::Usage(u)] if u.input==Some(100) && u.context_used==Some(140) && u.context_limit==Some(200000))
+        );
+        assert!(turn.notification(&frame, NOW).events.is_empty());
     }
 
     #[test]

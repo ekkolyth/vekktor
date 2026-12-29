@@ -102,6 +102,9 @@ pub enum Message {
 #[serde(tag = "subtype", rename_all = "snake_case")]
 pub enum SystemMessage {
     Init(SystemInit),
+    CompactBoundary {
+        compact_metadata: Option<Value>,
+    },
     TaskStarted(TaskStarted),
     TaskProgress(TaskProgress),
     TaskNotification(TaskNotification),
@@ -228,6 +231,7 @@ pub struct AssistantMessage {
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct AssistantBody {
+    pub usage: Option<Value>,
     pub id: Option<String>,
     pub model: Option<String>,
     pub content: Vec<AssistantBlock>,
@@ -309,6 +313,9 @@ pub enum ToolResultContent {
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct ResultMessage {
+    pub usage: Option<Value>,
+    #[serde(rename = "modelUsage")]
+    pub model_usage: Option<Value>,
     pub subtype: String,
     pub is_error: bool,
     pub result: Option<String>,

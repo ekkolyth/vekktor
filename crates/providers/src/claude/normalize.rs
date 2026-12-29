@@ -102,6 +102,8 @@ pub struct ClaudeNormalizer {
     content: String,
     thinking: String,
     session: Option<String>,
+    context_used: Option<u64>,
+    last_model: Option<String>,
     turn_end: Option<TurnEnd>,
     interrupted: bool,
     limited: bool,
@@ -139,6 +141,8 @@ impl ClaudeNormalizer {
             content: String::new(),
             thinking: String::new(),
             session: None,
+            context_used: None,
+            last_model: None,
             turn_end: None,
             interrupted: false,
             limited: false,
@@ -167,6 +171,54 @@ impl ClaudeNormalizer {
         self.apply_message(message, now);
         let mut events = self.advance();
         match message {
+            Message::Assistant(frame) if frame.parent_tool_use_id.is_none() => {
+                if let Some(u) = &frame.message.usage {
+                    self.context_used = claude_input(u).and_then(|n| {
+                        n.checked_add(u["output_tokens"].as_u64().unwrap_or_default())
+                    });
+                    self.last_model = frame.message.model.clone();
+                }
+            }
+            Message::System(SystemMessage::CompactBoundary { compact_metadata }) => {
+                let before = compact_metadata
+                    .as_ref()
+                    .and_then(|v| v["pre_tokens"].as_u64())
+                    .or(self.context_used.take());
+                events.push(ProviderEvent::Compacted(protocol::Compaction {
+                    before,
+                    after: compact_metadata
+                        .as_ref()
+                        .and_then(|v| v["post_tokens"].as_u64()),
+                }));
+            }
+            Message::Result(frame) if frame.usage.is_some() => {
+                if let Some(u) = &frame.usage {
+                    let model = frame
+                        .model_usage
+                        .as_ref()
+                        .and_then(|m| m.as_object())
+                        .and_then(|models| {
+                            self.last_model
+                                .as_ref()
+                                .and_then(|key| models.get(key))
+                                .or_else(|| {
+                                    if models.len() == 1 {
+                                        models.values().next()
+                                    } else {
+                                        None
+                                    }
+                                })
+                        });
+                    events.push(ProviderEvent::Usage(protocol::TurnUsage {
+                        input: claude_input(u),
+                        cached: u["cache_read_input_tokens"].as_u64(),
+                        output: u["output_tokens"].as_u64(),
+                        reasoning: u["output_tokens_details"]["thinking_tokens"].as_u64(),
+                        context_used: self.context_used,
+                        context_limit: model.and_then(|v| v["contextWindow"].as_u64()),
+                    }));
+                }
+            }
             Message::System(SystemMessage::TaskProgress(progress)) => {
                 if let (Some(id), Some(text)) = (&progress.tool_use_id, &progress.summary) {
                     events.push(ProviderEvent::ToolOutput {
@@ -639,7 +691,9 @@ impl ClaudeNormalizer {
             SystemMessage::TaskNotification(frame) => self.apply_task_notification(frame, now),
             SystemMessage::TaskProgress(frame) => self.apply_task_progress(frame, now),
             SystemMessage::TaskUpdated(frame) => self.apply_task_updated(frame, now),
-            SystemMessage::Init(_) | SystemMessage::Other => {}
+            SystemMessage::Init(_)
+            | SystemMessage::CompactBoundary { .. }
+            | SystemMessage::Other => {}
         }
     }
 
@@ -847,6 +901,17 @@ fn frame_time(timestamp: Option<&str>, now: Timestamp) -> Timestamp {
     timestamp
         .and_then(|text| text.parse::<Timestamp>().ok())
         .unwrap_or(now)
+}
+
+fn claude_input(u: &serde_json::Value) -> Option<u64> {
+    u["input_tokens"]
+        .as_u64()?
+        .checked_add(u["cache_read_input_tokens"].as_u64().unwrap_or_default())?
+        .checked_add(
+            u["cache_creation_input_tokens"]
+                .as_u64()
+                .unwrap_or_default(),
+        )
 }
 
 fn edit_diff(result: &serde_json::Value) -> Option<String> {

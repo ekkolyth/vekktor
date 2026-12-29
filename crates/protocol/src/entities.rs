@@ -230,7 +230,25 @@ pub struct Thread {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TurnUsage {
+    pub input: Option<u64>,
+    pub cached: Option<u64>,
+    pub output: Option<u64>,
+    pub reasoning: Option<u64>,
+    pub context_used: Option<u64>,
+    pub context_limit: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Compaction {
+    pub before: Option<u64>,
+    pub after: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Turn {
+    pub usage: Option<TurnUsage>,
+    pub compaction: Option<Compaction>,
     pub plan: Option<ProposedPlan>,
     pub id: TurnId,
     pub thread_id: ThreadId,

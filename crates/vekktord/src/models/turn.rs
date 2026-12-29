@@ -8,6 +8,8 @@ use super::TurnStatus;
 #[model]
 pub struct Turn {
     pub id: Ulid,
+    pub usage: Option<Json<protocol::TurnUsage>>,
+    pub compaction: Option<Json<protocol::Compaction>>,
     pub plan: Option<Json<protocol::ProposedPlan>>,
     pub thread_id: Ulid,
     #[default]
@@ -36,6 +38,8 @@ impl From<&Turn> for protocol::Turn {
     fn from(turn: &Turn) -> Self {
         Self {
             id: protocol::TurnId(turn.id),
+            usage: turn.usage.as_ref().map(|u| u.0.clone()),
+            compaction: turn.compaction.as_ref().map(|c| c.0.clone()),
             plan: turn.plan.as_ref().map(|p| p.0.clone()),
             thread_id: protocol::ThreadId(turn.thread_id),
             status: turn.status.into(),

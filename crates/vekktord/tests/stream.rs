@@ -438,3 +438,41 @@ async fn tool_previews_are_redacted_and_only_the_result_replays(
     assert!(history.contains("final"));
     Ok(())
 }
+
+#[laravel::test]
+async fn turn_usage_and_compaction_survive_separate_flushes(
+    _app: Application,
+) -> laravel::Result<()> {
+    let seeded = support::seed().await?;
+    let mut writer = app::turn_writer::TurnWriter::new(
+        &seeded.turn,
+        &seeded.thread,
+        seeded.assistant_message,
+        vec![],
+    );
+    writer.apply(providers::ProviderEvent::Compacted(protocol::Compaction {
+        before: Some(1200),
+        after: None,
+    }));
+    writer.flush().await?;
+    writer.apply(providers::ProviderEvent::Usage(protocol::TurnUsage {
+        input: Some(300),
+        cached: Some(100),
+        output: Some(20),
+        reasoning: None,
+        context_used: Some(320),
+        context_limit: Some(200000),
+    }));
+    writer.flush().await?;
+    let row = app::models::Turn::find_or_fail(seeded.turn.id).await?;
+    let turn = protocol::Turn::from(&row);
+    assert_eq!(turn.usage.unwrap().cached, Some(100));
+    assert_eq!(
+        turn.compaction,
+        Some(protocol::Compaction {
+            before: Some(1200),
+            after: Some(320)
+        })
+    );
+    Ok(())
+}
