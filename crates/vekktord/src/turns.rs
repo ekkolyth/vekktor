@@ -645,7 +645,7 @@ pub async fn recover() -> laravel::Result<usize> {
             kill_process_group(turn.id, identity);
         }
         set_process_identity(turn.id, None).await?;
-        threads::finish_turn(turn, failed(RUNNER_RESTARTED)).await?;
+        threads::recover_turn(turn, failed(RUNNER_RESTARTED)).await?;
     }
 
     let tasks = ProviderTask::query()

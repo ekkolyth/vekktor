@@ -7,6 +7,8 @@ use super::TurnStatus;
 
 #[model]
 pub struct Turn {
+    #[default]
+    pub restart_attempt: i32,
     pub id: Ulid,
     pub usage: Option<Json<protocol::TurnUsage>>,
     pub compaction: Option<Json<protocol::Compaction>>,

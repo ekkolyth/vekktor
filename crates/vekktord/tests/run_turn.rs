@@ -1536,3 +1536,44 @@ async fn a_setup_failure_holds_the_queue_until_retry_succeeds(
     );
     Ok(())
 }
+
+#[laravel::test]
+async fn restart_continues_twice_without_consuming_the_queue(
+    _app: Application,
+) -> laravel::Result<()> {
+    let _queue = queue::fake();
+    let (mut thread, mut turn) = pending_chat("go").await?;
+    laravel::model::update!(thread {
+        provider_session_id: Some("session".to_owned())
+    })
+    .await?;
+    let model = turn.model.clone();
+    let app::threads::Sent::Queued(id) =
+        app::threads::send_thread_message(&mut thread, "later", &model, &[]).await?
+    else {
+        panic!("expected queued message")
+    };
+    for attempt in 0..=2 {
+        assert_eq!(turn.restart_attempt, attempt);
+        laravel::model::update!(turn {
+            status: TurnStatus::Running
+        })
+        .await?;
+        assert_eq!(app::turns::recover().await?, 1);
+        assert_eq!(app::turns::recover().await?, 0);
+        assert!(QueuedMessage::find(id).await?.is_some());
+        if attempt == 2 {
+            assert!(app::threads::active_turn(thread.id).await?.is_none());
+            break;
+        }
+        assert_eq!(
+            Turn::find_or_fail(turn.id).await?.status,
+            TurnStatus::Interrupted
+        );
+        turn = app::threads::active_turn(thread.id).await?.unwrap();
+        let prompt = Message::find_or_fail(turn.user_message_id).await?;
+        assert!(prompt.hidden);
+        assert_eq!(prompt.content, app::thread_lifecycle::CONTINUE_PROMPT);
+    }
+    Ok(())
+}

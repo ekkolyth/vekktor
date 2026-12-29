@@ -364,7 +364,7 @@ pub async fn stop_active_turn(thread_id: Ulid) -> laravel::Result<bool> {
             };
             if turn.status == TurnStatus::Pending {
                 // No process exists yet, and a stopped runner would never end it.
-                finish(turn, TurnEnd::Interrupted, None).await?;
+                finish(turn, TurnEnd::Interrupted, None, false).await?;
             } else {
                 update!(turn {
                     interrupt_requested: true
@@ -380,7 +380,11 @@ pub async fn stop_active_turn(thread_id: Ulid) -> laravel::Result<bool> {
 }
 
 pub async fn finish_turn(turn: Turn, end: TurnEnd) -> laravel::Result<()> {
-    finish(turn, end, None).await
+    finish(turn, end, None, false).await
+}
+
+pub(crate) async fn recover_turn(turn: Turn, failure: TurnEnd) -> laravel::Result<()> {
+    finish(turn, failure, None, true).await
 }
 
 /// Finishes the turn only while `writer_id` still owns its checklist root; a stale writer
@@ -390,10 +394,15 @@ pub async fn finish_turn_for_writer(
     end: TurnEnd,
     writer_id: &str,
 ) -> laravel::Result<()> {
-    finish(turn, end, Some(writer_id)).await
+    finish(turn, end, Some(writer_id), false).await
 }
 
-async fn finish(turn: Turn, end: TurnEnd, writer_id: Option<&str>) -> laravel::Result<()> {
+async fn finish(
+    turn: Turn,
+    end: TurnEnd,
+    writer_id: Option<&str>,
+    restarting: bool,
+) -> laravel::Result<()> {
     let turn_id = turn.id;
     let thread_id = turn.thread_id;
     let writer_id = writer_id.map(str::to_owned);
@@ -405,8 +414,18 @@ async fn finish(turn: Turn, end: TurnEnd, writer_id: Option<&str>) -> laravel::R
             if !matches!(turn.status, TurnStatus::Pending | TurnStatus::Running) {
                 return Ok(());
             }
+            let resume = restarting
+                && !turn.interrupt_requested
+                && turn.restart_attempt < 2
+                && Thread::find(turn.thread_id).await?.is_some_and(|t| {
+                    t.provider_session_id.is_some()
+                        && t.archived_at.is_none()
+                        && t.deleted_at.is_none()
+                });
             let (status, error, usage_resets_at, usage_limited) = match end.clone() {
-                _ if turn.interrupt_requested => (TurnStatus::Interrupted, None, None, false),
+                _ if turn.interrupt_requested || resume => {
+                    (TurnStatus::Interrupted, None, None, false)
+                }
                 TurnEnd::Completed => (TurnStatus::Completed, None, None, false),
                 TurnEnd::Interrupted => (TurnStatus::Interrupted, None, None, false),
                 TurnEnd::Failed {
@@ -509,6 +528,40 @@ async fn finish(turn: Turn, end: TurnEnd, writer_id: Option<&str>) -> laravel::R
                 return Ok(());
             };
             if thread.deleted_at.is_some() {
+                return Ok(());
+            }
+            if restarting {
+                if turn.interrupt_requested
+                    || thread.archived_at.is_some()
+                    || Question::query()
+                        .filter(
+                            Question::thread_id.eq(thread.id)
+                                & Question::status.eq(QuestionStatus::Open),
+                        )
+                        .first()
+                        .await?
+                        .is_some()
+                {
+                    return Ok(());
+                }
+                if questions::deliver_owed(&mut thread).await? || !resume {
+                    return Ok(());
+                }
+                // Reserve the continuation in this transaction before the queue can advance.
+                thread.model_options = turn.model_options.clone();
+                let mut next = start_thread_turn(
+                    &mut thread,
+                    crate::thread_lifecycle::CONTINUE_PROMPT,
+                    &turn.model,
+                    &[],
+                    None,
+                    true,
+                )
+                .await?;
+                update!(next {
+                    restart_attempt: turn.restart_attempt + 1
+                })
+                .await?;
                 return Ok(());
             }
             let stopped = status == TurnStatus::Interrupted || usage_limited;

@@ -1236,3 +1236,58 @@ async fn approvals_reject_unoffered_choices_and_expire_on_stop(
     );
     Ok(())
 }
+
+#[laravel::test(app = support::in_temp_home)]
+async fn recovery_cancels_approvals_but_waits_for_the_answer(
+    app: Application,
+) -> laravel::Result<()> {
+    use protocol::ApprovalDecision as D;
+    let _queue = queue::fake();
+    let token = support::token().await;
+    let (id, turn, question) = asking(&app, &token, &framework()).await?;
+    let mut thread = app::models::Thread::find_or_fail(id.0).await?;
+    laravel::model::update!(thread {
+        provider_session_id: Some("session".to_owned())
+    })
+    .await?;
+    send(&app, &token, id, "later").await;
+    let approval = app::approvals::open(
+        id.0,
+        turn.id,
+        &providers::questions::ApprovalRequest {
+            tool_use_id: "cmd".into(),
+            subagent: None,
+            kind: protocol::ApprovalKind::Command,
+            prompt: "Run?".into(),
+            details: None,
+            choices: vec![D::Accept, D::Decline],
+        },
+    )
+    .await?;
+    app::turns::recover().await?;
+    assert_eq!(
+        app::models::Approval::find_or_fail(approval)
+            .await?
+            .decision
+            .unwrap()
+            .0,
+        D::Cancel
+    );
+    assert_eq!(turns(id).await?.len(), 1);
+    answer_with(
+        &app,
+        &token,
+        &question,
+        vec![reply("framework", &["React"])],
+    )
+    .await
+    .assert_no_content();
+    let all = turns(id).await?;
+    assert_eq!(all.len(), 2);
+    assert_eq!(
+        content_of(&all[1]).await?.content,
+        "Which framework?: React"
+    );
+    assert_eq!(QueuedMessage::query().count().await?, 1);
+    Ok(())
+}
