@@ -129,6 +129,7 @@ impl CodexClient {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
         platform::own_group(process.as_std_mut());
+        platform::isolate_provider(process.as_std_mut())?;
         for name in &command.env_remove {
             process.env_remove(name);
         }

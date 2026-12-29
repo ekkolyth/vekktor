@@ -245,6 +245,10 @@ async fn drive(
     writer: &mut TurnWriter,
     factory: &ProviderFactory,
 ) -> laravel::Result<TurnEnd> {
+    #[cfg(target_os = "linux")]
+    if let Err(error) = platform::check_provider_isolation() {
+        return Ok(failed(&error.to_string()));
+    }
     let (asker, mut asks, mut approvals) = questions::asker();
     prompt.questions = Some(Arc::new(asker));
     let config = session_config(turn, thread, worktree, capability).await?;

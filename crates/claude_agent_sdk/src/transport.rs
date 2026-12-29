@@ -65,6 +65,7 @@ pub(crate) fn spawn(options: &Options) -> Result<Spawned, Error> {
         .stdout(Stdio::piped())
         .kill_on_drop(true);
     platform::own_group(command.as_std_mut());
+    platform::isolate_provider(command.as_std_mut()).map_err(Error::Spawn)?;
     for name in env_remove {
         command.env_remove(name);
     }
