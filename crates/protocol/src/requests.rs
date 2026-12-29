@@ -194,3 +194,9 @@ pub struct SavePlan {
     pub command_id: CommandId,
     pub turn_id: crate::TurnId,
 }
+
+#[derive(Serialize, Deserialize)]
+pub struct ProviderApiKey {
+    pub command_id: CommandId,
+    pub api_key: String,
+}

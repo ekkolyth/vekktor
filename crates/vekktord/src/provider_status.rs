@@ -60,10 +60,15 @@ async fn probe_claude(user_home: &Path) -> Probe {
     let auth = auth
         .and_then(|output| serde_json::from_str::<ClaudeAuth>(&output).ok())
         .unwrap_or_default();
-    let signed_in = auth.logged_in;
+    let has_key = providers::claude::api_key(provider_home).await.is_some();
+    let signed_in = auth.logged_in || has_key;
     Probe {
         signed_in,
-        account: auth.email.filter(|_| signed_in),
+        account: if has_key {
+            Some("API key".to_owned())
+        } else {
+            auth.email.filter(|_| signed_in)
+        },
         version: version.as_deref().and_then(parse_claude_version),
         latest_version: latest,
         pinned_version: None,

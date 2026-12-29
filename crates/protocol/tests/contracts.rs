@@ -73,6 +73,7 @@ samples! {
     "pair-response.json" => PairResponse,
     "pair.json" => Pair,
     "pairing-token.json" => PairingToken,
+    "provider-api-key.json" => ProviderApiKey,
     "respond-provider-task.json" => RespondProviderTask,
     "implement-plan.json"=>ImplementPlan,
 "save-plan.json"=>SavePlan,

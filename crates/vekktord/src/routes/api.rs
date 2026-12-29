@@ -51,6 +51,8 @@ pub fn routes(route: &mut Router) {
             .post("/attachments", attachments::store)
             .middleware(LimitBody::megabytes(21));
         route.get("/attachments/{attachment}", attachments::show);
+        route.post("/providers/{provider}/api-key", providers::api_key);
+        route.post("/providers/{provider}/sign-out", providers::sign_out);
         route.post("/providers/{provider}/sign-in", providers::sign_in);
         route.post("/providers/{provider}/update", providers::update);
         route.post("/providers/{provider}/usage", providers::usage);

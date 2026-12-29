@@ -27,12 +27,22 @@ const REMOVED_ENV: [&str; 3] = [
     "ANTHROPIC_API_KEY",
     "OPENAI_API_KEY",
 ];
+const WINDOWS_FILES: [&str; 6] = [
+    "bin/codex.exe",
+    "bin/codex-code-mode-host.exe",
+    "bin/codex-exec-server.exe",
+    "codex-path/rg.exe",
+    "codex-resources/codex-command-runner.exe",
+    "codex-resources/codex-windows-sandbox-setup.exe",
+];
 const PACKAGE_FILES: [&str; 3] = ["bin/codex", "bin/codex-code-mode-host", "codex-path/rg"];
 const MANIFEST_LIMIT: u64 = 8192;
 
 /// The Codex package target for this machine.
 pub fn codex_target() -> anyhow::Result<&'static str> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("windows", "aarch64") => Ok("aarch64-pc-windows-msvc"),
+        ("windows", "x86_64") => Ok("x86_64-pc-windows-msvc"),
         ("macos", "aarch64") => Ok("aarch64-apple-darwin"),
         ("macos", "x86_64") => Ok("x86_64-apple-darwin"),
         ("linux", "aarch64") => Ok("aarch64-unknown-linux-musl"),
@@ -388,13 +398,18 @@ fn check_package(runtime: &Path, version: &str, target: &str) -> anyhow::Result<
             .and_then(|manifest| manifest.get(name))
             .and_then(serde_json::Value::as_str)
     };
+    let files: &[&str] = if target.ends_with("-pc-windows-msvc") {
+        &WINDOWS_FILES
+    } else {
+        &PACKAGE_FILES
+    };
     if field("version") != Some(version)
         || field("target") != Some(target)
-        || field("entrypoint") != Some("bin/codex")
+        || field("entrypoint") != Some(files[0])
     {
         anyhow::bail!("The downloaded Codex package does not match the expected release.");
     }
-    let complete = PACKAGE_FILES.iter().all(|file| {
+    let complete = files.iter().all(|file| {
         let path = runtime.join(file);
         is_executable(&path) && std::fs::metadata(&path).is_ok_and(|metadata| metadata.len() > 0)
     });

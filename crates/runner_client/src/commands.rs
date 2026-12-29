@@ -172,6 +172,26 @@ command_only_route!(DismissQuestion, question_id: QuestionId, POST, |id| {
 command_only_route!(ResumeQuestion, question_id: QuestionId, POST, |id| {
     format!("/questions/{}/resume", id.0)
 });
+#[derive(Serialize)]
+pub struct ProviderKey {
+    #[serde(skip)]
+    pub provider: Provider,
+    #[serde(flatten)]
+    pub body: protocol::ProviderApiKey,
+}
+
+impl Command for ProviderKey {
+    type Response = IgnoredAny;
+    const METHOD: Method = Method::POST;
+    fn path(&self) -> String {
+        format!("/providers/{}/api-key", self.provider.as_str())
+    }
+}
+
+command_only_route!(SignOut, provider: Provider, POST, |provider| format!(
+    "/providers/{}/sign-out",
+    provider.as_str()
+));
 command_only_route!(StartSignIn, provider: Provider, POST, |provider| format!(
     "/providers/{}/sign-in",
     provider.as_str()

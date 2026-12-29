@@ -69,6 +69,14 @@ pub fn wrap(
     sandbox::native().wrap(program, args, &git::resolved(cwd), &policy(provider)?)
 }
 
+pub async fn claude_env() -> Vec<(OsString, OsString)> {
+    let mut vars = env(Provider::Claude);
+    if let Some(key) = providers::claude::api_key(git::runner_home().join("providers")).await {
+        vars.push(("ANTHROPIC_API_KEY".into(), key.into()));
+    }
+    vars
+}
+
 /// Runs `command` (program first) in the provider sandbox.
 pub async fn run<S: Into<OsString>>(
     provider: Provider,
@@ -84,7 +92,13 @@ pub async fn run<S: Into<OsString>>(
         Process::new(std::iter::once(wrapped.program.into_os_string()).chain(wrapped.args))
             .path(cwd)
             .timeout(timeout_seconds.seconds());
-    for (name, value) in env(provider) {
+    let vars =
+        if provider == Provider::Claude && args.iter().any(|arg| arg == "--print" || arg == "-p") {
+            claude_env().await
+        } else {
+            env(provider)
+        };
+    for (name, value) in vars {
         process = process.env(name, value);
     }
     for name in wrapped.env_remove {

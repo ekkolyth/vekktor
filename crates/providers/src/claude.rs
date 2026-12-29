@@ -45,6 +45,32 @@ const STDERR_LINES: usize = 20;
 const STDERR_LINE_CHARS: usize = 16 * 1024;
 const STDERR_TAIL_CHARS: usize = 2_000;
 
+fn key_entry(root: &std::path::Path) -> keyring::Result<keyring::Entry> {
+    keyring::Entry::new("Vekktor Claude API key", &root.to_string_lossy())
+}
+
+pub async fn api_key(root: PathBuf) -> Option<String> {
+    tokio::task::spawn_blocking(move || key_entry(&root)?.get_password())
+        .await
+        .ok()?
+        .ok()
+}
+
+pub async fn change_key(root: PathBuf, key: Option<String>) -> anyhow::Result<()> {
+    tokio::task::spawn_blocking(move || {
+        let entry = key_entry(&root)?;
+        match key {
+            Some(value) => entry.set_password(&value),
+            None => match entry.delete_credential() {
+                Err(keyring::Error::NoEntry) => Ok(()),
+                other => other,
+            },
+        }
+    })
+    .await??;
+    Ok(())
+}
+
 pub struct ClaudeProvider {
     pub bin: PathBuf,
     /// how long the CLI may stay silent during a turn
@@ -287,6 +313,9 @@ impl ClaudeSession {
             .env
             .push(("VKTR_MCP_BEARER".into(), config.mcp.bearer.into()));
         if let Some(home) = home {
+            if let Some(key) = api_key(home.clone()).await {
+                options.env.push(("ANTHROPIC_API_KEY".into(), key.into()));
+            }
             options
                 .env
                 .extend(crate::home_env(protocol::Provider::Claude, &home));

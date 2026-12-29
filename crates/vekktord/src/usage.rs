@@ -377,7 +377,7 @@ pub(crate) async fn claude_probe(models: bool) -> Option<Value> {
         mcp_config: None,
         hooks: Vec::new(),
         can_use_tool: None,
-        env: provider_sandbox::env(protocol::Provider::Claude),
+        env: provider_sandbox::claude_env().await,
         wrap: Some(Box::new(move |program, args| {
             let wrapped =
                 provider_sandbox::wrap(protocol::Provider::Claude, &program, &args, &wrap_cwd)?;

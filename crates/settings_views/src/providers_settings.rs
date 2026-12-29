@@ -26,7 +26,8 @@ use protocol::{
     ProviderUsage,
 };
 use runner_client::commands::{
-    CancelProviderTask, RefreshUsage, RespondProviderTaskCmd, StartSignIn, StartUpdate,
+    CancelProviderTask, ProviderKey, RefreshUsage, RespondProviderTaskCmd, SignOut, StartSignIn,
+    StartUpdate,
 };
 use runner_client::{Runner, send};
 
@@ -52,6 +53,7 @@ struct ProvidersSettings {
     /// usage row means the read landed.
     checking: HashMap<Provider, Option<ProviderUsage>>,
     /// The paste field of each waiting sign-in, dropped when the task stops waiting.
+    key_inputs: HashMap<Provider, Entity<InputState>>,
     responses: HashMap<ProviderTaskId, Response>,
     /// Sign-ins whose response is in flight; a second submit would be refused as gone.
     responding: HashSet<ProviderTaskId>,
@@ -121,6 +123,7 @@ impl ProvidersSettings {
         ProvidersSettings {
             runner,
             checking,
+            key_inputs: HashMap::new(),
             responses: HashMap::new(),
             responding: HashSet::new(),
             _usage_wait: Some(usage_wait),
@@ -221,13 +224,17 @@ impl ProvidersSettings {
             Some(_) => "Signed out".to_string(),
         };
         let signed_in = status.as_ref().is_some_and(|status| status.signed_in);
-        let can_update = status.as_ref().is_some_and(can_update);
+        let missing = status.as_ref().is_some_and(|s| s.version.is_none());
+        let can_update = missing || status.as_ref().is_some_and(can_update);
+        if signed_in || missing {
+            self.key_inputs.remove(&provider);
+        }
         let busy = open_task.is_some();
 
         let runner = self.runner.clone();
         let buttons = h_flex()
             .gap_2()
-            .when(status.is_some() && !signed_in, |row| {
+            .when(status.is_some() && !missing && !signed_in, |row| {
                 let runner = runner.clone();
                 row.child(
                     Button::new(SharedString::from(format!("provider-sign-in-{slug}")))
@@ -239,12 +246,44 @@ impl ProvidersSettings {
                         }),
                 )
             })
+            .when(signed_in, |row| {
+                let runner = runner.clone();
+                row.child(
+                    Button::new(SharedString::from(format!("provider-sign-out-{slug}")))
+                        .small()
+                        .label("Sign out")
+                        .disabled(busy)
+                        .on_click(move |_, window, cx| {
+                            send(&runner, SignOut::new(provider), window, cx)
+                        }),
+                )
+            })
+            .when(status.is_some() && !signed_in && !missing && !busy, |row| {
+                row.child(
+                    Button::new(SharedString::from(format!("provider-key-{slug}")))
+                        .small()
+                        .label("API key")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if this.key_inputs.remove(&provider).is_none() {
+                                this.key_inputs.insert(
+                                    provider,
+                                    cx.new(|cx| {
+                                        InputState::new(window, cx)
+                                            .masked(true)
+                                            .placeholder("Paste API key")
+                                    }),
+                                );
+                            }
+                            cx.notify();
+                        })),
+                )
+            })
             .when(can_update, |row| {
                 let runner = runner.clone();
                 row.child(
                     Button::new(SharedString::from(format!("provider-update-{slug}")))
                         .small()
-                        .label("Update")
+                        .label(if missing { "Install" } else { "Update" })
                         .disabled(busy)
                         .on_click(move |_, window, cx| {
                             send(&runner, StartUpdate::new(provider), window, cx)
@@ -255,7 +294,14 @@ impl ProvidersSettings {
         v_flex()
             .gap_2()
             .child(Label::new(name).font_medium())
-            .child(Label::new(sign_in))
+            .child(Label::new(if missing {
+                "Not installed".to_string()
+            } else {
+                sign_in
+            }))
+            .when_some(status.as_ref().and_then(minimum_warning), |column, text| {
+                column.child(Label::new(text).text_color(muted))
+            })
             .when_some(status.as_ref().and_then(versions), |column, versions| {
                 column.child(Label::new(versions).text_color(muted))
             })
@@ -269,6 +315,42 @@ impl ProvidersSettings {
                 column.child(self.render_usage(provider, usage, cx))
             })
             .child(buttons)
+            .when_some(
+                self.key_inputs.get(&provider).cloned().filter(|_| !busy),
+                |column, input| {
+                    column
+                        .child(
+                            Input::new(&input)
+                                .id(SharedString::from(format!("provider-key-input-{slug}"))),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("provider-save-key-{slug}")))
+                                .small()
+                                .label("Save key")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    let api_key = input.read(cx).value().trim().to_string();
+                                    if api_key.is_empty() {
+                                        return;
+                                    }
+                                    input.update(cx, |state, cx| state.set_value("", window, cx));
+                                    this.key_inputs.remove(&provider);
+                                    send(
+                                        &this.runner,
+                                        ProviderKey {
+                                            provider,
+                                            body: protocol::ProviderApiKey {
+                                                command_id: protocol::CommandId::new(),
+                                                api_key,
+                                            },
+                                        },
+                                        window,
+                                        cx,
+                                    );
+                                    cx.notify();
+                                })),
+                        )
+                },
+            )
             .when_some(open_task.cloned(), |column, task| {
                 column.child(self.render_open_task(&task, window, cx))
             })
@@ -471,14 +553,24 @@ fn advisory(status: &ProviderStatus) -> Option<String> {
     })
 }
 
+fn minimum_warning(status: &ProviderStatus) -> Option<String> {
+    let min = match status.provider {
+        Provider::Claude => "2.1.332",
+        Provider::Codex => status.pinned_version.as_deref().unwrap_or("0.172.0"),
+    };
+    (compare_versions(status.version.as_deref()?, min) == Ordering::Less)
+        .then(|| format!("Minimum tested version {min}. Some features may be unavailable."))
+}
+
 fn can_update(status: &ProviderStatus) -> bool {
     let Some(version) = &status.version else {
         return false;
     };
-    [&status.latest_version, &status.pinned_version]
-        .into_iter()
-        .flatten()
-        .any(|target| compare_versions(target, version) == Ordering::Greater)
+    minimum_warning(status).is_some()
+        || [&status.latest_version, &status.pinned_version]
+            .into_iter()
+            .flatten()
+            .any(|target| compare_versions(target, version) == Ordering::Greater)
 }
 
 /// Dotted versions with numeric parts compared as numbers, as EkkoOS's numeric collator does.
@@ -581,6 +673,7 @@ mod tests {
         let daemon = FakeDaemon::paired_with(snapshot);
         for key in [
             "POST /api/providers/claude/usage",
+            "POST /api/providers/claude/sign-out",
             "POST /api/providers/claude/update",
             "POST /api/providers/codex/update",
             "POST /api/providers/codex/sign-in",
@@ -715,6 +808,28 @@ mod tests {
             let body = sent(&fixture, key).unwrap_or_else(|| panic!("{key} sent"));
             let _: protocol::CommandOnly = serde_json::from_slice(&body).unwrap();
         }
+    }
+
+    #[gpui_kit::test]
+    fn install_and_sign_out(cx: &mut TestAppContext) {
+        let mut snapshot = snapshot("0.100.0");
+        snapshot["providers"][1]["version"] = json!(null);
+        let fixture = open_with(cx, snapshot);
+        let text = shown(&fixture, cx);
+        assert!(
+            text.iter()
+                .any(|t| t.starts_with("Minimum tested version 2.1.332"))
+        );
+        assert!(text.iter().any(|t| t == "Not installed"));
+        cx.update_window(fixture.window, |_, window, cx| {
+            assert!(window.try_find("provider-key-codex").is_none());
+            window.click("provider-update-codex", cx);
+            window.click("provider-sign-out-claude", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(sent(&fixture, "POST /api/providers/codex/update").is_some());
+        assert!(sent(&fixture, "POST /api/providers/claude/sign-out").is_some());
     }
 
     #[gpui_kit::test]

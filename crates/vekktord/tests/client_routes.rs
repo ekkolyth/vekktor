@@ -89,6 +89,11 @@ async fn every_client_command_reaches_its_own_daemon_route(app: Application) {
         route(ResumeQuestion::new(question)),
         route(AnswerSecretCmd::new(secret, Default::default())),
         route(DeclineSecret::new(secret)),
+        route(SignOut::new(provider)),
+        route(ProviderKey {
+            provider,
+            body: serde_json::from_value(support::sample("provider-api-key.json")).unwrap(),
+        }),
         route(StartSignIn::new(provider)),
         route(StartUpdate::new(provider)),
         route(RefreshUsage::new(provider)),

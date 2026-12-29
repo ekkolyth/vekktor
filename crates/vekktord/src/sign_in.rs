@@ -496,6 +496,59 @@ fn percent_decode(text: &str) -> String {
     String::from_utf8_lossy(&decoded).into_owned()
 }
 
+pub async fn change_login(provider: protocol::Provider, key: Option<String>) -> anyhow::Result<()> {
+    let home = crate::git::runner_home();
+    match provider {
+        protocol::Provider::Claude => {
+            let root = home.join("providers");
+            if let Some(key) = key {
+                return providers::claude::change_key(root, Some(key)).await;
+            }
+            if providers::claude::api_key(root.clone()).await.is_some() {
+                return providers::claude::change_key(root, None).await;
+            }
+            let result = provider_sandbox::run(
+                provider,
+                ["claude", "auth", "logout"],
+                &crate::home::user_home(),
+                10,
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("Could not run Claude logout"))?;
+            anyhow::ensure!(result.successful(), "Claude logout failed");
+        }
+        protocol::Provider::Codex => {
+            let binary = crate::codex_install::executable(&home)
+                .ok_or_else(|| anyhow::anyhow!("Missing managed Codex"))?;
+            let client = usage::spawn_codex(&binary)?;
+            let result = laravel::task::timeout(15.seconds(), async {
+                usage::initialize_codex(&client).await?;
+                if let Some(api_key) = key {
+                    let response = client
+                        .request::<_, LoginAccountResponse>(
+                            "account/login/start",
+                            LoginAccountParams::ApiKey { api_key },
+                        )
+                        .await?;
+                    anyhow::ensure!(
+                        matches!(response, LoginAccountResponse::ApiKey),
+                        "Unexpected login response"
+                    );
+                } else {
+                    client
+                        .request::<_, serde_json::Value>("account/logout", serde_json::json!({}))
+                        .await?;
+                }
+                anyhow::Ok(())
+            })
+            .await;
+            client.shutdown().await;
+            result.map_err(|_| anyhow::anyhow!("Codex login timed out"))??;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
