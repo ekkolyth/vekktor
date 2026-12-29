@@ -175,3 +175,24 @@ fn claude_installs_through_the_install_script() {
         Some(home.path().join(".local/bin/claude").as_path())
     );
 }
+
+#[test]
+fn installer_cannot_write_outside_the_install_directory() {
+    let home = tempfile::tempdir().unwrap();
+    let fixtures = tempfile::tempdir().unwrap();
+    let script = fixtures.path().join("install.sh");
+    std::fs::write(
+        &script,
+        r#"#!/bin/bash
+touch "$HOME/escaped" 2>/dev/null || true
+mkdir -p "$HOME/.local/bin"
+printf '#!/bin/sh\necho "2.1.40 (Claude Code)"\n' > "$HOME/.local/bin/claude"
+chmod 755 "$HOME/.local/bin/claude"
+"#,
+    )
+    .unwrap();
+    let result =
+        vktr::provider::install_claude(&format!("file://{}", script.display()), home.path());
+    assert!(!home.path().join("escaped").exists());
+    assert_eq!(result.unwrap().version.as_deref(), Some("2.1.40"));
+}

@@ -10647,6 +10647,7 @@ dependencies = [
  "platform",
  "protocol",
  "rand 0.9.5",
+ "sandbox",
  "serde",
  "serde_json",
  "sha2 0.11.3",
