@@ -118,9 +118,9 @@ pub async fn delete_codex_session(session_id: &str) -> anyhow::Result<()> {
     if !is_provider_session_id(session_id) {
         bail!("Invalid Codex session ID.");
     }
-    let client = crate::usage::spawn_codex(&crate::providers_runtime::codex_binary(
-        &crate::git::runner_home(),
-    ))?;
+    let binary = crate::codex_install::executable(&crate::git::runner_home())
+        .context("Managed Codex is not installed.")?;
+    let client = crate::usage::spawn_codex(&binary)?;
     let confirmed = laravel::task::timeout(
         CODEX_DELETE_TIMEOUT_SECONDS.seconds(),
         confirm_codex_delete(&client, session_id),

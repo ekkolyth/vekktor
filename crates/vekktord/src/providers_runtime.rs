@@ -38,16 +38,10 @@ impl ProviderFactory {
     }
 }
 
-/// The managed Codex under `home`, else `codex` from `PATH`. Read on every send, so an install
-/// that lands mid-session is picked up.
-pub fn codex_binary(home: &std::path::Path) -> PathBuf {
-    crate::codex_install::executable(home).unwrap_or_else(|| "codex".into())
-}
-
 pub fn codex_provider(home: PathBuf) -> Arc<dyn Provider> {
     let mut provider = providers::codex::CodexProvider::new(Arc::new({
         let home = home.clone();
-        move || Some(codex_binary(&home))
+        move || crate::codex_install::executable(&home)
     }));
     provider.home = Some(home.join("providers"));
     Arc::new(provider)

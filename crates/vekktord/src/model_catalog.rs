@@ -5,7 +5,7 @@ use protocol::{AvailableModel, ModelOptions, Provider};
 use serde_json::Value;
 
 async fn codex_models() -> Option<Vec<Value>> {
-    let binary = crate::providers_runtime::codex_binary(crate::git::runner_home().as_path());
+    let binary = crate::codex_install::executable(&crate::git::runner_home())?;
     let client = usage::spawn_codex(&binary).ok()?;
     let result = laravel::task::timeout(8.seconds(), async {
         usage::initialize_codex(&client).await.ok()?;

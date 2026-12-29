@@ -53,7 +53,7 @@ async fn provider_calls_cannot_read_the_runner_home(_app: Application) -> larave
     std::fs::write(&secret, SECRET)?;
     // the sandbox gives its process a private /tmp, so only an unsandboxed copy lands here
     let codex_copy = support::outside_marker("codex-delete");
-    put_on_path(&[
+    let bin = put_on_path(&[
         (
             "claude",
             format!(
@@ -78,6 +78,30 @@ async fn provider_calls_cannot_read_the_runner_home(_app: Application) -> larave
     ]);
 
     let title = app::titles::suggest("fix the flaky ci job").await;
+    let missing =
+        app::session_cleanup::delete_codex_session("01a2297f-c42b-70d3-8d30-3c2036f75ecb")
+            .await
+            .unwrap_err();
+    assert!(missing.to_string().contains("not installed"), "{missing}");
+    let layout = protocol::cli::CodexLayout::new(&home);
+    let version = codex_app_server::CODEX_VERSION;
+    let managed = layout.binary(version);
+    std::fs::create_dir_all(managed.parent().unwrap())?;
+    std::fs::copy(bin.join("codex"), managed)?;
+    let mut complete: protocol::cli::CodexInstallComplete = serde_json::from_str(include_str!(
+        "../../protocol/testdata/contracts/cli-codex-install-complete.json"
+    ))?;
+    complete.version = version.to_owned();
+    std::fs::write(
+        layout.complete_file(version),
+        serde_json::to_vec(&complete)?,
+    )?;
+    std::fs::write(
+        layout.active_file(),
+        serde_json::to_vec(&protocol::cli::CodexActive {
+            version: version.to_owned(),
+        })?,
+    )?;
     let deleted =
         app::session_cleanup::delete_codex_session("3f2b9c4e-1a7d-4c2e-9b8f-6d5e4c3b2a10").await;
 
