@@ -509,6 +509,8 @@ async fn session_config(
     ]
     .join("\n\n");
     Ok(SessionConfig {
+        thread_id: ThreadId(thread.id),
+        permission_revision: thread.permission_revision,
         model_options: turn.model_options.0.clone(),
         interaction_mode: thread.interaction_mode.0,
         permission_mode: thread.permission_mode.0,

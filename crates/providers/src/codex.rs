@@ -76,7 +76,7 @@ impl Provider for CodexProvider {
             stall: self.stall,
             skills_root,
             carry: Arc::new(Mutex::new(Carry {
-                grants: Vec::new(),
+                grants: Grants::open(config.thread_id, config.permission_revision),
                 thread_id: config.resume.clone(),
                 usage_resets_at: None,
             })),
@@ -87,9 +87,50 @@ impl Provider for CodexProvider {
     }
 }
 
+// Idle sessions can retire without revoking the user's explicit thread grants.
+#[derive(Clone, Copy)]
+struct Grants {
+    thread: protocol::ThreadId,
+    revision: i64,
+}
+type Permissions = std::collections::HashMap<protocol::ThreadId, (i64, Vec<Value>)>;
+static GRANTS: std::sync::LazyLock<Mutex<Permissions>> = std::sync::LazyLock::new(Mutex::default);
+
+impl Grants {
+    fn open(thread: protocol::ThreadId, revision: i64) -> Self {
+        let mut grants = GRANTS.lock().expect("grant lock");
+        if grants.get(&thread).is_some_and(|(r, _)| *r != revision) {
+            grants.remove(&thread);
+        }
+        Self { thread, revision }
+    }
+    fn contains(self, key: &Value) -> bool {
+        GRANTS
+            .lock()
+            .expect("grant lock")
+            .get(&self.thread)
+            .is_some_and(|(r, keys)| *r == self.revision && keys.contains(key))
+    }
+    fn push(self, key: Value) {
+        let mut grants = GRANTS.lock().expect("grant lock");
+        let (revision, keys) = grants
+            .entry(self.thread)
+            .or_insert_with(|| (self.revision, vec![]));
+        if *revision <= self.revision {
+            if *revision != self.revision {
+                keys.clear();
+                *revision = self.revision;
+            }
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+    }
+}
+
 /// What a session keeps between sends: every send starts a new `codex app-server` process.
 struct Carry {
-    grants: Vec<Value>,
+    grants: Grants,
     thread_id: Option<String>,
     usage_resets_at: Option<protocol::Timestamp>,
 }
@@ -677,6 +718,32 @@ mod approval_tests {
     use super::*;
     use protocol::ApprovalDecision as D;
     use serde_json::json;
+
+    #[test]
+    fn command_grants_survive_reopen_but_not_mode_changes() {
+        let thread = protocol::ThreadId::new();
+        let request = ServerRequest {
+            id: json!(7),
+            method: "item/commandExecution/requestApproval".into(),
+            params: json!({"kind":"command","itemId":"item","startedAtMs":10,"threadId":"child","turnId":"turn","command":"pwd","cwd":"/workspace","proposedExecpolicyAmendment":["pwd"]}),
+        };
+        let approval = approval_request(&request, Some("root")).unwrap();
+        let key = grant_key(&request.params, &approval).unwrap();
+        let grants = Grants::open(thread, 0);
+        grants.push(key.clone());
+        let reopened = Grants::open(thread, 0);
+        let mut params = request.params.clone();
+        params["turnId"] = json!("next");
+        assert!(reopened.contains(&grant_key(&params, &approval).unwrap()));
+        for field in ["command", "cwd", "threadId"] {
+            let mut changed = params.clone();
+            changed[field] = json!("other");
+            assert!(!reopened.contains(&grant_key(&changed, &approval).unwrap()));
+        }
+        assert!(!Grants::open(protocol::ThreadId::new(), 0).contains(&key));
+        assert!(!Grants::open(thread, 2).contains(&key));
+        assert!(!grants.contains(&key));
+    }
 
     #[test]
     fn human_approval_never_offers_reuse() {

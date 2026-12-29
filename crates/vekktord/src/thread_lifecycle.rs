@@ -48,7 +48,12 @@ pub async fn update(thread_id: ThreadId, input: UpdateThread) -> laravel::Result
                 save(&thread).await?;
             }
             ThreadAction::SetPermissionMode(mode) => {
+                if thread.permission_mode.0 == mode {
+                    return Ok(());
+                }
+                let revision = thread.permission_revision + 1;
                 update!(thread {
+                    permission_revision: revision,
                     permission_mode: laravel::db::Json(mode)
                 })
                 .await?;

@@ -79,7 +79,22 @@ impl Provider for ClaudeProvider {
             .or_else(platform::user_home)
             .map(|home| home.join(CLAUDE_ROOT));
         async move {
-            let session = ClaudeSession::open(bin, stall, skills_root, config).await?;
+            let mut session =
+                ClaudeSession::open(bin.clone(), stall, skills_root.clone(), config.clone())
+                    .await?;
+            if session.query.is_none()
+                && config.permission_mode == protocol::PermissionMode::FullAccess
+                && config.interaction_mode != protocol::InteractionMode::Plan
+                && bypass_refused(&stderr_tail_or(&session.stderr, ""))
+            {
+                Box::new(session).close().await;
+                tracing::warn!(
+                    "Claude refused full access at startup, retrying with supervised permissions"
+                );
+                let mut supervised = config;
+                supervised.permission_mode = protocol::PermissionMode::Supervised;
+                session = ClaudeSession::open(bin, stall, skills_root, supervised).await?;
+            }
             Ok(Box::new(session) as Box<dyn Session>)
         }
         .boxed()
@@ -721,6 +736,14 @@ fn is_end(event: &ProviderEvent) -> bool {
         event,
         ProviderEvent::Completed | ProviderEvent::Interrupted | ProviderEvent::Failed(_)
     )
+}
+
+fn bypass_refused(message: &str) -> bool {
+    let text = message.to_ascii_lowercase();
+    (text.contains("bypasspermissions") || text.contains("--dangerously-skip-permissions"))
+        && ["disabled", "not allowed", "cannot be used", "not permitted"]
+            .iter()
+            .any(|phrase| text.contains(phrase))
 }
 
 fn stderr_tail_or(stderr: &StderrTail, fallback: &str) -> String {

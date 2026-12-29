@@ -37,6 +37,8 @@ const DIR: &str = concat!(
 
 fn config(prefix: Vec<OsString>) -> SessionConfig {
     SessionConfig {
+        thread_id: "01JF0000000000000000000003".parse().unwrap(),
+        permission_revision: 0,
         model_options: Default::default(),
         interaction_mode: Default::default(),
         permission_mode: Default::default(),
@@ -740,5 +742,28 @@ async fn tools_are_denied_without_an_approval_handler() {
             serde_json::json!({"behavior": "deny", "message":"Questions are not available."}),
             serde_json::json!({"behavior": "deny", "message":"Questions are not available."}),
         ]
+    );
+}
+
+#[tokio::test]
+async fn a_policy_refusal_retries_supervised_before_sending_the_prompt() {
+    let report = tempfile::NamedTempFile::new().unwrap();
+    let options = config(files(
+        &format!("{DIR}/turn.jsonl"),
+        &format!("{DIR}/interrupt.jsonl"),
+        report.path(),
+        &["--reject-bypass"],
+    ));
+    let mut session = provider(Duration::from_secs(30))
+        .open(options)
+        .await
+        .unwrap();
+    let events: Vec<_> = session.send(prompt("go")).await.unwrap().collect().await;
+    assert_eq!(events.last(), Some(&ProviderEvent::Completed));
+    session.close().await;
+    assert!(
+        std::fs::read_to_string(report.path())
+            .unwrap()
+            .contains("--permission-mode=default")
     );
 }

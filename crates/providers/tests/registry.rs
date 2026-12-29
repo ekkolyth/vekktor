@@ -22,6 +22,8 @@ impl sandbox::Sandbox for Open {
 }
 fn config(model: &str) -> SessionConfig {
     SessionConfig {
+        thread_id: "01JF0000000000000000000003".parse().unwrap(),
+        permission_revision: 0,
         model_options: Default::default(),
         interaction_mode: Default::default(),
         permission_mode: Default::default(),

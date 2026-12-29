@@ -1291,3 +1291,18 @@ async fn recovery_cancels_approvals_but_waits_for_the_answer(
     assert_eq!(QueuedMessage::query().count().await?, 1);
     Ok(())
 }
+
+#[laravel::test(app = support::in_temp_home)]
+async fn changing_mode_back_still_revokes_the_old_session(app: Application) -> laravel::Result<()> {
+    let _queue = queue::fake();
+    let token = support::token().await;
+    let id = chat(&app, &token).await;
+    use protocol::PermissionMode::{FullAccess, Supervised};
+    for mode in [Supervised, Supervised, FullAccess] {
+        act(&app, &token, id, ThreadAction::SetPermissionMode(mode))
+            .await
+            .assert_no_content();
+    }
+    assert_eq!(Thread::find_or_fail(id.0).await?.permission_revision, 2);
+    Ok(())
+}

@@ -22,6 +22,8 @@ pub use registry::{SessionKey, SessionLease, SessionRegistry};
 pub struct SessionConfig {
     pub model_options: protocol::ModelOptions,
     pub interaction_mode: protocol::InteractionMode,
+    pub thread_id: protocol::ThreadId,
+    pub permission_revision: i64,
     pub permission_mode: protocol::PermissionMode,
     pub cwd: PathBuf,
     pub sandbox: Arc<dyn sandbox::Sandbox>,

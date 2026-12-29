@@ -15,6 +15,8 @@ pub struct Thread {
     pub title: String,
     pub provider: Provider,
     #[default]
+    pub permission_revision: i64,
+    #[default]
     pub permission_mode: laravel::db::Json<protocol::PermissionMode>,
     #[default]
     pub model_options: laravel::db::Json<protocol::ModelOptions>,

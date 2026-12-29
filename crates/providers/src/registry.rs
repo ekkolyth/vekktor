@@ -14,6 +14,8 @@ use tokio::task::AbortHandle;
 pub struct SessionKey {
     pub model_options: protocol::ModelOptions,
     pub interaction_mode: protocol::InteractionMode,
+    pub thread_id: protocol::ThreadId,
+    pub permission_revision: i64,
     pub permission_mode: protocol::PermissionMode,
     pub cwd: PathBuf,
     pub model: String,
@@ -26,6 +28,8 @@ impl SessionKey {
         Self {
             model_options: config.model_options.clone(),
             interaction_mode: config.interaction_mode,
+            thread_id: config.thread_id,
+            permission_revision: config.permission_revision,
             permission_mode: config.permission_mode,
             cwd: config.cwd.clone(),
             model: config.model.clone(),
@@ -230,6 +234,8 @@ mod tests {
 
     fn config() -> SessionConfig {
         SessionConfig {
+            thread_id: "01JF0000000000000000000003".parse().unwrap(),
+            permission_revision: 0,
             model_options: Default::default(),
             interaction_mode: Default::default(),
             permission_mode: Default::default(),

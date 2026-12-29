@@ -55,6 +55,8 @@ async fn temp_repo() -> (tempfile::TempDir, PathBuf) {
 
 fn config(cwd: PathBuf, model: &str, mcp_url: String) -> SessionConfig {
     SessionConfig {
+        thread_id: "01JF0000000000000000000003".parse().unwrap(),
+        permission_revision: 0,
         model_options: Default::default(),
         interaction_mode: Default::default(),
         permission_mode: Default::default(),
