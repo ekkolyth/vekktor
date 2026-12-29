@@ -25,7 +25,8 @@ use crate::provider_tasks;
 use crate::usage;
 
 pub const CLAUDE_SIGN_IN_FAILED: &str = "Claude sign-in didn't finish. Start again.";
-pub const CODEX_SIGN_IN_FAILED: &str = "Sign in to Codex in Code, then try again.";
+pub const CODEX_SIGN_IN_FAILED: &str =
+    "Codex sign-in failed. Check the managed installation and try again.";
 const CODEX_LINK_ERROR: &str = "That isn't the link from this sign-in. Start again.";
 
 const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(15 * 60);
@@ -37,23 +38,28 @@ const OUTPUT_KEEP_BYTES: usize = 64 * 1024;
 const MAX_CODE_LENGTH: usize = 2_048;
 const AUTH_LINK: &str = "https://claude.ai/oauth/authorize?";
 
-/// Drives a sandboxed `claude auth login --claudeai` in a pseudo-terminal: posts its authorize
-/// link, then types the code the user pastes.
+/// Unix uses a pseudo-terminal. Windows sends the pasted code over the native CLI pipe.
 pub async fn claude(task_id: Ulid, bin: &Path) -> laravel::Result<()> {
     let home = crate::home::user_home();
-    let arguments: Vec<OsString> = script_arguments(bin).into_iter().map(Into::into).collect();
-    let wrapped = match provider_sandbox::wrap(
-        protocol::Provider::Claude,
-        Path::new("script"),
-        &arguments,
-        &home,
-    ) {
-        Ok(wrapped) => wrapped,
-        Err(error) => {
-            tracing::warn!(error = %error, "failed to sandbox claude sign-in");
-            return fail(task_id, CLAUDE_SIGN_IN_FAILED).await;
-        }
+    let (program, arguments) = if cfg!(windows) {
+        (
+            bin,
+            vec![OsString::from("auth"), "login".into(), "--claudeai".into()],
+        )
+    } else {
+        (
+            Path::new("script"),
+            script_arguments(bin).into_iter().map(Into::into).collect(),
+        )
     };
+    let wrapped =
+        match provider_sandbox::wrap(protocol::Provider::Claude, program, &arguments, &home) {
+            Ok(wrapped) => wrapped,
+            Err(error) => {
+                tracing::warn!(error = %error, "failed to sandbox claude sign-in");
+                return fail(task_id, CLAUDE_SIGN_IN_FAILED).await;
+            }
+        };
     let outcome = claude_flow(task_id, &wrapped, &home).await;
     if let Some(dir) = wrapped.temp_dir {
         tokio::fs::remove_dir_all(dir).await.ok();
@@ -143,9 +149,10 @@ async fn claude_flow(
             }
         }
     };
+    let enter = if cfg!(windows) { "\r\n" } else { "\r" };
     let typed = match stdin.as_mut() {
         Some(stdin) if !exited && is_valid_code(&code) => stdin
-            .write_all(format!("{code}\r").as_bytes())
+            .write_all(format!("{code}{enter}").as_bytes())
             .await
             .and(stdin.flush().await)
             .is_ok(),
