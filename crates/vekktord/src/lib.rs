@@ -3,6 +3,7 @@ pub mod approvals;
 mod archive;
 pub mod attachments;
 pub mod auth;
+mod canvas;
 pub mod changes;
 pub mod checklist;
 pub mod checkpoints;

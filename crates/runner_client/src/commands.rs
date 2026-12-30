@@ -128,6 +128,7 @@ macro_rules! command_only_route {
     };
 }
 
+command_only_route!(StopCanvas,thread_id:ThreadId,POST,|id|format!("/threads/{}/canvas/stop",id.0));
 command_only_route!(Interrupt, thread_id: ThreadId, POST, |id| format!(
     "/threads/{}/interrupt",
     id.0

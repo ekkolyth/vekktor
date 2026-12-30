@@ -15,7 +15,10 @@ pub fn routes(route: &mut Router) {
     // by the handler
     route.any("/mcp", mcp::handle);
     route.any("/mcp/up/{name}", crate::mcp_servers::gateway);
+    route.get("/canvas/{thread}/{key}", crate::canvas::open);
+    route.post("/canvas/{thread}/{key}", crate::canvas::reply);
     guarded(route, |route| {
+        route.post("/threads/{thread}/canvas/stop", crate::canvas::stop);
         route.get("/mcp-servers", crate::mcp_servers::index);
         route.post("/mcp-servers", crate::mcp_servers::change);
         route.post("/mcp-servers/{name}/login", crate::mcp_servers::login);

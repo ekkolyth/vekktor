@@ -65,6 +65,30 @@ impl Default for SecretTools {
 #[tool_router]
 impl SecretTools {
     #[tool(
+        name = "publish_canvas",
+        description = "Show a self-contained HTML screen up to 8 MiB. Scripts and remote resources are blocked. For choices set waiting and add data-choice attributes."
+    )]
+    async fn publish_canvas(
+        &self,
+        Parameters(screen): Parameters<crate::canvas::Screen>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<CallToolResult, rmcp::ErrorData> {
+        let caller = parts
+            .extensions
+            .get::<McpCaller>()
+            .cloned()
+            .ok_or_else(|| rmcp::ErrorData::invalid_request("missing caller", None))?;
+        caller
+            .context
+            .scope(crate::canvas::publish(caller.thread_id, screen))
+            .await
+            .map_err(|_| rmcp::ErrorData::invalid_request("Cannot publish this screen", None))?;
+        Ok(CallToolResult::success(vec![ContentBlock::text(
+            "Canvas published.",
+        )]))
+    }
+
+    #[tool(
         name = "request_secret",
         description = "Ask the user for a credential (token, key, password) in a private card in this thread. Never ask for one in chat. Returns at once with status pending: end your turn and wait. A follow-up message gives a reference per field; call secret_file to get a file; read the value from that file inside the command that needs it, and never print it."
     )]

@@ -657,7 +657,7 @@ fn git_read_only(dirs: &GitDirs) -> Vec<PathBuf> {
 
 pub fn thread_instructions(thread_id: Ulid) -> String {
     format!(
-        "This thread's id is {thread_id}. To get a credential from the user, call the vekktor request_secret tool; never ask for one in chat."
+        "This thread's id is {thread_id}. To get a credential from the user, call the vekktor request_secret tool; never ask for one in chat. Use the vekktor publish_canvas tool for self-contained HTML screens. Set waiting for a decision, put data-choice on each option and use a data-multiselect container for multiple choices. The viewer handles clicks and Submit. End your turn after publishing a decision."
     )
 }
 
@@ -700,6 +700,7 @@ pub async fn fail(turn_id: TurnId, message: &str) -> laravel::Result<()> {
 /// groups), provider sign-ins and updates (re-dispatching the turns an update held), and the
 /// checklist writers. Only safe while no worker runs. Returns how many turns it failed.
 pub async fn recover() -> laravel::Result<usize> {
+    crate::canvas::expire(true).await?;
     use crate::models::{Task, TaskStatus};
     for mut task in Task::query()
         .filter(Task::background.eq(true) & Task::status.eq(TaskStatus::Running))

@@ -42,6 +42,34 @@ pub(crate) fn render(
         .items_center()
         .flex_wrap()
         .children(badges)
+        .when_some(
+            thread
+                .canvas
+                .as_ref()
+                .and_then(|page| runner.read(cx).canvas_url(thread_id, &page.url)),
+            |bar, url| {
+                let runner = runner.clone();
+                bar.child(
+                    Button::new("open-canvas")
+                        .ghost()
+                        .label("Open Canvas")
+                        .on_click(move |_, _, cx| cx.open_url(&url)),
+                )
+                .child(
+                    Button::new("stop-canvas")
+                        .ghost()
+                        .label("Stop Canvas")
+                        .on_click(move |_, w, cx| {
+                            send(
+                                &runner,
+                                runner_client::commands::StopCanvas::new(thread_id),
+                                w,
+                                cx,
+                            )
+                        }),
+                )
+            },
+        )
         .when(worktree.is_some() && !offline, |bar| {
             bar.child(Button::new("git-actions").ghost().label("Git").on_click(
                 move |_, window, cx| {

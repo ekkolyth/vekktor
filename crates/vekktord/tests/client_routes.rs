@@ -63,6 +63,7 @@ async fn every_client_command_reaches_its_own_daemon_route(app: Application) {
             String::new(),
             vec![],
         )),
+        route(StopCanvas::new(thread_id)),
         route(Interrupt::new(thread_id)),
         route(StopBackground::new(thread_id)),
         route(FindFiles {

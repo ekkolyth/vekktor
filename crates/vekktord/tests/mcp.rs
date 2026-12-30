@@ -603,3 +603,30 @@ async fn missing_oauth_grant_opens_one_sign_in_card(app: Application) -> laravel
     assert_eq!(rows[0].prompt, "Sign in to docs");
     Ok(())
 }
+
+#[laravel::test(app = support::in_temp_home)]
+async fn canvas_accepts_one_choice_on_its_private_link(app: Application) -> laravel::Result<()> {
+    let _queue = queue::fake();
+    let (thread, bearer) = running_thread(&app).await?;
+    let session = connect(&app, &bearer).await;
+    let (_,reply)=rpc(&app,&bearer,Some(&session),json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"publish_canvas","arguments":{"title":"Layout","html":"<button data-choice='A'>A</button>","waiting":true}}})).await;
+    let page = Thread::find_or_fail(thread.id)
+        .await?
+        .canvas
+        .unwrap_or_else(|| panic!("{reply:?}"));
+    let path = format!("/api/canvas/{}/{}", thread.id, page.url);
+    let screen = app.get(&path).await;
+    screen.assert_ok();
+    assert!(screen.text().contains("sandbox=\"allow-scripts\""));
+    let choices = json!({"choices":["A"]});
+    app.post(&path).json(&choices).await.assert_status(404);
+    app.post(&path)
+        .header("X-Canvas", "1")
+        .json(&choices)
+        .await
+        .assert_no_content();
+    app.get(&path).await.assert_status(404);
+    let queued = app::models::QueuedMessage::query().first().await?.unwrap();
+    assert_eq!(queued.content, "On \"Layout\", I chose A.");
+    Ok(())
+}

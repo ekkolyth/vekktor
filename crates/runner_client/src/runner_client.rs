@@ -196,6 +196,17 @@ impl Runner {
         }
     }
 
+    pub fn canvas_url(&self, id: protocol::ThreadId, key: &str) -> Option<String> {
+        if key.len() != 48 || !key.bytes().all(|c| c.is_ascii_alphanumeric()) {
+            return None;
+        }
+        Some(format!(
+            "{}/canvas/{}/{key}",
+            self.endpoint.as_ref()?.base_url(),
+            id.0
+        ))
+    }
+
     pub fn config(&self) -> &RunnerConfig {
         &self.config
     }

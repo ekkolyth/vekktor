@@ -6,6 +6,8 @@ use super::Provider;
 
 #[model]
 pub struct Thread {
+    pub canvas: Option<laravel::db::Json<protocol::CanvasPage>>,
+    pub canvas_at: Option<Timestamp>,
     pub id: Ulid,
     #[default]
     pub interaction_mode: laravel::db::Json<protocol::InteractionMode>,
@@ -35,6 +37,7 @@ pub struct Thread {
 impl From<&Thread> for protocol::Thread {
     fn from(thread: &Thread) -> Self {
         Self {
+            canvas: thread.canvas.as_ref().map(|p| p.0.clone()),
             forked_from: None,
             id: protocol::ThreadId(thread.id),
             interaction_mode: thread.interaction_mode.0,

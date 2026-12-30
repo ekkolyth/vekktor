@@ -79,6 +79,9 @@ pub fn thread_status(
         Some(PendingInput::Secret) => return ThreadStatus::Secret,
         None => {}
     }
+    if thread.canvas.as_ref().is_some_and(|p| p.waiting) {
+        return ThreadStatus::Question;
+    }
     if background {
         return ThreadStatus::Waiting;
     }
