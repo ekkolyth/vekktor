@@ -64,6 +64,19 @@ async fn every_client_command_reaches_its_own_daemon_route(app: Application) {
             vec![],
         )),
         route(Interrupt::new(thread_id)),
+        route(ReadDiff {
+            thread_id,
+            scope: "working",
+            turn_id: None,
+        }),
+        route(RewindCmd {
+            thread_id,
+            body: protocol::Rewind {
+                command_id: protocol::CommandId::new(),
+                message_id: MessageId::new(),
+                restore_files: false,
+            },
+        }),
         route(ImplementPlanCmd {
             thread_id,
             body: protocol::ImplementPlan {

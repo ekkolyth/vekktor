@@ -1030,3 +1030,39 @@ impl Command for GetBranches {
         format!("/projects/{}/branches", self.project.0)
     }
 }
+
+#[derive(Serialize)]
+pub struct RewindCmd {
+    #[serde(skip)]
+    pub thread_id: ThreadId,
+    #[serde(flatten)]
+    pub body: protocol::Rewind,
+}
+impl Command for RewindCmd {
+    type Response = IgnoredAny;
+    const METHOD: Method = Method::POST;
+    fn path(&self) -> String {
+        format!("/threads/{}/rewind", self.thread_id.0)
+    }
+}
+
+#[derive(Serialize)]
+pub struct ReadDiff {
+    #[serde(skip)]
+    pub thread_id: ThreadId,
+    #[serde(skip)]
+    pub scope: &'static str,
+    #[serde(skip)]
+    pub turn_id: Option<protocol::TurnId>,
+}
+impl Command for ReadDiff {
+    type Response = protocol::CheckoutDiff;
+    const METHOD: Method = Method::GET;
+    fn path(&self) -> String {
+        let mut path = format!("/threads/{}/diff?scope={}", self.thread_id.0, self.scope);
+        if let Some(turn) = self.turn_id {
+            path.push_str(&format!("&turn_id={}", turn.0));
+        }
+        path
+    }
+}

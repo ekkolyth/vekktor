@@ -95,7 +95,27 @@ pub async fn run(turn_id: TurnId, factory: &ProviderFactory) -> laravel::Result<
     };
 
     let prompt = Prompt {
-        text: user_message.content.clone(),
+        text: if thread.provider_session_id.is_none() && thread.permission_revision > 0 {
+            let rows = Message::query()
+                .filter(Message::thread_id.eq(thread.id))
+                .filter(Message::created_at.lt(user_message.created_at))
+                .order_by(Message::created_at.desc())
+                .limit(40)
+                .get()
+                .await?;
+            let mut text = String::new();
+            for row in rows.iter().rev().filter(|row| !row.hidden) {
+                text.push_str(&format!(
+                    "{:?}: {}\n",
+                    row.role,
+                    &row.content[..row.content.floor_char_boundary(4096)]
+                ));
+            }
+            text.push_str(&user_message.content);
+            text
+        } else {
+            user_message.content.clone()
+        },
         attachment_text,
         images,
         files,
@@ -109,6 +129,13 @@ pub async fn run(turn_id: TurnId, factory: &ProviderFactory) -> laravel::Result<
         }),
         questions: None,
     };
+    if let Some(path) = worktree.as_ref().and_then(|w| w.path.as_deref())
+        && crate::checkpoints::capture(Path::new(path), thread.id, turn.id, "before")
+            .await
+            .is_err()
+    {
+        tracing::warn!(turn_id=%turn.id,"could not capture before checkpoint");
+    }
     let end = match drive(
         &turn,
         &thread,
@@ -126,6 +153,13 @@ pub async fn run(turn_id: TurnId, factory: &ProviderFactory) -> laravel::Result<
             failed(PROVIDER_FAILED)
         }
     };
+    if let Some(path) = worktree.as_ref().and_then(|w| w.path.as_deref())
+        && crate::checkpoints::capture(Path::new(path), thread.id, turn.id, "after")
+            .await
+            .is_err()
+    {
+        tracing::warn!(turn_id=%turn.id,"could not capture after checkpoint");
+    }
     // a reply whose last write failed is incomplete, whatever the provider reported
     let end = match writer.flush().await {
         Ok(()) => end,

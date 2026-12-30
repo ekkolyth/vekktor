@@ -35,6 +35,8 @@ macro_rules! samples {
 }
 
 samples! {
+    "rewind.json" => Rewind,
+    "checkout-diff.json" => CheckoutDiff,
     "mcp-change.json" => ChangeMcp,
     "mcp-status.json" => Vec<McpStatus>,
     "mcp-login.json" => McpLogin,

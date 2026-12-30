@@ -4,6 +4,7 @@ pub mod attachments;
 pub mod auth;
 pub mod changes;
 pub mod checklist;
+pub mod checkpoints;
 pub mod codex_install;
 pub mod commands;
 pub mod config;

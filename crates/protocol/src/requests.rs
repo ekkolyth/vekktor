@@ -203,3 +203,16 @@ pub struct ProviderApiKey {
     pub command_id: CommandId,
     pub api_key: String,
 }
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Rewind {
+    pub command_id: CommandId,
+    pub message_id: crate::MessageId,
+    pub restore_files: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CheckoutDiff {
+    pub patch: String,
+    pub truncated: bool,
+}

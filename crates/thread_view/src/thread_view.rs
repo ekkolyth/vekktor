@@ -1,6 +1,7 @@
 mod activity;
 mod approval_card;
 mod attachment_preview;
+mod checkpoint_panel;
 mod details_row;
 mod file_link;
 mod file_viewer;

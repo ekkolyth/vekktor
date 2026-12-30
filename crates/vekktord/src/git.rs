@@ -77,6 +77,7 @@ async fn run(
     args: &[&str],
     timeout_seconds: i64,
     writable: Option<&[PathBuf]>,
+    index: Option<&Path>,
 ) -> Result<Finished, GitError> {
     let arguments: Vec<OsString> = SAFE_CONFIG.iter().chain(args).map(OsString::from).collect();
     let mut temp_dir = None;
@@ -104,6 +105,9 @@ async fn run(
     // enclosing repository (a dotfiles repo at `~`, or the checkout a test runs in).
     if let Some(parent) = cwd.parent() {
         process = process.env(CEILING, parent);
+    }
+    if let Some(index) = index {
+        process = process.env("GIT_INDEX_FILE", index);
     }
     let outcome = process.run().await;
     if let Some(dir) = temp_dir {
@@ -133,7 +137,7 @@ pub async fn git_with_timeout(
     args: &[&str],
     timeout_seconds: i64,
 ) -> Result<String, GitError> {
-    succeeded(run(cwd, args, timeout_seconds, None).await?)
+    succeeded(run(cwd, args, timeout_seconds, None, None).await?)
 }
 
 /// The repository's git folder, symlinks resolved. `<repository>/.git` can be a file pointing
@@ -162,7 +166,7 @@ pub async fn git_sandboxed(
     timeout_seconds: i64,
     writable: &[PathBuf],
 ) -> Result<String, GitError> {
-    succeeded(run(cwd, args, timeout_seconds, Some(writable)).await?)
+    succeeded(run(cwd, args, timeout_seconds, Some(writable), None).await?)
 }
 
 fn succeeded(finished: Finished) -> Result<String, GitError> {
@@ -178,7 +182,7 @@ fn succeeded(finished: Finished) -> Result<String, GitError> {
 /// The exit code and stderr, for commands whose non-zero codes carry meaning
 /// (`show-ref --quiet`). A signal-killed git has no code and is an error.
 pub async fn exit_code(cwd: &Path, args: &[&str]) -> Result<(i32, String), GitError> {
-    let finished = run(cwd, args, DEFAULT_TIMEOUT_SECONDS, None).await?;
+    let finished = run(cwd, args, DEFAULT_TIMEOUT_SECONDS, None, None).await?;
     match finished.code {
         Some(code) => Ok((code, finished.stderr)),
         None => Err(GitError {
@@ -200,4 +204,22 @@ pub fn tail(stderr: &str, fallback: &str) -> String {
     } else {
         text
     }
+}
+
+pub async fn indexed(
+    cwd: &Path,
+    args: &[&str],
+    common: &Path,
+    index: &Path,
+) -> Result<String, GitError> {
+    succeeded(
+        run(
+            cwd,
+            args,
+            DEFAULT_TIMEOUT_SECONDS,
+            Some(&[cwd.to_owned(), common.to_owned()]),
+            Some(index),
+        )
+        .await?,
+    )
 }

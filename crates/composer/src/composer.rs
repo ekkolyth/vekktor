@@ -551,6 +551,20 @@ impl Composer {
         self.thread_id
     }
 
+    pub fn can_restore_prompt(&self, cx: &gpui_kit::App) -> bool {
+        self.input.read(cx).value().is_empty() && self.attachments.is_empty()
+    }
+    pub fn restore_prompt(&mut self, content: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.restore(
+            Draft {
+                content,
+                attachments: vec![],
+            },
+            window,
+            cx,
+        )
+    }
+
     /// Puts a draft back after a failed send, chips included. The text comes back only
     /// into an empty input, so a message typed while the send was in flight is kept.
     pub fn restore(&mut self, draft: Draft, window: &mut Window, cx: &mut Context<Self>) {

@@ -275,12 +275,20 @@ fn message(entity: &Entity<ThreadView>, ix: usize, message_id: MessageId, cx: &A
                 .id(SharedString::from(format!("message-{id}")))
                 .alignment(MessageAlignment::End)
                 .content(
-                    MessageContent::new().children(attachments).bubble(
-                        Bubble::new()
-                            .alignment(MessageAlignment::End)
-                            .with_variant(BubbleVariant::Muted)
-                            .child(user_text(id, &message.content, &names)),
-                    ),
+                    MessageContent::new()
+                        .children(attachments)
+                        .child(crate::checkpoint_panel::controls(
+                            view,
+                            message,
+                            store.prompt_turn(message.id),
+                            thread.is_some_and(|t| t.worktree_id.is_some()),
+                        ))
+                        .bubble(
+                            Bubble::new()
+                                .alignment(MessageAlignment::End)
+                                .with_variant(BubbleVariant::Muted)
+                                .child(user_text(id, &message.content, &names)),
+                        ),
                 )
                 .into_any_element()
         }

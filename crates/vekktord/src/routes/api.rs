@@ -34,6 +34,8 @@ pub fn routes(route: &mut Router) {
         route.get("/threads/{thread}/messages", threads::messages_page);
         route.get("/threads/{thread}/file", files::show);
         route.post("/threads/{thread}/messages", threads::messages);
+        route.get("/threads/{thread}/diff", threads::diff);
+        route.post("/threads/{thread}/rewind", threads::rewind);
         route.post("/threads/{thread}/implement-plan", threads::implement_plan);
         route.post("/threads/{thread}/save-plan", threads::save_plan);
         route.post("/threads/{thread}/interrupt", threads::interrupt);

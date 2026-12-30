@@ -916,6 +916,13 @@ impl RunnerStore {
             .unwrap_or_default()
     }
 
+    pub fn prompt_turn(&self, id: MessageId) -> Option<TurnId> {
+        self.turns
+            .values()
+            .find(|turn| turn.user_message_id == id)
+            .map(|t| t.id)
+    }
+
     pub fn turn(&self, turn_id: TurnId) -> Option<&Turn> {
         self.turns.get(&turn_id)
     }

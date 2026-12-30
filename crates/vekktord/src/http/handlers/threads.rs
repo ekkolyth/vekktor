@@ -74,3 +74,22 @@ pub async fn save_plan(Params(id): Params<Ulid>, request: Request) -> laravel::R
     crate::plans::save(id, input::body(&request)?).await?;
     Ok(NoContent)
 }
+
+#[laravel::query]
+pub struct DiffQuery {
+    pub scope: String,
+    #[default]
+    pub turn_id: String,
+}
+pub async fn diff(
+    Params(id): Params<Ulid>,
+    Query(q): Query<DiffQuery>,
+) -> laravel::Result<Json<protocol::CheckoutDiff>> {
+    Ok(Json(
+        crate::checkpoints::diff(id, &q.scope, &q.turn_id).await?,
+    ))
+}
+pub async fn rewind(Params(id): Params<Ulid>, request: Request) -> laravel::Result<NoContent> {
+    crate::checkpoints::rewind(id, input::body(&request)?).await?;
+    Ok(NoContent)
+}
