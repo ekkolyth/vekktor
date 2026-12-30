@@ -16,6 +16,10 @@ const TITLE_INSTRUCTIONS: &str = "Reply with only a short title, at most six wor
 
 /// `claude --print`'s title for the message, for either provider's thread. A failure is no title.
 pub async fn suggest(message: &str) -> Option<String> {
+    generate(message, TITLE_INSTRUCTIONS).await
+}
+
+pub async fn generate(message: &str, instructions: &str) -> Option<String> {
     let result = provider_sandbox::run(
         protocol::Provider::Claude,
         [
@@ -28,7 +32,7 @@ pub async fn suggest(message: &str) -> Option<String> {
             "--no-session-persistence",
             "--strict-mcp-config",
             "--system-prompt",
-            TITLE_INSTRUCTIONS,
+            instructions,
             "--tools",
             "",
             // ends the variadic --tools list, and keeps a message starting with - from reading as a flag

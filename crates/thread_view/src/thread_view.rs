@@ -5,6 +5,7 @@ mod checkpoint_panel;
 mod details_row;
 mod file_link;
 mod file_viewer;
+mod git_panel;
 mod link_preview;
 mod markdown_images;
 mod message_row;

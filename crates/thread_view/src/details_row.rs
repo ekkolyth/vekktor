@@ -30,6 +30,8 @@ pub(crate) fn render(
     let creating = is_working(store.latest_turn(thread.id))
         && worktree.is_some_and(|worktree| worktree.path.is_none());
     let menu_runner = runner.clone();
+    let git_runner = runner.clone();
+    let thread_id = thread.id;
     let menu_thread = thread.clone();
     let badges = store
         .pr_links(thread.id)
@@ -40,6 +42,13 @@ pub(crate) fn render(
         .items_center()
         .flex_wrap()
         .children(badges)
+        .when(worktree.is_some() && !offline, |bar| {
+            bar.child(Button::new("git-actions").ghost().label("Git").on_click(
+                move |_, window, cx| {
+                    crate::git_panel::open(git_runner.clone(), thread_id, window, cx)
+                },
+            ))
+        })
         .into_any_element();
     let end = h_flex()
         .gap_2()

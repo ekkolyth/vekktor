@@ -1066,3 +1066,46 @@ impl Command for ReadDiff {
         path
     }
 }
+
+#[derive(Serialize)]
+pub struct GetGit {
+    #[serde(skip)]
+    pub thread_id: ThreadId,
+}
+impl Command for GetGit {
+    type Response = protocol::GitStatus;
+    const METHOD: Method = Method::GET;
+    fn path(&self) -> String {
+        format!("/threads/{}/git", self.thread_id.0)
+    }
+}
+
+#[derive(Serialize)]
+pub struct RunGit {
+    #[serde(skip)]
+    pub thread_id: ThreadId,
+    #[serde(flatten)]
+    pub body: protocol::GitRequest,
+}
+impl Command for RunGit {
+    type Response = IgnoredAny;
+    const METHOD: Method = Method::POST;
+    fn path(&self) -> String {
+        format!("/threads/{}/git", self.thread_id.0)
+    }
+}
+
+#[derive(Serialize)]
+pub struct DraftGit {
+    #[serde(skip)]
+    pub thread_id: ThreadId,
+    #[serde(flatten)]
+    pub body: protocol::GitDraft,
+}
+impl Command for DraftGit {
+    type Response = protocol::SuggestedText;
+    const METHOD: Method = Method::POST;
+    fn path(&self) -> String {
+        format!("/threads/{}/git/draft", self.thread_id.0)
+    }
+}

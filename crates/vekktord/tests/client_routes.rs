@@ -64,6 +64,23 @@ async fn every_client_command_reaches_its_own_daemon_route(app: Application) {
             vec![],
         )),
         route(Interrupt::new(thread_id)),
+        route(GetGit { thread_id }),
+        route(DraftGit {
+            thread_id,
+            body: protocol::GitDraft {
+                files: vec![],
+                for_pr: true,
+            },
+        }),
+        route(RunGit {
+            thread_id,
+            body: protocol::GitRequest {
+                command_id: protocol::CommandId::new(),
+                action: protocol::GitAction::Pull,
+                branch: "topic".into(),
+                confirm_default: false,
+            },
+        }),
         route(ReadDiff {
             thread_id,
             scope: "working",
