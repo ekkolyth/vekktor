@@ -296,16 +296,34 @@ impl Render for AddPrFooter {
 }
 
 fn open_delete(runner: Entity<Runner>, thread_id: ThreadId, window: &mut Window, cx: &mut App) {
+    delete_checked(runner, vec![thread_id], window, cx)
+}
+
+pub(super) fn delete_checked(
+    runner: Entity<Runner>,
+    ids: Vec<ThreadId>,
+    window: &mut Window,
+    cx: &mut App,
+) {
     window.open_alert_dialog(cx, move |alert, _, _| {
         let runner = runner.clone();
+        let ids = ids.clone();
         alert
-            .title("Delete thread?")
-            .description("This permanently deletes the thread, its messages, and its attachments.")
+            .title(if ids.len() == 1 {
+                "Delete thread?".to_owned()
+            } else {
+                format!("Delete {} threads?", ids.len())
+            })
+            .description(
+                "This permanently deletes the selected threads, messages, and attachments.",
+            )
             .ok_text("Delete")
             .ok_variant(ButtonVariant::Danger)
             .show_cancel(true)
             .on_ok(move |_, window, cx| {
-                send(&runner, DeleteThread::new(thread_id), window, cx);
+                for &id in &ids {
+                    send(&runner, DeleteThread::new(id), window, cx);
+                }
                 true
             })
     });

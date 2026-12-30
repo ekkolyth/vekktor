@@ -357,6 +357,20 @@ fn message(entity: &Entity<ThreadView>, ix: usize, message_id: MessageId, cx: &A
                 (turn.usage_limited && turn.assistant_message_id == Some(message.id))
                     .then(|| usage_limit_card::render(&view.runner, thread, turn))
             });
+            use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+            let copy = message.content.clone();
+            let share = format!(
+                "{}\n\n{}",
+                thread.map_or("Vekktor", |t| t.title.as_str()),
+                copy
+            );
+            let links = events
+                .iter()
+                .filter(|event| event.name.to_lowercase().contains("web"))
+                .flat_map(|event| event.preview.iter().chain(event.output.iter()))
+                .flat_map(|text| crate::link_preview::collect_links(text))
+                .filter(|url| !copy.contains(url))
+                .collect::<std::collections::BTreeSet<_>>();
             let column = v_flex()
                 .id(SharedString::from(format!("reply-{id}")))
                 .test_support()
@@ -384,7 +398,18 @@ fn message(entity: &Entity<ThreadView>, ix: usize, message_id: MessageId, cx: &A
                     column.child(Label::new(error).text_color(cx.theme().danger))
                 })
                 .children(turn.and_then(usage_label).map(|text|Label::new(text).text_color(cx.theme().muted_foreground)))
-                .children(usage_limit);
+                .children(usage_limit)
+                .context_menu(move |menu,_,_|{
+                    let copy=copy.clone();
+                    let share=share.clone();
+                    let mut menu=menu.item(PopupMenuItem::new("Copy reply").on_click(move |_,_,cx|cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(copy.clone()))))
+                        .item(PopupMenuItem::new("Copy for sharing").on_click(move |_,_,cx|cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(share.clone()))));
+                    for url in &links {
+                        let url=url.clone();
+                        menu=menu.item(PopupMenuItem::new(format!("Source · {url}")).on_click(move |_,_,cx|open_external_link(&url,cx)));
+                    }
+                    menu
+                });
             let mut row = Message::new()
                 .id(SharedString::from(format!("message-{id}")))
                 .alignment(MessageAlignment::Start)

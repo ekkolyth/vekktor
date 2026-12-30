@@ -255,6 +255,10 @@ impl ThreadRow {
                     .child(Tag::secondary().small().child(text.clone()).test_text(text))
             });
 
+        let select = self.list.clone();
+        let checked = select
+            .upgrade()
+            .is_some_and(|list| list.read(cx).checked.contains(&thread_id));
         let selected = self.selected;
         let title = SharedString::from(self.thread.title.clone());
         let row = v_flex()
@@ -286,6 +290,26 @@ impl ThreadRow {
             .child(
                 h_flex()
                     .gap_2()
+                    .when(archived, |row| {
+                        row.child(
+                            Button::new(SharedString::from(format!("check-{}", thread_id.0)))
+                                .ghost()
+                                .small()
+                                .label(if checked { "✓" } else { "□" })
+                                .accessibility_label("Select for deletion")
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    select
+                                        .update(cx, |list, cx| {
+                                            if !list.checked.remove(&thread_id) {
+                                                list.checked.insert(thread_id);
+                                            }
+                                            cx.notify();
+                                        })
+                                        .ok();
+                                }),
+                        )
+                    })
                     .child(dot)
                     .child(Label::new(self.status.label()).text_color(color)),
             )

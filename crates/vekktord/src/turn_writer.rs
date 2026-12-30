@@ -553,7 +553,20 @@ impl Redacted<'_> {
                 progress: self.optional(slot.progress.as_deref()),
                 output: self.optional(slot.output.as_deref()),
                 output_truncated: slot.output_truncated,
-                risk_flagged: false,
+                risk_flagged: slot.start.preview.as_deref().is_some_and(|preview| {
+                    let lower = preview.to_ascii_lowercase();
+                    [
+                        "rm -rf ",
+                        "git reset --hard",
+                        "git clean -f",
+                        "git push --force",
+                        "drop database ",
+                        "drop table ",
+                        "remove-item -recurse",
+                    ]
+                    .iter()
+                    .any(|pattern| lower.contains(pattern))
+                }),
                 started_at: slot.started_at,
                 completed_at: slot.completed_at,
             })
