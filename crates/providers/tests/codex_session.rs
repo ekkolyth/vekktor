@@ -140,10 +140,10 @@ async fn start_then_resume() {
             "initialized",
             "thread/start",
             "turn/start",
-            "initialize",
-            "initialized",
+            "thread/backgroundTerminals/list",
             "thread/resume",
-            "turn/start"
+            "turn/start",
+            "thread/backgroundTerminals/list"
         ]
     );
     for turn in sent.iter().filter(|r| r["method"] == "turn/start") {
@@ -613,4 +613,54 @@ async fn steer_targets_the_bound_turn() {
         replies["turn/start"]["turn"]["id"]
     );
     assert_eq!(steer["params"]["input"][0]["text"], "also check tests");
+}
+
+#[tokio::test]
+async fn stop_uses_the_background_terminal_process_id() {
+    use serde_json::{Value, json};
+    let temp = tempfile::tempdir().unwrap();
+    let folder = temp.path();
+    let fixtures = Path::new(DIR);
+    std::fs::copy(fixtures.join("turn.jsonl"), folder.join("turn.jsonl")).unwrap();
+    let mut replies: Value =
+        serde_json::from_slice(&std::fs::read(fixtures.join("responses.json")).unwrap()).unwrap();
+    replies["thread/backgroundTerminals/list"] =
+        json!({"data":[{"itemId":"job","processId":"123","cwd":"/tmp","command":"watch"}]});
+    replies["thread/backgroundTerminals/terminate"] = json!({});
+    std::fs::write(folder.join("responses.json"), replies.to_string()).unwrap();
+    let report = folder.join("report");
+    let provider = stub(Duration::from_secs(10), None);
+    let mut session = provider
+        .open(config(
+            vec![folder.into(), "--echo-args".into(), report.clone().into()],
+            None,
+        ))
+        .await
+        .unwrap();
+    let mut events = session.send(prompt("watch")).await.unwrap();
+    let mut found = false;
+    while let Some(event) = events.next().await {
+        if let ProviderEvent::TaskUpdated(task) = &event
+            && task.native_task_id == "job"
+        {
+            assert_eq!(task.process_id.as_deref(), Some("123"));
+            assert_eq!(task.kind, protocol::TaskKind::Command);
+            found = true;
+        } else if event == ProviderEvent::WaitingOnTasks(true) {
+            break;
+        }
+    }
+    assert!(found);
+    session
+        .stop_background(vec!["job".to_string()])
+        .await
+        .unwrap();
+    let log = requests(&report);
+    assert!(
+        log.iter()
+            .any(|r| r["method"] == "thread/backgroundTerminals/terminate"
+                && r["params"]["processId"] == "123")
+    );
+    drop(events);
+    session.close().await;
 }

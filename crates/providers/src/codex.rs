@@ -78,6 +78,7 @@ impl Provider for CodexProvider {
             stall: self.stall,
             skills_root,
             carry: Arc::new(Mutex::new(Carry {
+                connection: None,
                 grants: Grants::open(config.thread_id, config.permission_revision),
                 thread_id: config.resume.clone(),
                 usage_resets_at: None,
@@ -130,8 +131,14 @@ impl Grants {
     }
 }
 
-/// What a session keeps between sends: every send starts a new `codex app-server` process.
+struct Connection {
+    client: Arc<CodexClient>,
+    notifications: BoxStream<'static, ServerNotification>,
+    server_requests: BoxStream<'static, ServerRequest>,
+}
+
 struct Carry {
+    connection: Option<Connection>,
     grants: Grants,
     thread_id: Option<String>,
     usage_resets_at: Option<protocol::Timestamp>,
@@ -224,26 +231,47 @@ impl Session for CodexSession {
                 type_: SkillUserInputType::Skill,
             }));
 
-            let wrapped = self.config.sandbox.wrap(
-                &bin,
-                &self.app_server_args(),
-                &self.config.cwd,
-                &self.config.policy,
-            )?;
-            let mut env = vec![(
-                OsString::from(BEARER_ENV),
-                OsString::from(&self.config.mcp.bearer),
-            )];
-            if let Some(home) = &self.home {
-                env.extend(crate::home_env(protocol::Provider::Codex, home));
-            }
-            let client = match CodexClient::spawn(&wrapped, &self.config.cwd, &env) {
-                Ok(client) => client,
-                Err(error) => {
-                    if let Some(dir) = &wrapped.temp_dir {
-                        let _ = std::fs::remove_dir_all(dir);
+            let warm = self
+                .carry
+                .lock()
+                .expect("carry lock")
+                .connection
+                .take()
+                .filter(|conn| conn.client.exit().now_or_never().is_none());
+            let reused = warm.is_some();
+            let Connection {
+                client,
+                notifications,
+                server_requests,
+            } = if let Some(warm) = warm {
+                warm
+            } else {
+                let wrapped = self.config.sandbox.wrap(
+                    &bin,
+                    &self.app_server_args(),
+                    &self.config.cwd,
+                    &self.config.policy,
+                )?;
+                let mut env = vec![(
+                    OsString::from(BEARER_ENV),
+                    OsString::from(&self.config.mcp.bearer),
+                )];
+                if let Some(home) = &self.home {
+                    env.extend(crate::home_env(protocol::Provider::Codex, home));
+                }
+                let client = match CodexClient::spawn(&wrapped, &self.config.cwd, &env) {
+                    Ok(client) => client,
+                    Err(error) => {
+                        if let Some(dir) = &wrapped.temp_dir {
+                            let _ = std::fs::remove_dir_all(dir);
+                        }
+                        return Err(error);
                     }
-                    return Err(error);
+                };
+                Connection {
+                    notifications: client.notifications().boxed(),
+                    server_requests: client.server_requests().boxed(),
+                    client: Arc::new(client),
                 }
             };
             let wake = Arc::new(Notify::new());
@@ -275,13 +303,17 @@ impl Session for CodexSession {
                 },
                 usage_resets_at,
             );
-            let start = turn.start();
+            let start = if reused {
+                turn.resume_connection()
+            } else {
+                turn.start()
+            };
             let mut run = Run {
                 saw_terminal: false,
                 terminals: vec![],
-                notifications: client.notifications().boxed(),
-                server_requests: client.server_requests().boxed(),
-                client: Some(Arc::new(client)),
+                notifications,
+                server_requests,
+                client: Some(client),
                 requests: FuturesUnordered::new(),
                 asks: FuturesUnordered::new(),
                 handler,
@@ -364,7 +396,15 @@ impl Session for CodexSession {
         if let Some(group) = group {
             group.kill().ok();
         }
-        async {}.boxed()
+        let connection = self.carry.lock().expect("carry lock").connection.take();
+        async move {
+            if let Some(connection) = connection
+                && let Ok(client) = Arc::try_unwrap(connection.client)
+            {
+                client.shutdown().await;
+            }
+        }
+        .boxed()
     }
 
     fn is_reusable(&self) -> bool {
@@ -614,11 +654,23 @@ impl Run {
         carry.usage_resets_at = self.turn.usage_resets_at();
     }
 
-    /// Each turn gets its own process, so the process goes when the turn ends.
     async fn shut_down(&mut self) {
         self.done = true;
         self.requests = FuturesUnordered::new();
         self.asks = FuturesUnordered::new();
+        if self.pending.back() == Some(&ProviderEvent::Completed)
+            && self.handles.lock().expect("handles lock").generation == self.generation
+            && let Some(client) = self.client.take()
+        {
+            self.carry.lock().expect("carry lock").connection = Some(Connection {
+                client,
+                notifications: std::mem::replace(&mut self.notifications, stream::empty().boxed()),
+                server_requests: std::mem::replace(
+                    &mut self.server_requests,
+                    stream::empty().boxed(),
+                ),
+            });
+        }
         if let Some(client) = self.client.take()
             && let Ok(client) = Arc::try_unwrap(client)
         {

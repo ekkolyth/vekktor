@@ -187,12 +187,83 @@ impl CodexTurn {
         self.normalizer.usage_resets_at()
     }
 
-    pub fn start(&mut self) -> Output {
+    fn connect_thread(&mut self, out: &mut Output) {
+        let launch = &self.launch;
+        let (cwd, model, instructions) = (
+            launch.cwd.clone(),
+            launch.model.clone(),
+            launch.instructions.clone(),
+        );
+        use codex_app_server::generated::clientrequest::{
+            ApprovalsReviewer as Reviewer, AskForApproval as Ask, SandboxMode as Sandbox,
+        };
+        use protocol::PermissionMode as Mode;
+        let (policy, reviewer, sandbox) = match launch.permission_mode {
+            Mode::Supervised => (Ask::Untrusted, Reviewer::User, Sandbox::ReadOnly),
+            Mode::AutoAcceptEdits => (Ask::OnRequest, Reviewer::User, Sandbox::WorkspaceWrite),
+            Mode::Auto => (
+                Ask::OnRequest,
+                Reviewer::AutoReview,
+                Sandbox::WorkspaceWrite,
+            ),
+            Mode::FullAccess => (
+                Ask::Granular {
+                    mcp_elicitations: true,
+                    request_permissions: false,
+                    rules: false,
+                    sandbox_approval: false,
+                    skill_approval: false,
+                },
+                Reviewer::User,
+                Sandbox::DangerFullAccess,
+            ),
+        };
+        match launch.resume.clone() {
+            Some(thread_id) => self.request(
+                out,
+                "thread/resume",
+                Pending::Thread,
+                to_value({
+                    let mut request =
+                        params::thread_resume(thread_id, cwd, model, instructions, None);
+                    request.approval_policy = Some(policy);
+                    request.approvals_reviewer = Some(reviewer);
+                    request.sandbox = Some(sandbox);
+                    request
+                }),
+            ),
+            None => self.request(
+                out,
+                "thread/start",
+                Pending::Thread,
+                to_value({
+                    let mut request = params::thread_start(cwd, model, instructions, None);
+                    request.approval_policy = Some(policy);
+                    request.approvals_reviewer = Some(reviewer);
+                    request.sandbox = Some(sandbox);
+                    request
+                }),
+            ),
+        }
+    }
+
+    pub(super) fn resume_connection(&mut self) -> Output {
         let mut out = Output::default();
+        self.begin_root();
+        self.connect_thread(&mut out);
+        out
+    }
+
+    fn begin_root(&mut self) {
         if let Some(wire) = &mut self.wire {
             wire.tracker.begin_root(&wire.turn_id);
             wire.reminder.reset(&wire.turn_id);
         }
+    }
+
+    pub fn start(&mut self) -> Output {
+        let mut out = Output::default();
+        self.begin_root();
         self.request(
             &mut out,
             "initialize",
@@ -507,65 +578,7 @@ impl CodexTurn {
         match pending {
             Pending::Initialize => {
                 out.actions.push(Action::Initialized);
-                let launch = &self.launch;
-                let (cwd, model, instructions) = (
-                    launch.cwd.clone(),
-                    launch.model.clone(),
-                    launch.instructions.clone(),
-                );
-                use codex_app_server::generated::clientrequest::{
-                    ApprovalsReviewer as Reviewer, AskForApproval as Ask, SandboxMode as Sandbox,
-                };
-                use protocol::PermissionMode as Mode;
-                let (policy, reviewer, sandbox) = match launch.permission_mode {
-                    Mode::Supervised => (Ask::Untrusted, Reviewer::User, Sandbox::ReadOnly),
-                    Mode::AutoAcceptEdits => {
-                        (Ask::OnRequest, Reviewer::User, Sandbox::WorkspaceWrite)
-                    }
-                    Mode::Auto => (
-                        Ask::OnRequest,
-                        Reviewer::AutoReview,
-                        Sandbox::WorkspaceWrite,
-                    ),
-                    Mode::FullAccess => (
-                        Ask::Granular {
-                            mcp_elicitations: true,
-                            request_permissions: false,
-                            rules: false,
-                            sandbox_approval: false,
-                            skill_approval: false,
-                        },
-                        Reviewer::User,
-                        Sandbox::DangerFullAccess,
-                    ),
-                };
-                match launch.resume.clone() {
-                    Some(thread_id) => self.request(
-                        out,
-                        "thread/resume",
-                        Pending::Thread,
-                        to_value({
-                            let mut request =
-                                params::thread_resume(thread_id, cwd, model, instructions, None);
-                            request.approval_policy = Some(policy);
-                            request.approvals_reviewer = Some(reviewer);
-                            request.sandbox = Some(sandbox);
-                            request
-                        }),
-                    ),
-                    None => self.request(
-                        out,
-                        "thread/start",
-                        Pending::Thread,
-                        to_value({
-                            let mut request = params::thread_start(cwd, model, instructions, None);
-                            request.approval_policy = Some(policy);
-                            request.approvals_reviewer = Some(reviewer);
-                            request.sandbox = Some(sandbox);
-                            request
-                        }),
-                    ),
-                }
+                self.connect_thread(out);
             }
             Pending::Thread => {
                 let Some(thread_id) = value["thread"]["id"].as_str().map(str::to_owned) else {
