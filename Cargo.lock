@@ -9006,6 +9006,7 @@ name = "shell"
 version = "0.1.2"
 dependencies = [
  "gpui-kit",
+ "notify-rust",
  "protocol",
  "runner_client",
  "serde",
@@ -9013,6 +9014,7 @@ dependencies = [
  "tempfile",
  "thread_list",
  "thread_view",
+ "tracing",
  "ulid",
 ]
 

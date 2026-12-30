@@ -12,6 +12,8 @@ path = "src/shell.rs"
 doctest = false
 
 [dependencies]
+notify-rust = "4.19"
+tracing.workspace = true
 gpui-kit.workspace = true
 protocol.workspace = true
 runner_client.workspace = true

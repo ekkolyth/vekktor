@@ -22,6 +22,7 @@ pub fn client_file_path() -> PathBuf {
 #[derive(Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct ClientFile {
+    pub alerts: Option<protocol::Alerts>,
     drafts: BTreeMap<String, protocol::SavedDraft>,
     history: BTreeMap<Ulid, Vec<String>>,
     pub runners: Vec<RunnerConfig>,
@@ -75,6 +76,19 @@ impl RunnerList {
     pub fn available(cx: &App) -> Option<Entity<Self>> {
         cx.try_global::<GlobalRunnerList>().map(|g| g.0.clone())
     }
+    pub fn alerts(&self) -> protocol::Alerts {
+        self.file.alerts.clone().unwrap_or(protocol::Alerts {
+            mode: protocol::Notify::Off,
+            only_needs_input: false,
+        })
+    }
+
+    pub fn set_alerts(&mut self, alerts: protocol::Alerts, cx: &mut Context<Self>) {
+        self.file.alerts = Some(alerts);
+        self.save(cx);
+        cx.notify();
+    }
+
     pub fn draft(&self, key: &str) -> Option<protocol::SavedDraft> {
         self.file.drafts.get(key).cloned()
     }

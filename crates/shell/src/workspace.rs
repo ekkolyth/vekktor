@@ -34,6 +34,7 @@ pub enum Center {
 }
 
 pub struct Workspace {
+    notices: Option<std::collections::HashSet<(Ulid, &'static str)>>,
     search: Entity<InputState>,
     runners: Entity<RunnerList>,
     thread_list: Entity<ThreadList>,
@@ -69,6 +70,7 @@ impl Workspace {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
         let mut workspace = Workspace {
+            notices: None,
             search,
             runners,
             thread_list,
@@ -92,6 +94,7 @@ impl Workspace {
             return;
         }
         self.watched_runner = id;
+        self.notices = None;
         self.center = Center::Empty;
         self.thread_list
             .update(cx, |list, cx| list.set_runner(active.clone(), cx));
@@ -143,6 +146,84 @@ impl Workspace {
     fn open_providers(&mut self, _: &OpenProviders, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(runner) = self.runners.read(cx).active() {
             providers_settings::open(runner, window, cx);
+        }
+    }
+
+    fn notify_changes(
+        &mut self,
+        runner: &Entity<Runner>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use protocol::{Notify, TurnStatus};
+        let store = runner.read(cx).store();
+        let store = store.read(cx);
+        if *store.connection() != ConnectionState::Connected {
+            self.notices = None;
+            return;
+        }
+        let prefs = self.runners.read(cx).alerts();
+        let mut seen = std::collections::HashSet::new();
+        let mut count = 0;
+        for thread in store
+            .threads()
+            .filter(|thread| thread.archived_at.is_none())
+        {
+            let id = thread.id;
+            let mut record = |key: Ulid, label: &'static str, input: bool| {
+                if input {
+                    count += 1;
+                }
+                seen.insert((key, label));
+                if !self
+                    .notices
+                    .as_ref()
+                    .is_some_and(|old| !old.contains(&(key, label)))
+                    || (!input && prefs.only_needs_input)
+                {
+                    return;
+                }
+                if matches!(prefs.mode, Notify::Both | Notify::Sound) {
+                    window.play_system_bell();
+                }
+                if matches!(prefs.mode, Notify::Both | Notify::System) {
+                    let title = thread.title.clone();
+                    cx.background_executor()
+                        .spawn(async move {
+                            if let Err(error) = notify_rust::Notification::new()
+                                .appname("Vekktor")
+                                .summary(label)
+                                .body(&title)
+                                .show()
+                            {
+                                tracing::warn!(%error,"could not show thread notification");
+                            }
+                        })
+                        .detach();
+                }
+            };
+            if let Some(turn) = store.latest_turn(id) {
+                match turn.status {
+                    TurnStatus::Completed => record(turn.id.0, "Turn finished", false),
+                    TurnStatus::Failed => record(turn.id.0, "Turn failed", false),
+                    _ => {}
+                }
+            }
+            if let Some(q) = store.open_question(id) {
+                record(q.id.0, "Question waiting", true);
+            }
+            if let Some(a) = store.open_approval(id) {
+                record(a.id.0, "Approval waiting", true);
+            }
+            for s in store.pending_secrets(id) {
+                record(s.id.0, "Secret requested", true);
+            }
+        }
+        self.notices = Some(seen);
+        if count > 0 && prefs.mode != Notify::Off {
+            window.set_window_title(&format!("({count}) Vekktor"));
+        } else {
+            window.set_window_title("Vekktor");
         }
     }
 
@@ -224,6 +305,9 @@ fn providers_button(runner: &Entity<Runner>, workspace: FocusHandle, cx: &App) -
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let active = self.runners.read(cx).active();
+        if let Some(runner) = &active {
+            self.notify_changes(runner, window, cx);
+        }
         let has_runners = !self.runners.read(cx).runners().is_empty();
         let banner = active
             .as_ref()
@@ -271,7 +355,49 @@ impl Render for Workspace {
 
         let query = self.search.read(cx).value();
         let header = header.when(!self.sidebar_collapsed && has_runners, |h| {
-            h.child(Input::new(&self.search))
+            use protocol::Notify;
+            let prefs = self.runners.read(cx).alerts();
+            h.child(Input::new(&self.search)).child(
+                h_flex()
+                    .gap_1()
+                    .child(
+                        Button::new("alerts")
+                            .small()
+                            .ghost()
+                            .label(format!("Alerts · {:?}", prefs.mode))
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.runners.update(cx, |list, cx| {
+                                    let mut prefs = list.alerts();
+                                    prefs.mode = match prefs.mode {
+                                        Notify::Off => Notify::System,
+                                        Notify::System => Notify::Sound,
+                                        Notify::Sound => Notify::Both,
+                                        Notify::Both => Notify::Off,
+                                    };
+                                    list.set_alerts(prefs, cx);
+                                })
+                            })),
+                    )
+                    .when(prefs.mode != Notify::Off, |row| {
+                        row.child(
+                            Button::new("alerts-input")
+                                .small()
+                                .ghost()
+                                .label(if prefs.only_needs_input {
+                                    "Input only"
+                                } else {
+                                    "All events"
+                                })
+                                .on_click(cx.listener(|v, _, _, cx| {
+                                    v.runners.update(cx, |list, cx| {
+                                        let mut prefs = list.alerts();
+                                        prefs.only_needs_input = !prefs.only_needs_input;
+                                        list.set_alerts(prefs, cx);
+                                    })
+                                })),
+                        )
+                    }),
+            )
         });
         let sections_block = self
             .thread_list
