@@ -13,6 +13,10 @@ permissions:
 jobs:
     workspace:
         runs-on: ubuntu-24.04
+        timeout-minutes: 40
+        env:
+            CARGO_INCREMENTAL: "0"
+            CARGO_BUILD_BUILD_DIR: target
         steps:
             - uses: actions/checkout@v7
               with:
@@ -29,4 +33,12 @@ jobs:
             - run: cargo fmt --all --check
             - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
             - run: cargo build --locked -p test_stubs
-            - run: cargo test --locked --workspace --no-fail-fast
+            - name: Run workspace tests with systemd resource limits
+              timeout-minutes: 15
+              run: |
+                  uid=$(id -u)
+                  sudo systemctl start "user@$uid.service"
+                  export XDG_RUNTIME_DIR="/run/user/$uid"
+                  export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+                  systemd-run --user --scope --quiet -p MemoryMax=64M true
+                  cargo test --locked --workspace --no-fail-fast
