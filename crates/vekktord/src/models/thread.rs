@@ -6,6 +6,8 @@ use super::Provider;
 
 #[model]
 pub struct Thread {
+    pub forked_from: Option<laravel::db::Json<protocol::ForkOrigin>>,
+    pub pending_fork: Option<laravel::db::Json<(String, String)>>,
     pub canvas: Option<laravel::db::Json<protocol::CanvasPage>>,
     pub canvas_at: Option<Timestamp>,
     pub id: Ulid,
@@ -38,7 +40,7 @@ impl From<&Thread> for protocol::Thread {
     fn from(thread: &Thread) -> Self {
         Self {
             canvas: thread.canvas.as_ref().map(|p| p.0.clone()),
-            forked_from: None,
+            forked_from: thread.forked_from.as_ref().map(|v| v.0.clone()),
             id: protocol::ThreadId(thread.id),
             interaction_mode: thread.interaction_mode.0,
             active_plan: thread.active_plan.as_ref().map(|p| p.0.clone()),

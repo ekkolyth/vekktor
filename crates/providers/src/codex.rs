@@ -325,6 +325,11 @@ impl Session for CodexSession {
                     model: self.config.model.clone(),
                     instructions: (!self.config.instructions.is_empty())
                         .then(|| self.config.instructions.clone()),
+                    fork: if resume.is_none() {
+                        self.config.fork.clone()
+                    } else {
+                        None
+                    },
                     resume,
                     input,
                     checklist,

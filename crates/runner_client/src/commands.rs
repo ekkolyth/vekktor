@@ -1161,3 +1161,13 @@ impl Command for Terminal {
         format!("/threads/{}/terminal/{}", self.thread_id.0, self.tab)
     }
 }
+
+#[derive(Serialize)]
+pub struct ForkCmd(pub protocol::Fork);
+impl Command for ForkCmd {
+    type Response = IgnoredAny;
+    const METHOD: Method = Method::POST;
+    fn path(&self) -> String {
+        "/threads/fork".into()
+    }
+}

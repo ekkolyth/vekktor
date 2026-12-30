@@ -288,6 +288,7 @@ mod tests {
             policy: sandbox::Policy::default(),
             model: "model".into(),
             resume: None,
+            fork: None,
             instructions: String::new(),
             mcp: McpConfig {
                 servers: vec![],

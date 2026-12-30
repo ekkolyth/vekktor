@@ -809,3 +809,65 @@ pub async fn page(
     })
     .await
 }
+
+pub async fn fork(input: protocol::Fork) -> laravel::Result<()> {
+    commands::once(input.command_id, async move {
+        let reply = Message::find_or_fail(input.message_id.0).await?;
+        let original = live_thread(reply.thread_id).await?;
+        if reply.role != Role::Assistant || reply.streaming || reply.hidden || reply.error.is_some()
+        {
+            return Err(ApiError::Invalid("Choose a completed reply.".into()).into());
+        }
+        let now = now();
+        let thread = create!(Thread {
+            id: input.thread_id.0,
+            forked_from: Some(db::Json(protocol::ForkOrigin {
+                thread_id: ThreadId(original.id),
+                message_id: input.message_id
+            })),
+            pending_fork: reply.fork_point.clone(),
+            permission_revision: 1,
+            project_id: original.project_id,
+            worktree_id: original.worktree_id,
+            title: format!("Fork · {}", original.title)
+                .chars()
+                .take(MAX_THREAD_TITLE_LENGTH)
+                .collect::<String>(),
+            provider: original.provider,
+            interaction_mode: original.interaction_mode,
+            model_options: original.model_options.clone(),
+            model: original.model.as_str(),
+            read_at: Some(now),
+            created_at: now,
+            last_message_at: now,
+        })
+        .await?;
+        changes::record(Entity::Thread((&thread).into())).await?;
+        let history = Message::query()
+            .filter(Message::thread_id.eq(original.id))
+            .filter(Message::created_at.le(reply.created_at))
+            .order_by(Message::created_at.asc())
+            .order_by(Message::id.asc())
+            .get()
+            .await?;
+        for row in history {
+            if !row.hidden {
+                let copy = create!(Message {
+                    thread_id: thread.id,
+                    fork_point: row.fork_point.clone(),
+                    role: row.role,
+                    content: row.content.as_str(),
+                    created_at: row.created_at,
+                })
+                .await?;
+                changes::record(Entity::Message((&copy).into())).await?;
+            }
+            if row.id == reply.id {
+                break;
+            }
+        }
+        Ok(())
+    })
+    .await?;
+    Ok(())
+}

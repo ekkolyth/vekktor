@@ -96,7 +96,10 @@ pub async fn run(turn_id: TurnId, factory: &ProviderFactory) -> laravel::Result<
     };
 
     let prompt = Prompt {
-        text: if thread.provider_session_id.is_none() && thread.permission_revision > 0 {
+        text: if thread.provider_session_id.is_none()
+            && thread.pending_fork.is_none()
+            && thread.permission_revision > 0
+        {
             let rows = Message::query()
                 .filter(Message::thread_id.eq(thread.id))
                 .filter(Message::created_at.lt(user_message.created_at))
@@ -584,6 +587,7 @@ async fn session_config(
         sandbox: Arc::from(sandbox::native()),
         model: turn.model.clone(),
         resume: thread.provider_session_id.clone(),
+        fork: thread.pending_fork.as_ref().map(|v| v.0.clone()),
         instructions,
         mcp: McpConfig {
             servers: crate::mcp_servers::enabled(thread.provider.into())?,

@@ -359,6 +359,9 @@ fn message(entity: &Entity<ThreadView>, ix: usize, message_id: MessageId, cx: &A
             });
             use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
             let copy = message.content.clone();
+            let fork_runner = view.runner.clone();
+            let message_id = message.id;
+            let can_fork = !message.streaming && message.error.is_none();
             let share = format!(
                 "{}\n\n{}",
                 thread.map_or("Vekktor", |t| t.title.as_str()),
@@ -402,8 +405,21 @@ fn message(entity: &Entity<ThreadView>, ix: usize, message_id: MessageId, cx: &A
                 .context_menu(move |menu,_,_|{
                     let copy=copy.clone();
                     let share=share.clone();
-                    let mut menu=menu.item(PopupMenuItem::new("Copy reply").on_click(move |_,_,cx|cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(copy.clone()))))
-                        .item(PopupMenuItem::new("Copy for sharing").on_click(move |_,_,cx|cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(share.clone()))));
+                    let runner = fork_runner.clone();
+                    let mut menu = menu.item(PopupMenuItem::new("Copy reply").on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(copy.clone()))
+                    })).item(PopupMenuItem::new("Share as Markdown…").on_click(move |_, window, cx| {
+                        share_reply(share.clone(), window, cx);
+                    }));
+                    if can_fork {
+                        menu = menu.item(PopupMenuItem::new("Fork from this reply").on_click(move |_, window, cx| {
+                            runner_client::send(&runner, runner_client::commands::ForkCmd(protocol::Fork {
+                                command_id: protocol::CommandId::new(),
+                                thread_id: protocol::ThreadId::new(),
+                                message_id,
+                            }), window, cx);
+                        }));
+                    }
                     for url in &links {
                         let url=url.clone();
                         menu=menu.item(PopupMenuItem::new(format!("Source · {url}")).on_click(move |_,_,cx|open_external_link(&url,cx)));
@@ -427,6 +443,35 @@ fn message(entity: &Entity<ThreadView>, ix: usize, message_id: MessageId, cx: &A
     }
 }
 
+fn share_reply(text: String, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) {
+    use gpui_kit::component::{WindowExt as _, notification::Notification};
+    let chosen = cx.prompt_for_new_path(
+        &crate::attachment_preview::download_directory(),
+        Some("reply.md"),
+    );
+    window
+        .spawn(cx, async move |cx| {
+            let Ok(Ok(Some(path))) = chosen.await else {
+                return;
+            };
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+            use std::io::Write as _;
+            let result = options
+                .open(&path)
+                .and_then(|mut file| file.write_all(text.as_bytes()));
+            cx.update(|window, cx| match result {
+                Ok(()) => cx.reveal_path(&path),
+                Err(e) => {
+                    window.push_notification(Notification::error(e.to_string()), cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+}
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -19,7 +19,11 @@ pub(crate) fn build_args(options: &Options) -> Vec<OsString> {
     if let Some(mode) = options.permission_mode {
         args.push(format!("--permission-mode={}", mode.as_arg()).into());
     }
-    if let Some(session) = &options.resume {
+    if let Some((session, reply)) = &options.fork {
+        args.push(format!("--resume={session}").into());
+        args.push("--fork-session".into());
+        args.push(format!("--resume-session-at={reply}").into());
+    } else if let Some(session) = &options.resume {
         args.push(format!("--resume={session}").into());
     }
     if let Some(config) = &options.mcp_config {
@@ -95,11 +99,12 @@ mod tests {
 
     #[test]
     fn resume_and_mcp_config_reach_the_command_line() {
-        let options = Options {
+        let mut options = Options {
             cli_path: "claude".into(),
             cwd: "/".into(),
             model: None,
             resume: Some("session-1".into()),
+            fork: None,
             append_system_prompt: None,
             mcp_config: Some(serde_json::json!({"mcpServers": {}})),
             hooks: Vec::new(),
@@ -128,5 +133,11 @@ mod tests {
                 "stream-json",
             ]
         );
+        options.fork = Some(("original".into(), "reply".into()));
+        let fork = build_args(&options);
+        assert!(fork.iter().any(|arg| arg == "--fork-session"));
+        assert!(fork.iter().any(|arg| arg == "--resume=original"));
+        assert!(fork.iter().any(|arg| arg == "--resume-session-at=reply"));
+        assert!(!fork.iter().any(|arg| arg == "--resume=session-1"));
     }
 }

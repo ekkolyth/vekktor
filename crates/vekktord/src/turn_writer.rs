@@ -81,6 +81,7 @@ pub struct TurnWriter {
     thread_id: Ulid,
     message_id: Ulid,
     stored_session_id: Option<String>,
+    reply_id: Option<String>,
     session_id: Option<String>,
     content: String,
     thinking: Option<String>,
@@ -106,6 +107,7 @@ impl TurnWriter {
             turn_id: turn.id,
             thread_id: thread.id,
             stored_session_id: thread.provider_session_id.clone(),
+            reply_id: None,
             session_id: None,
             content: message.content.clone(),
             thinking: message.thinking.clone(),
@@ -149,6 +151,10 @@ impl TurnWriter {
                 Some(stored) if *stored == id => {}
                 Some(_) => return Some(failed(INVALID_SESSION, false, None)),
             },
+            ProviderEvent::ReplyId(id) => {
+                self.reply_id = Some(id);
+                self.message_dirty = true;
+            }
             ProviderEvent::Usage(usage) => self.usage = Some(usage),
             ProviderEvent::Compacted(data) => self.compaction = Some(data),
             ProviderEvent::Plan(full) => self.plan = Some(full),
@@ -350,7 +356,8 @@ impl Redacted<'_> {
             let mut thread = Thread::find_or_fail(self.writer.thread_id).await?;
             if thread.provider_session_id.is_none() {
                 update!(thread {
-                    provider_session_id: Some(session_id)
+                    provider_session_id: Some(session_id),
+                    pending_fork: None,
                 })
                 .await?;
                 changes::record(Entity::Thread((&thread).into())).await?;
@@ -411,6 +418,12 @@ impl Redacted<'_> {
             let mut message = Message::find_or_fail(self.writer.message_id).await?;
             update!(message {
                 content: self.text(&self.writer.content),
+                fork_point: self
+                    .writer
+                    .stored_session_id
+                    .clone()
+                    .zip(self.writer.reply_id.clone())
+                    .map(db::Json),
                 thinking: self.optional(self.writer.thinking.as_deref()),
                 events_truncated: self.writer.events_truncated,
             })

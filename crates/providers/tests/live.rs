@@ -65,6 +65,7 @@ fn config(cwd: PathBuf, model: &str, mcp_url: String) -> SessionConfig {
         policy: sandbox::Policy::default(),
         model: model.into(),
         resume: None,
+        fork: None,
         instructions: String::new(),
         mcp: McpConfig {
             servers: vec![],

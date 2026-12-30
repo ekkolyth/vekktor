@@ -102,3 +102,42 @@ async fn diff_scopes_include_new_files_but_skip_ignored_files(
     }
     Ok(())
 }
+
+#[laravel::test(app = support::in_temp_home)]
+async fn fork_stops_at_the_reply_and_retries_once(_app: Application) -> laravel::Result<()> {
+    use app::models::{Message, Role, Thread};
+    use laravel::model::{create, update};
+    let seed = support::seed().await?;
+    let mut reply = seed.assistant_message;
+    let command = protocol::Fork {
+        command_id: protocol::CommandId::new(),
+        thread_id: protocol::ThreadId::new(),
+        message_id: protocol::MessageId(reply.id),
+    };
+    assert!(app::threads::fork(command.clone()).await.is_err());
+    update!(reply {
+        error: None,
+        fork_point: Some(laravel::db::Json(("source".to_owned(), "point".to_owned())))
+    })
+    .await?;
+    create!(Message {
+        thread_id: seed.thread.id,
+        role: Role::User,
+        content: "later",
+        created_at: laravel::now().timestamp()
+    })
+    .await?;
+    app::threads::fork(command.clone()).await?;
+    app::threads::fork(command.clone()).await?;
+    let child = Thread::find_or_fail(command.thread_id.0).await?;
+    assert_eq!(child.forked_from.unwrap().0.message_id, command.message_id);
+    assert_eq!(child.pending_fork.unwrap().0.1, "point");
+    assert!(child.provider_session_id.is_none());
+    let rows = Message::query()
+        .filter(Message::thread_id.eq(child.id))
+        .get()
+        .await?;
+    assert!(rows.iter().any(|m| m.content == reply.content));
+    assert!(!rows.iter().any(|m| m.content == "later"));
+    Ok(())
+}

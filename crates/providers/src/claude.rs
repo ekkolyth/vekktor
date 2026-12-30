@@ -256,6 +256,7 @@ impl ClaudeSession {
             cwd: config.cwd,
             model: Some(model),
             resume: config.resume,
+            fork: config.fork,
             append_system_prompt: (!config.instructions.is_empty()).then_some(config.instructions),
             mcp_config: Some(serde_json::json!({"mcpServers":servers})),
             hooks: checklist_hooks(&hook_turn),
@@ -666,6 +667,13 @@ impl Turn {
                     self.pending.extend(updates);
                 }
                 let mut events = self.normalizer.apply(&message, now);
+                if let Message::Assistant(frame) = &message
+                    && frame.parent_tool_use_id.is_none()
+                    && frame.agent_id.is_none()
+                    && let Some(id) = &frame.uuid
+                {
+                    events.push(ProviderEvent::ReplyId(id.clone()));
+                }
                 self.control
                     .has_tasks
                     .store(self.normalizer.has_tasks(), Ordering::SeqCst);

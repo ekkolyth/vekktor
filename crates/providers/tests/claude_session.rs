@@ -47,6 +47,7 @@ fn config(prefix: Vec<OsString>) -> SessionConfig {
         policy: sandbox::Policy::default(),
         model: "claude-sonnet-5-5".into(),
         resume: None,
+        fork: None,
         instructions: "thread rules".into(),
         mcp: McpConfig {
             servers: vec![],

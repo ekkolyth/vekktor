@@ -267,6 +267,7 @@ pub async fn rewind(id: Ulid, input: Rewind) -> laravel::Result<()> {
             let last = turns.last().map_or(thread.created_at, |t| t.created_at);
             update!(thread {
                 provider_session_id: None,
+                pending_fork: None,
                 permission_revision: revision,
                 active_plan: None,
                 continue_at: None,

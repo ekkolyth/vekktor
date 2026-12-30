@@ -20,6 +20,7 @@ fn options(turn: &str, interrupt: &str, report: &std::path::Path, extra: &[&str]
         cwd: std::env::temp_dir(),
         model: Some("claude-sonnet-5-5".into()),
         resume: None,
+        fork: None,
         append_system_prompt: Some("thread rules".into()),
         mcp_config: None,
         hooks: vec![],

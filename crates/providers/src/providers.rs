@@ -51,6 +51,7 @@ pub struct SessionConfig {
     pub policy: sandbox::Policy,
     pub model: String,
     pub resume: Option<String>,
+    pub fork: Option<(String, String)>,
     pub instructions: String,
     pub mcp: McpConfig,
 }
@@ -78,6 +79,7 @@ pub struct Prompt {
 #[derive(Clone, Debug, PartialEq)]
 pub enum ProviderEvent {
     SessionId(String),
+    ReplyId(String),
     /// the assistant message's full current content; the stored content is replaced, never appended to
     Text(String),
     Plan(String),

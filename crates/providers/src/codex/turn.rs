@@ -53,6 +53,7 @@ pub(super) struct Launch {
     pub instructions: Option<String>,
     /// the Codex thread to continue; `None` starts one
     pub resume: Option<String>,
+    pub fork: Option<(String, String)>,
     pub input: Vec<UserInput>,
     pub checklist: Option<ChecklistTurn>,
 }
@@ -232,6 +233,33 @@ impl CodexTurn {
                 Sandbox::DangerFullAccess,
             ),
         };
+        if let Some((thread_id, last_turn_id)) = launch.fork.clone() {
+            self.request(
+                out,
+                "thread/fork",
+                Pending::Thread,
+                to_value(
+                    codex_app_server::generated::clientrequest::ThreadForkParams {
+                        thread_id,
+                        last_turn_id: Some(last_turn_id),
+                        cwd: Some(cwd),
+                        model: Some(model),
+                        approval_policy: Some(policy),
+                        approvals_reviewer: Some(reviewer),
+                        sandbox: Some(sandbox),
+                        developer_instructions: instructions,
+                        base_instructions: None,
+                        config: None,
+                        ephemeral: None,
+                        exclude_turns: Some(false),
+                        model_provider: None,
+                        service_tier: None,
+                        thread_source: None,
+                    },
+                ),
+            );
+            return;
+        }
         match launch.resume.clone() {
             Some(thread_id) => self.request(
                 out,
@@ -660,6 +688,7 @@ impl CodexTurn {
                         wire.native_turn_accepted = true;
                     }
                     self.bind_turn(turn_id, out);
+                    out.events.push(ProviderEvent::ReplyId(turn_id.to_owned()));
                     if let Some(wire) = &mut self.wire {
                         // only the first native turn carried the context in its input
                         if first && wire.context_version == 0 {
@@ -987,6 +1016,7 @@ mod tests {
                 model: "model".into(),
                 instructions: None,
                 resume: None,
+                fork: None,
                 input: Vec::new(),
                 checklist: None,
             },
@@ -1000,6 +1030,19 @@ mod tests {
         let tag = requests(&out)[0].0;
         turn.response(tag, Ok(json!({"turn": {"id": "parent-turn"}})), NOW);
         turn
+    }
+
+    #[test]
+    fn fork_requests_stop_at_the_selected_native_turn() {
+        let mut launch = checklist_launch("empty");
+        launch.fork = Some(("source".into(), "boundary".into()));
+        let mut turn = CodexTurn::new(launch, None);
+        let mut out = Output::default();
+        turn.connect_thread(&mut out);
+        let (_, method, params) = requests(&out)[0];
+        assert_eq!(method, "thread/fork");
+        assert_eq!(params["threadId"], "source");
+        assert_eq!(params["lastTurnId"], "boundary");
     }
 
     #[test]
@@ -1204,6 +1247,7 @@ mod tests {
             model: "model".into(),
             instructions: None,
             resume: None,
+            fork: None,
             input: Vec::new(),
             checklist: Some(ChecklistTurn {
                 turn_id: "turn-1".into(),

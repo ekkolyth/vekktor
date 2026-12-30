@@ -103,6 +103,11 @@ async fn every_client_command_reaches_its_own_daemon_route(app: Application) {
             scope: "working",
             turn_id: None,
         }),
+        route(ForkCmd(protocol::Fork {
+            command_id: protocol::CommandId::new(),
+            thread_id,
+            message_id: MessageId::new(),
+        })),
         route(RewindCmd {
             thread_id,
             body: protocol::Rewind {

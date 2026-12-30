@@ -477,6 +477,7 @@ mod tests {
             cwd: std::env::temp_dir(),
             model: None,
             resume: None,
+            fork: None,
             append_system_prompt: None,
             mcp_config: None,
             hooks: vec![],

@@ -758,6 +758,12 @@ impl Render for ThreadView {
             .child(column("attention-slot").pb_2().child(attention))
             .children(setup_alert.map(|alert| column("setup-alert-slot").pb_2().child(alert)))
             .children(self.drawer(cx))
+            .children(thread.forked_from.as_ref().map(|origin| {
+                let title = store
+                    .thread(origin.thread_id)
+                    .map_or_else(|| origin.thread_id.0.to_string(), |t| t.title.clone());
+                Label::new(format!("Forked from {title}"))
+            }))
             .children(waiting)
             .child(
                 column("composer-slot")

@@ -373,6 +373,7 @@ pub(crate) async fn claude_probe(models: bool) -> Option<Value> {
         cwd,
         model: None,
         resume: None,
+        fork: None,
         append_system_prompt: None,
         mcp_config: None,
         hooks: Vec::new(),

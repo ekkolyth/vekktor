@@ -137,3 +137,8 @@ pub async fn find(
         .collect();
     Ok(Json(matches))
 }
+
+pub async fn fork(request: Request) -> laravel::Result<NoContent> {
+    threads::fork(input::body(&request)?).await?;
+    Ok(NoContent)
+}

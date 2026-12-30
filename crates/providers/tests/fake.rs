@@ -35,6 +35,7 @@ fn config(bearer: &str) -> SessionConfig {
         policy: sandbox::Policy::default(),
         model: "m".into(),
         resume: None,
+        fork: None,
         instructions: "i".into(),
         mcp: McpConfig {
             servers: vec![],

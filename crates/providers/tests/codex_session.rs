@@ -51,6 +51,7 @@ fn config(prefix: Vec<OsString>, resume: Option<String>) -> SessionConfig {
         policy: sandbox::Policy::default(),
         model: "gpt-5.5".into(),
         resume,
+        fork: None,
         instructions: "thread rules".into(),
         mcp: McpConfig {
             servers: vec![],
