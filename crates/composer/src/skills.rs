@@ -316,6 +316,15 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn model_command_stays_in_the_desktop(cx: &mut TestAppContext) {
+        let f = open(cx);
+        type_text(&f, cx, "/model ");
+        press(&f, cx, "enter");
+        assert_eq!(value(&f, cx), "");
+        assert!(f.events.borrow().is_empty());
+    }
+
+    #[gpui_kit::test]
     fn slash_and_history_preserve_the_prompt(cx: &mut TestAppContext) {
         let f = open(cx);
         focus(&f, cx);

@@ -10,7 +10,8 @@ pub use workspace::{Center, Workspace};
 use gpui_kit::{App, actions};
 use serde::Deserialize;
 
-actions!(shell, [Quit, NewThread, OpenRunners]);
+actions!(shell, [Quit, OpenRunners]);
+pub use thread_view::NewThread;
 
 #[derive(Clone, PartialEq, Deserialize, gpui_kit::Action)]
 #[action(namespace = shell, no_json)]

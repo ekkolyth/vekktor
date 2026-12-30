@@ -1,3 +1,4 @@
+pub use composer::NewThread;
 use gpui_kit::StatefulInteractiveElement as _;
 mod activity;
 mod approval_card;

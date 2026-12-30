@@ -45,6 +45,7 @@ use crate::provider_logo::provider_logo;
 use crate::skills::{SkillPicker, mention_start, picker_for, runner_skills, skill_content};
 
 gpui_kit::actions!(composer, [AddAttachments]);
+gpui_kit::actions!(shell, [NewThread]);
 
 pub fn init(_: &mut App) {}
 
@@ -776,7 +777,8 @@ impl Composer {
                     .commands
                     .iter()
                     .map(String::as_str)
-                    .chain(["compact"])
+                    .chain(["compact", "model", "clear"])
+                    .chain(self.provider_lock.map(|_| "fork"))
                 {
                     if !items.iter().any(|s| s.name == name) {
                         items.push(protocol::Skill {
@@ -833,7 +835,7 @@ impl Composer {
         let marker = self.input.read(cx).value().as_bytes()[picker.start] as char;
         let marker = if marker == '/'
             && self.selected_provider == Provider::Codex
-            && skill.name != "compact"
+            && !matches!(skill.name.as_str(), "compact" | "model" | "clear" | "fork")
         {
             '$'
         } else {
@@ -877,12 +879,106 @@ impl Composer {
         self.refresh_picker(cx);
     }
 
+    fn local_command(
+        &mut self,
+        content: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        use gpui_kit::component::{WindowExt as _, notification::Notification};
+        let (command, arg) = content
+            .split_once(char::is_whitespace)
+            .unwrap_or((content, ""));
+        if !matches!(command, "/clear" | "/model" | "/fork") {
+            return false;
+        }
+        if !self.attachments.is_empty() || (command != "/model" && !arg.is_empty()) {
+            window.push_notification(
+                Notification::error("Use this command on its own, without attachments."),
+                cx,
+            );
+            return true;
+        }
+        match command {
+            "/clear" => window.dispatch_action(Box::new(NewThread), cx),
+            "/fork" => {
+                let message_id = self
+                    .runner
+                    .read(cx)
+                    .store()
+                    .read(cx)
+                    .transcript(self.thread_id)
+                    .and_then(|t| {
+                        t.messages.iter().rev().find(|m| {
+                            m.role == protocol::Role::Assistant
+                                && !m.streaming
+                                && m.error.is_none()
+                                && !m.hidden
+                        })
+                    })
+                    .map(|m| m.id);
+                let Some(message_id) = message_id else {
+                    window.push_notification(
+                        Notification::error("Open a thread with a completed reply first."),
+                        cx,
+                    );
+                    return true;
+                };
+                runner_client::send(
+                    &self.runner,
+                    runner_client::commands::ForkCmd(protocol::Fork {
+                        command_id: protocol::CommandId::new(),
+                        thread_id: ThreadId::new(),
+                        message_id,
+                    }),
+                    window,
+                    cx,
+                );
+            }
+            _ => {
+                let model = arg.trim();
+                if !model.is_empty() {
+                    let (_, index, provider) = model_items(
+                        self.runner.read(cx).store().read(cx),
+                        self.provider_lock,
+                        model,
+                    );
+                    if index.is_none() {
+                        window.push_notification(
+                            Notification::error("Choose an available model."),
+                            cx,
+                        );
+                        return true;
+                    }
+                    self.model = model.to_owned();
+                    self.selected_provider = provider;
+                    self.model_options = Default::default();
+                    self.model_select.update(cx, |select, cx| {
+                        select.set_selected_value(&(provider, model.to_owned()), window, cx)
+                    });
+                } else {
+                    self.model_select
+                        .update(cx, |select, cx| select.focus(window, cx));
+                }
+            }
+        }
+        self.picker = None;
+        self.input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.persist(None, cx);
+        cx.notify();
+        true
+    }
+
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(answering) = self.answering {
             self.answer(answering, window, cx);
             return;
         }
         let content = self.input.read(cx).value().trim().to_string();
+        if self.local_command(&content, window, cx) {
+            return;
+        }
         // the daemon refuses a message without text, attachments or not
         if content.is_empty() {
             return;
