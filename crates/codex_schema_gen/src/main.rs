@@ -16,6 +16,12 @@ pub const ROOTS: &[&str] = &[
     "GetAccountRateLimitsResponse",
     "ThreadDeleteResponse",
     "LoginAccountResponse",
+    "ThreadBackgroundTerminalsListParams",
+    "ThreadBackgroundTerminalsListResponse",
+    "ThreadBackgroundTerminalsTerminateParams",
+    "ThreadBackgroundTerminalsTerminateResponse",
+    "ThreadBackgroundTerminalsCleanParams",
+    "ThreadBackgroundTerminalsCleanResponse",
 ];
 
 pub fn generate(schema_dir: &Path) -> anyhow::Result<String> {

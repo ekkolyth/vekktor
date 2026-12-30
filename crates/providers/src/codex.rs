@@ -33,6 +33,7 @@ use turn::{Action, CodexTurn, Launch, Output};
 
 pub mod normalize;
 pub mod tasks;
+mod terminals;
 mod turn;
 
 const BEARER_ENV: &str = "VKTR_MCP_BEARER";
@@ -150,6 +151,7 @@ struct CodexSession {
 /// its handles only while it is still the newest turn, so `generation` counts the sends.
 #[derive(Default)]
 struct Handles {
+    terminals: Option<terminals::Control>,
     target: Option<(std::sync::Weak<CodexClient>, String, String)>,
     generation: u64,
     group: Option<Arc<platform::ProcessGroup>>,
@@ -275,6 +277,8 @@ impl Session for CodexSession {
             );
             let start = turn.start();
             let mut run = Run {
+                saw_terminal: false,
+                terminals: vec![],
                 notifications: client.notifications().boxed(),
                 server_requests: client.server_requests().boxed(),
                 client: Some(Arc::new(client)),
@@ -303,6 +307,18 @@ impl Session for CodexSession {
                 }
             })
             .boxed())
+        }
+        .boxed()
+    }
+
+    fn stop_background(&mut self, ids: Vec<String>) -> BoxFuture<'_, anyhow::Result<()>> {
+        let control = self.handles.lock().expect("handles lock").terminals.clone();
+        async move {
+            if let Some(control) = control {
+                control.stop(&ids).await
+            } else {
+                self.interrupt().await
+            }
         }
         .boxed()
     }
@@ -370,6 +386,8 @@ type Reply = (u64, Result<Value, RequestError>);
 /// One turn's stream: runs `app-server` until the turn ends, Codex goes silent past `stall`, or
 /// `interrupt()` stops it.
 struct Run {
+    saw_terminal: bool,
+    terminals: Vec<crate::TaskUpdate>,
     /// `None` once the turn has ended and the process is shut down
     client: Option<Arc<CodexClient>>,
     notifications: BoxStream<'static, ServerNotification>,
@@ -404,6 +422,10 @@ enum Step {
 
 impl Run {
     async fn advance(&mut self) {
+        if !self.terminals.is_empty() {
+            self.poll_terminals().await;
+            return;
+        }
         let step = tokio::select! {
             biased;
             () = self.wake.notified() => Step::Interrupt,
@@ -436,7 +458,24 @@ impl Run {
             Step::Silent if !self.asks.is_empty() => return,
             Step::Interrupt => self.turn.interrupt(now),
             Step::Silent => self.turn.fail(AGENT_STOPPED_RESPONDING.to_owned(), now),
-            Step::Notification(Some(frame)) => self.turn.notification(&frame, now),
+            Step::Notification(Some(frame)) => {
+                use codex_app_server::{
+                    generated::servernotification::ThreadItem,
+                    view::{self, Event},
+                };
+                if let Event::ItemStarted(p) = view::event(&frame)
+                    && matches!(
+                        &p.item,
+                        ThreadItem::Variant6 {
+                            process_id: Some(_),
+                            ..
+                        }
+                    )
+                {
+                    self.saw_terminal = true;
+                }
+                self.turn.notification(&frame, now)
+            }
             Step::Reply((tag, Ok(value))) => self.turn.response(tag, Ok(value), now),
             Step::Reply((tag, Err(RequestError::Rpc(rpc)))) => {
                 self.turn.response(tag, Err(rpc), now)
@@ -460,6 +499,12 @@ impl Run {
         }
         self.dispatch(out);
         if self.turn.finished() {
+            if self.saw_terminal
+                && matches!(self.pending.back(), Some(ProviderEvent::Completed))
+                && self.watch_terminals().await
+            {
+                return;
+            }
             self.shut_down().await;
         }
     }
@@ -586,6 +631,7 @@ impl Run {
         let mut handles = self.handles.lock().expect("handles lock");
         if handles.generation == self.generation {
             handles.target = None;
+            handles.terminals = None;
             handles.group = None;
             handles.interrupt = None;
         }

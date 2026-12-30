@@ -39507,3 +39507,143 @@ pub enum LoginAccountResponse {
     AmazonBedrock,
 }
 }
+pub mod threadbackgroundterminalslistparams {
+///`ThreadBackgroundTerminalsListParams`
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct ThreadBackgroundTerminalsListParams {
+    ///Opaque pagination cursor returned by a previous call.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub cursor: ::std::option::Option<::std::string::String>,
+    ///Optional page size.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub limit: ::std::option::Option<u32>,
+    #[serde(rename = "threadId")]
+    pub thread_id: ::std::string::String,
+}
+}
+pub mod threadbackgroundterminalslistresponse {
+///`LegacyAppPathString`
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+#[serde(transparent)]
+pub struct LegacyAppPathString(pub ::std::string::String);
+impl ::std::ops::Deref for LegacyAppPathString {
+    type Target = ::std::string::String;
+    fn deref(&self) -> &::std::string::String {
+        &self.0
+    }
+}
+impl ::std::convert::From<LegacyAppPathString> for ::std::string::String {
+    fn from(value: LegacyAppPathString) -> Self {
+        value.0
+    }
+}
+impl ::std::convert::From<::std::string::String> for LegacyAppPathString {
+    fn from(value: ::std::string::String) -> Self {
+        Self(value)
+    }
+}
+impl ::std::fmt::Display for LegacyAppPathString {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+impl ::std::str::FromStr for LegacyAppPathString {
+    type Err = ::std::convert::Infallible;
+    fn from_str(value: &str) -> ::std::result::Result<Self, Self::Err> {
+        Ok(Self(value.to_string()))
+    }
+}
+///`ThreadBackgroundTerminal`
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct ThreadBackgroundTerminal {
+    pub command: ::std::string::String,
+    #[serde(
+        rename = "cpuPercent",
+        skip_serializing_if = "::std::option::Option::is_none"
+    )]
+    pub cpu_percent: ::std::option::Option<f64>,
+    pub cwd: LegacyAppPathString,
+    #[serde(rename = "itemId")]
+    pub item_id: ::std::string::String,
+    #[serde(rename = "osPid", skip_serializing_if = "::std::option::Option::is_none")]
+    pub os_pid: ::std::option::Option<u32>,
+    #[serde(rename = "processId")]
+    pub process_id: ::std::string::String,
+    #[serde(rename = "rssKb", skip_serializing_if = "::std::option::Option::is_none")]
+    pub rss_kb: ::std::option::Option<u64>,
+}
+///`ThreadBackgroundTerminalsListResponse`
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct ThreadBackgroundTerminalsListResponse {
+    pub data: ::std::vec::Vec<ThreadBackgroundTerminal>,
+    ///Opaque cursor to pass to the next call to continue after the last item. If None, there are no more items to return.
+    #[serde(
+        rename = "nextCursor",
+        skip_serializing_if = "::std::option::Option::is_none"
+    )]
+    pub next_cursor: ::std::option::Option<::std::string::String>,
+}
+}
+pub mod threadbackgroundterminalsterminateparams {
+///`ThreadBackgroundTerminalsTerminateParams`
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct ThreadBackgroundTerminalsTerminateParams {
+    #[serde(rename = "processId")]
+    pub process_id: ::std::string::String,
+    #[serde(rename = "threadId")]
+    pub thread_id: ::std::string::String,
+}
+}
+pub mod threadbackgroundterminalsterminateresponse {
+///`ThreadBackgroundTerminalsTerminateResponse`
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct ThreadBackgroundTerminalsTerminateResponse {
+    pub terminated: bool,
+}
+}
+pub mod threadbackgroundterminalscleanparams {
+///`ThreadBackgroundTerminalsCleanParams`
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct ThreadBackgroundTerminalsCleanParams {
+    #[serde(rename = "threadId")]
+    pub thread_id: ::std::string::String,
+}
+}
+pub mod threadbackgroundterminalscleanresponse {
+///`ThreadBackgroundTerminalsCleanResponse`
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+#[serde(transparent)]
+pub struct ThreadBackgroundTerminalsCleanResponse(
+    pub ::serde_json::Map<::std::string::String, ::serde_json::Value>,
+);
+impl ::std::ops::Deref for ThreadBackgroundTerminalsCleanResponse {
+    type Target = ::serde_json::Map<::std::string::String, ::serde_json::Value>;
+    fn deref(&self) -> &::serde_json::Map<::std::string::String, ::serde_json::Value> {
+        &self.0
+    }
+}
+impl ::std::convert::From<ThreadBackgroundTerminalsCleanResponse>
+for ::serde_json::Map<::std::string::String, ::serde_json::Value> {
+    fn from(value: ThreadBackgroundTerminalsCleanResponse) -> Self {
+        value.0
+    }
+}
+impl ::std::convert::From<::serde_json::Map<::std::string::String, ::serde_json::Value>>
+for ThreadBackgroundTerminalsCleanResponse {
+    fn from(
+        value: ::serde_json::Map<::std::string::String, ::serde_json::Value>,
+    ) -> Self {
+        Self(value)
+    }
+}
+}
