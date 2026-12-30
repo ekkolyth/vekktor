@@ -217,6 +217,11 @@ jobs:
                   path: dist/Vekktor-${{ needs.prep.outputs.version }}-x86_64-setup.exe
 
     release:
+        permissions:
+            contents: read
+            id-token: write
+            attestations: write
+            artifact-metadata: write
         needs: [prep, build-macos, build-linux, build-windows]
         runs-on: ubuntu-latest
         steps:
@@ -250,6 +255,10 @@ jobs:
                   path: src
                   sparse-checkout: CHANGELOG.md
                   sparse-checkout-cone-mode: false
+            - name: Attest desktop installers
+              uses: actions/attest-build-provenance@v4
+              with:
+                  subject-path: assets/Vekktor-*
             - name: Release notes
               env:
                   VERSION: ${{ needs.prep.outputs.version }}

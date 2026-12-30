@@ -70,6 +70,9 @@ impl Workspace {
         ];
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
+        if !cfg!(debug_assertions) {
+            crate::updates::check(window, cx);
+        }
         let mut workspace = Workspace {
             badge: 0,
             notices: None,
