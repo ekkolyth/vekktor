@@ -21,6 +21,10 @@ pub fn configure() -> ApplicationBuilder {
         })
         .with_ticks(|ticks, _| {
             ticks
+                .every(60.minutes(), crate::thread_lifecycle::purge)
+                .name("purge-archives")
+                .when(|host| host.is_worker());
+            ticks
                 .every(10.minutes(), attachments_prune)
                 .name("prune-attachments")
                 .when(|host| host.is_worker());

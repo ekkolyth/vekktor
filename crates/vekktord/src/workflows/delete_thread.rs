@@ -102,7 +102,7 @@ pub async fn close_session(thread_id: ThreadId, factory: &ProviderFactory) -> la
 pub async fn remove_folders(thread_id: ThreadId) -> laravel::Result<()> {
     let home = git::runner_home();
     let thread = thread_id.0.to_string();
-    for folder in ["chats", "attachments", "secrets"] {
+    for folder in ["chats", "attachments", "secrets", "archives"] {
         match tokio::fs::remove_dir_all(home.join(folder).join(&thread)).await {
             Err(error) if error.kind() != ErrorKind::NotFound => return Err(error.into()),
             _ => {}

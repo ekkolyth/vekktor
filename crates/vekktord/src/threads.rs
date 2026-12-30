@@ -314,6 +314,7 @@ pub async fn start_thread_turn(
     if let Some(worktree_id) = thread.worktree_id {
         let mut worktree = Worktree::find_or_fail(worktree_id).await?;
         if worktree.removed_at.is_some() {
+            crate::archive::restore_branch(thread, &worktree).await?;
             let restored = worktrees::restore(worktree).await?;
             // Outside the transaction, so `resume_setup` can tell whether a waiting run took it.
             db::after_commit(async move || worktrees::resume_setup(restored.id).await).await?;
