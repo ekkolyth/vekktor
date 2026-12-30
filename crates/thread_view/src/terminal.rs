@@ -412,7 +412,11 @@ impl ThreadView {
             })))
             .child(controls("Hide").on_click(cx.listener(|v, _, w, cx| v.toggle_terminal(w, cx))))
             .child(controls("Close").on_click(cx.listener(|v, _, w, cx| v.close_pane(w, cx))));
-        let mut root = v_flex().gap_1().child(bar);
+        let mut root = v_flex()
+            .w_full()
+            .flex_shrink_0()
+            .gap_1()
+            .child(bar.flex_shrink_0());
         if d.options {
             let mut tools = h_flex()
                 .flex_wrap()
@@ -614,6 +618,7 @@ impl ThreadView {
             root.child(
                 panes
                     .id("terminal-panes")
+                    .items_stretch()
                     .w_full()
                     .h(px(d.height as f32))
                     .track_focus(&d.focus)

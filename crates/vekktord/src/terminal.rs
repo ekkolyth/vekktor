@@ -79,14 +79,14 @@ fn size(cols: u16, rows: u16) -> PtySize {
     }
 }
 
-fn start(path: PathBuf, git_dir: PathBuf) -> anyhow::Result<Shell> {
+fn start(path: PathBuf, git_dir: PathBuf, runner_home: PathBuf) -> anyhow::Result<Shell> {
     #[cfg(target_os = "linux")]
     platform::check_provider_isolation()?;
     let home = platform::user_home().ok_or_else(|| anyhow::anyhow!("Missing home directory"))?;
     let policy = sandbox::Policy {
         writable: vec![path.clone()],
         readable: vec![git_dir, path.join(".git")],
-        hidden: vec![git::resolved(&home), git::runner_home()],
+        hidden: vec![git::resolved(&home), runner_home],
         memory_max_bytes: Some(512 * 1024 * 1024),
         allow_network: false,
     };
@@ -217,6 +217,7 @@ pub async fn handle(
     } else {
         None
     };
+    let runner_home = git::runner_home();
     let result = tokio::task::spawn_blocking(move || -> anyhow::Result<TerminalOutput> {
         let mut sessions = SESSIONS.lock().unwrap();
         let key = (id, tab);
@@ -239,7 +240,7 @@ pub async fn handle(
             && !sessions.contains_key(&key)
         {
             anyhow::ensure!(sessions.len() < 16, "Terminal limit reached");
-            sessions.insert(key, start(path, dir)?);
+            sessions.insert(key, start(path, dir, runner_home)?);
         }
         let shell = sessions
             .get_mut(&key)
