@@ -18,7 +18,10 @@ pub struct StreamQuery {
     pub after: i64,
 }
 
-pub async fn stream(Query(query): Query<StreamQuery>) -> laravel::Result<EventStream> {
+pub async fn stream(
+    laravel::auth::Authenticated(user): laravel::auth::Authenticated<crate::auth::SessionUser>,
+    Query(query): Query<StreamQuery>,
+) -> laravel::Result<EventStream> {
     // an outage of the jobs table must not refuse the stream
     if let Err(error) = (RefreshPrLinks { thread_id: None }).dispatch().await {
         tracing::error!(%error, "failed to queue pr link refresh");
@@ -30,7 +33,7 @@ pub async fn stream(Query(query): Query<StreamQuery>) -> laravel::Result<EventSt
 
     // a frame that fails to encode ends the stream, so the client resumes from the last change
     // it received instead of skipping this one
-    let events = frames(query.after).scan((), |(), frame| {
+    let events = session_frames(query.after, user.session_id).scan((), |(), frame| {
         future::ready(match frame_event(&frame) {
             Ok(event) => Some(event),
             Err(error) => {
@@ -144,5 +147,21 @@ pub fn frame_event(frame: &StreamFrame) -> laravel::Result<Event> {
     Ok(match frame {
         StreamFrame::Change(change) => event.id(change.sequence.to_string()),
         StreamFrame::ToolProgress { .. } | StreamFrame::SnapshotRequired => event,
+    })
+}
+
+pub fn session_frames(cursor: i64, id: laravel::str::Ulid) -> impl Stream<Item = StreamFrame> {
+    frames(cursor).take_until(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            match crate::models::RunnerSession::find(id).await {
+                Ok(Some(session))
+                    if session.revoked_at.is_none()
+                        && session
+                            .expires_at
+                            .is_none_or(|at| at > laravel::now().timestamp()) => {}
+                _ => break,
+            }
+        }
     })
 }

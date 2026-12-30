@@ -62,6 +62,7 @@ pub async fn issue_session(label: &str) -> laravel::Result<String> {
     create!(RunnerSession {
         token_hash: hash_token(&token),
         label,
+        expires_at: Some(laravel::now().timestamp() + 720.hours()),
         created_at: laravel::now()
     })
     .await?;

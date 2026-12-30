@@ -476,3 +476,24 @@ async fn turn_usage_and_compaction_survive_separate_flushes(
     );
     Ok(())
 }
+
+#[laravel::test]
+async fn revocation_ends_an_open_stream(app: Application) -> laravel::Result<()> {
+    app::auth::issue_session("test").await?;
+    let id = app::models::RunnerSession::query()
+        .first()
+        .await?
+        .unwrap()
+        .id;
+    let mut stream = std::pin::pin!(app::http::handlers::changes::session_frames(0, id));
+    record_many(1).await?;
+    assert!(stream.next().await.is_some());
+    app.command("session:revoke --all").await;
+    assert!(
+        tokio::time::timeout(Duration::from_secs(8), stream.next())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    Ok(())
+}
