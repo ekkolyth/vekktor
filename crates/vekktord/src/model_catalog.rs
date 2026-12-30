@@ -36,14 +36,54 @@ async fn codex_models() -> Option<Vec<Value>> {
     result.ok().flatten()
 }
 
-pub async fn discover(provider: Provider, version: Option<&str>) -> Vec<AvailableModel> {
+pub async fn discover(
+    provider: Provider,
+    version: Option<&str>,
+) -> (Vec<AvailableModel>, Vec<String>) {
+    let mut commands = vec![];
     let rows = match provider {
-        Provider::Claude => usage::claude_probe(true)
-            .await
-            .and_then(|v| v.as_array().cloned()),
+        Provider::Claude => usage::claude_probe(true).await.and_then(|v| {
+            for item in v["commands"].as_array().into_iter().flatten() {
+                let Some(name) = item["name"].as_str().or_else(|| item.as_str()) else {
+                    continue;
+                };
+                let name = name.trim_start_matches('/');
+                if !name.is_empty()
+                    && !matches!(
+                        name,
+                        "login"
+                            | "logout"
+                            | "exit"
+                            | "quit"
+                            | "terminal-setup"
+                            | "config"
+                            | "status"
+                            | "theme"
+                            | "doctor"
+                            | "vim"
+                            | "install"
+                            | "resume"
+                            | "permissions"
+                            | "add-dir"
+                            | "upgrade"
+                            | "release-notes"
+                            | "ide"
+                            | "mcp"
+                            | "hooks"
+                            | "help"
+                    )
+                    && item["isHidden"] != true
+                    && item["type"] != "local-jsx"
+                {
+                    commands.push(name.to_owned());
+                }
+            }
+            v["models"].as_array().cloned()
+        }),
         Provider::Codex => codex_models().await,
     };
-    rows.unwrap_or_default()
+    let models = rows
+        .unwrap_or_default()
         .iter()
         .filter_map(|row| parse(provider, row))
         .map(|mut model| {
@@ -56,7 +96,8 @@ pub async fn discover(provider: Provider, version: Option<&str>) -> Vec<Availabl
             }
             model
         })
-        .collect()
+        .collect();
+    (models, commands)
 }
 
 fn parts(version: &str) -> Option<[u32; 3]> {

@@ -398,7 +398,7 @@ pub(crate) async fn claude_probe(models: bool) -> Option<Value> {
     let read = laravel::task::timeout(READ_TIMEOUT_SECONDS.seconds(), async {
         let query = Query::start(options).await?;
         let response = if models {
-            Ok(query.models().clone())
+            Ok(serde_json::json!({"models":query.models(),"commands":query.commands()}))
         } else {
             query.control("get_usage", serde_json::Map::new()).await
         };

@@ -13,6 +13,8 @@ pub struct ProviderStatus {
     pub latest_version: Option<String>,
     pub pinned_version: Option<String>,
     #[default]
+    pub commands: Json<Vec<String>>,
+    #[default]
     pub models: Json<Vec<protocol::AvailableModel>>,
     pub skills: Json<Vec<protocol::Skill>>,
     pub usage: Option<Json<protocol::ProviderUsage>>,
@@ -24,7 +26,7 @@ impl TryFrom<&ProviderStatus> for protocol::ProviderStatus {
 
     fn try_from(status: &ProviderStatus) -> laravel::Result<Self> {
         Ok(Self {
-            commands: Vec::new(),
+            commands: status.commands.0.clone(),
             provider: status.provider.parse()?,
             signed_in: status.signed_in,
             account: status.account.clone(),

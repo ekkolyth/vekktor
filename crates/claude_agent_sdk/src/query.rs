@@ -210,6 +210,7 @@ impl Inner {
 }
 
 pub struct Query {
+    commands: Value,
     models: Value,
     inner: Arc<Inner>,
     messages: Mutex<Option<mpsc::UnboundedReceiver<Result<Message>>>>,
@@ -242,6 +243,7 @@ impl Query {
             max_buffer_size: options.max_buffer_size,
         });
         let mut query = Query {
+            commands: Value::Null,
             models: Value::Null,
             inner: Arc::clone(&inner),
             messages: Mutex::new(Some(message_receiver)),
@@ -270,10 +272,17 @@ impl Query {
             request["forwardSubagentText"] = Value::Bool(true);
         }
         let mut init = inner.control_request("initialize", request).await?;
+        query.commands = init
+            .get_mut("commands")
+            .map(Value::take)
+            .unwrap_or_default();
         query.models = init.get_mut("models").map(Value::take).unwrap_or_default();
         Ok(query)
     }
 
+    pub fn commands(&self) -> &Value {
+        &self.commands
+    }
     pub fn models(&self) -> &Value {
         &self.models
     }
