@@ -101,7 +101,15 @@ fn start(path: PathBuf, git_dir: PathBuf) -> anyhow::Result<Shell> {
         });
     anyhow::ensure!(shell.is_absolute(), "Expected absolute shell path");
     let wrapped = sandbox::native().wrap(&shell, &[], &path, &policy)?;
-    let mut command = CommandBuilder::new(wrapped.program);
+    let mut command = CommandBuilder::new(&wrapped.program);
+    #[cfg(target_os = "linux")]
+    {
+        anyhow::ensure!(
+            wrapped.program == std::path::Path::new("systemd-run"),
+            "Terminal requires a systemd scope"
+        );
+        command.args(["-p", "TasksMax=128"]);
+    }
     command.args(wrapped.args);
     command.cwd(&path);
     command.env_clear();
@@ -156,12 +164,21 @@ fn start(path: PathBuf, git_dir: PathBuf) -> anyhow::Result<Shell> {
     })
 }
 
+fn idle_timeout(setting: Option<&str>) -> Duration {
+    let minutes = setting
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|minutes| (1..=1440).contains(minutes))
+        .unwrap_or(30);
+    Duration::from_secs(minutes * 60)
+}
+
 pub async fn sweep() -> laravel::Result<()> {
-    tokio::task::spawn_blocking(|| {
+    let timeout = idle_timeout(std::env::var("VKTR_TERMINAL_IDLE_MINUTES").ok().as_deref());
+    tokio::task::spawn_blocking(move || {
         SESSIONS
             .lock()
             .unwrap()
-            .retain(|_, shell| shell.last.elapsed() < Duration::from_secs(1800))
+            .retain(|_, shell| shell.last.elapsed() < timeout)
     })
     .await?;
     Ok(())
@@ -211,6 +228,13 @@ pub async fn handle(
                 exited: true,
             });
         }
+        if common.is_some()
+            && sessions
+                .get(&key)
+                .is_some_and(|shell| shell.replay.lock().unwrap().exited)
+        {
+            sessions.remove(&key);
+        }
         if let Some(dir) = common
             && !sessions.contains_key(&key)
         {
@@ -252,4 +276,13 @@ fn replay_resumes_without_duplicates() {
     let first = log.read(0);
     log.append(b"second");
     assert_eq!(log.read(first.offset).bytes, b"second");
+}
+
+#[test]
+fn terminal_idle_timeout_accepts_one_minute_to_one_day() {
+    assert_eq!(idle_timeout(Some("1")).as_secs(), 60);
+    assert_eq!(idle_timeout(Some("1440")).as_secs(), 86400);
+    for invalid in [None, Some(""), Some("0"), Some("1441"), Some("-1")] {
+        assert_eq!(idle_timeout(invalid).as_secs(), 1800);
+    }
 }
