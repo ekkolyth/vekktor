@@ -1171,3 +1171,13 @@ impl Command for ForkCmd {
         "/threads/fork".into()
     }
 }
+
+#[derive(Serialize)]
+pub struct SearchMessages(pub protocol::Search);
+impl Command for SearchMessages {
+    type Response = Vec<ThreadId>;
+    const METHOD: Method = Method::POST;
+    fn path(&self) -> String {
+        "/threads/search".into()
+    }
+}

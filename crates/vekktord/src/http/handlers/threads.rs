@@ -142,3 +142,8 @@ pub async fn fork(request: Request) -> laravel::Result<NoContent> {
     threads::fork(input::body(&request)?).await?;
     Ok(NoContent)
 }
+
+pub async fn search(request: Request) -> laravel::Result<Json<Vec<ThreadId>>> {
+    let input: protocol::Search = input::body(&request)?;
+    Ok(Json(threads::search_messages(&input.query).await?))
+}

@@ -37,6 +37,9 @@ pub struct Workspace {
     badge: usize,
     notices: Option<std::collections::HashSet<(Ulid, &'static str)>>,
     search: Entity<InputState>,
+    search_task: Option<gpui_kit::Task<()>>,
+    message_hits: std::collections::HashSet<protocol::ThreadId>,
+    search_failed: bool,
     runners: Entity<RunnerList>,
     thread_list: Entity<ThreadList>,
     center: Center,
@@ -54,8 +57,9 @@ impl Workspace {
         Theme::sync_system_appearance(Some(window), cx);
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search threads"));
         let subscriptions = vec![
-            cx.subscribe(&search, |_, _, event, cx| {
+            cx.subscribe(&search, |this, _, event, cx| {
                 if matches!(event, InputEvent::Change) {
+                    this.search_messages(cx);
                     cx.notify()
                 }
             }),
@@ -77,6 +81,9 @@ impl Workspace {
             badge: 0,
             notices: None,
             search,
+            search_task: None,
+            message_hits: Default::default(),
+            search_failed: false,
             runners,
             thread_list,
             center: Center::Empty,
@@ -99,6 +106,7 @@ impl Workspace {
             return;
         }
         self.watched_runner = id;
+        self.search_messages(cx);
         self.notices = None;
         self.center = Center::Empty;
         self.thread_list
@@ -108,6 +116,36 @@ impl Workspace {
             // the banner follows the connection, the header the providers' sign-in state
             cx.observe(&store, |_, _, cx| cx.notify())
         });
+    }
+
+    fn search_messages(&mut self, cx: &mut Context<Self>) {
+        self.search_task = None;
+        self.message_hits.clear();
+        self.search_failed = false;
+        let query = self.search.read(cx).value().trim().to_owned();
+        let Some(runner) = self.runners.read(cx).active().filter(|_| !query.is_empty()) else {
+            return;
+        };
+        self.search_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(180))
+                .await;
+            let task = runner.update(cx, |r, cx| {
+                r.send(
+                    runner_client::commands::SearchMessages(protocol::Search { query }),
+                    cx,
+                )
+            });
+            let hits = task.await;
+            this.update(cx, |v, cx| {
+                match hits {
+                    Ok(ids) => v.message_hits.extend(ids),
+                    Err(_) => v.search_failed = true,
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
     }
 
     fn switch_runner(&mut self, action: &SwitchRunner, _: &mut Window, cx: &mut Context<Self>) {
@@ -374,47 +412,51 @@ impl Render for Workspace {
         let header = header.when(!self.sidebar_collapsed && has_runners, |h| {
             use protocol::Notify;
             let prefs = self.runners.read(cx).alerts();
-            h.child(Input::new(&self.search)).child(
-                h_flex()
-                    .gap_1()
-                    .child(
-                        Button::new("alerts")
-                            .small()
-                            .ghost()
-                            .label(format!("Alerts · {:?}", prefs.mode))
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                v.runners.update(cx, |list, cx| {
-                                    let mut prefs = list.alerts();
-                                    prefs.mode = match prefs.mode {
-                                        Notify::Off => Notify::System,
-                                        Notify::System => Notify::Sound,
-                                        Notify::Sound => Notify::Both,
-                                        Notify::Both => Notify::Off,
-                                    };
-                                    list.set_alerts(prefs, cx);
-                                })
-                            })),
-                    )
-                    .when(prefs.mode != Notify::Off, |row| {
-                        row.child(
-                            Button::new("alerts-input")
+            h.child(Input::new(&self.search))
+                .when(self.search_failed, |h| {
+                    h.child(Label::new("Message search unavailable"))
+                })
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .child(
+                            Button::new("alerts")
                                 .small()
                                 .ghost()
-                                .label(if prefs.only_needs_input {
-                                    "Input only"
-                                } else {
-                                    "All events"
-                                })
+                                .label(format!("Alerts · {:?}", prefs.mode))
                                 .on_click(cx.listener(|v, _, _, cx| {
                                     v.runners.update(cx, |list, cx| {
                                         let mut prefs = list.alerts();
-                                        prefs.only_needs_input = !prefs.only_needs_input;
+                                        prefs.mode = match prefs.mode {
+                                            Notify::Off => Notify::System,
+                                            Notify::System => Notify::Sound,
+                                            Notify::Sound => Notify::Both,
+                                            Notify::Both => Notify::Off,
+                                        };
                                         list.set_alerts(prefs, cx);
                                     })
                                 })),
                         )
-                    }),
-            )
+                        .when(prefs.mode != Notify::Off, |row| {
+                            row.child(
+                                Button::new("alerts-input")
+                                    .small()
+                                    .ghost()
+                                    .label(if prefs.only_needs_input {
+                                        "Input only"
+                                    } else {
+                                        "All events"
+                                    })
+                                    .on_click(cx.listener(|v, _, _, cx| {
+                                        v.runners.update(cx, |list, cx| {
+                                            let mut prefs = list.alerts();
+                                            prefs.only_needs_input = !prefs.only_needs_input;
+                                            list.set_alerts(prefs, cx);
+                                        })
+                                    })),
+                            )
+                        }),
+                )
         });
         let sections_block = self
             .thread_list
@@ -456,7 +498,11 @@ impl Render for Workspace {
                     .collapsible(SidebarCollapsible::Icon)
                     .collapsed(self.sidebar_collapsed)
                     .header(header)
-                    .children(self.thread_list.read(cx).filtered_groups(query.trim(), cx))
+                    .children(self.thread_list.read(cx).filtered_groups(
+                        query.trim(),
+                        &self.message_hits,
+                        cx,
+                    ))
                     .when_some(
                         sections_block.filter(|_| !self.sidebar_collapsed),
                         |sidebar, block| {

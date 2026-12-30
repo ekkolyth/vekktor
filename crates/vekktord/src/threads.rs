@@ -873,3 +873,19 @@ pub async fn fork(input: protocol::Fork) -> laravel::Result<()> {
     .await?;
     Ok(())
 }
+
+pub async fn search_messages(query: &str) -> laravel::Result<Vec<ThreadId>> {
+    let needle = query.trim();
+    if needle.is_empty() {
+        return Ok(Vec::new());
+    }
+    if needle.len() > 1024 {
+        return Err(ApiError::Invalid("Search for a shorter phrase.".into()).into());
+    }
+    let rows = db::query!("SELECT DISTINCT m.thread_id FROM messages m JOIN threads t ON t.id = m.thread_id WHERE t.deleted_at IS NULL AND m.hidden = 0 AND instr(lower(m.content), lower({needle})) > 0").select().await?;
+    let mut threads = Vec::with_capacity(rows.len());
+    for row in rows {
+        threads.push(ThreadId(row.try_get::<Ulid>("thread_id")?));
+    }
+    Ok(threads)
+}

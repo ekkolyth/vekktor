@@ -131,9 +131,14 @@ impl ThreadList {
 
     /// Chats, then one group per project; empty groups are left out.
     pub fn groups(&self, cx: &App) -> Vec<SidebarGroup<ThreadRows>> {
-        self.filtered_groups("", cx)
+        self.filtered_groups("", &HashSet::new(), cx)
     }
-    pub fn filtered_groups(&self, query: &str, cx: &App) -> Vec<SidebarGroup<ThreadRows>> {
+    pub fn filtered_groups(
+        &self,
+        query: &str,
+        message_hits: &HashSet<ThreadId>,
+        cx: &App,
+    ) -> Vec<SidebarGroup<ThreadRows>> {
         let Some(runner) = &self.runner else {
             return Vec::new();
         };
@@ -142,7 +147,20 @@ impl ThreadList {
             let query = query.to_lowercase();
             let mut matches: Vec<_> = store
                 .threads()
-                .filter(|t| t.title.to_lowercase().contains(&query))
+                .filter(|t| {
+                    let matches = |s: &str| s.to_lowercase().contains(&query);
+                    message_hits.contains(&t.id)
+                        || matches(&t.title)
+                        || t.project_id
+                            .and_then(|id| store.project(id))
+                            .is_some_and(|p| matches(&p.name) || matches(&p.key))
+                        || t.worktree_id
+                            .and_then(|id| store.worktree(id))
+                            .is_some_and(|w| matches(&w.branch))
+                        || store.pr_links(t.id).iter().any(|pr| {
+                            matches(&pr.url) || matches(&format!("{}#{}", pr.repo, pr.number))
+                        })
+                })
                 .collect();
             matches.sort_by_key(|t| std::cmp::Reverse(t.last_message_at));
             return vec![

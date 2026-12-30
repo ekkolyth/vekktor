@@ -103,6 +103,9 @@ async fn every_client_command_reaches_its_own_daemon_route(app: Application) {
             scope: "working",
             turn_id: None,
         }),
+        route(SearchMessages(protocol::Search {
+            query: "redirect".into(),
+        })),
         route(ForkCmd(protocol::Fork {
             command_id: protocol::CommandId::new(),
             thread_id,
@@ -176,4 +179,30 @@ async fn every_client_command_reaches_its_own_daemon_route(app: Application) {
             .await;
         assert_eq!(response.status(), 409, "{method} {uri}");
     }
+}
+
+#[laravel::test(app = support::in_temp_home)]
+async fn search_includes_archived_replies_but_skips_hidden_messages(
+    _app: Application,
+) -> laravel::Result<()> {
+    use laravel::model::update;
+    let seed = support::seed().await?;
+    let mut thread = seed.thread;
+    let mut reply = seed.assistant_message;
+    update!(thread {
+        archived_at: Some(laravel::now().timestamp())
+    })
+    .await?;
+    assert_eq!(
+        app::threads::search_messages("ORIGINAL path").await?,
+        vec![ThreadId(thread.id)]
+    );
+    assert!(app::threads::search_messages("%").await?.is_empty());
+    update!(reply { hidden: true }).await?;
+    assert!(
+        app::threads::search_messages("original path")
+            .await?
+            .is_empty()
+    );
+    Ok(())
 }
