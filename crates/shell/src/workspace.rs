@@ -376,14 +376,16 @@ impl Render for Workspace {
                 .accessibility_label("New thread")
                 .on_click(move |_, window, cx| workspace.dispatch_action(&NewThread, window, cx))
         };
-        let header = SidebarHeader::new().when_some(active.as_ref(), |header, runner| {
-            header.child(runner_switcher::render(
-                runner,
-                self.focus_handle.clone(),
-                self.sidebar_collapsed,
-                cx,
-            ))
-        });
+        let header = SidebarHeader::new()
+            .when(!self.sidebar_collapsed, |h| h.flex_col().items_start())
+            .when_some(active.as_ref(), |header, runner| {
+                header.child(runner_switcher::render(
+                    runner,
+                    self.focus_handle.clone(),
+                    self.sidebar_collapsed,
+                    cx,
+                ))
+            });
         let main_header = h_flex()
             .justify_between()
             .px_2()
@@ -418,6 +420,8 @@ impl Render for Workspace {
                 })
                 .child(
                     h_flex()
+                        .w_full()
+                        .flex_wrap()
                         .gap_1()
                         .child(
                             Button::new("alerts")
