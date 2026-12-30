@@ -1,0 +1,6 @@
+{
+  "command_id": "01JF000000000000000000000E",
+  "action": "pull",
+  "branch": "topic",
+  "confirm_default": false
+}

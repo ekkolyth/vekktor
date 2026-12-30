@@ -207,6 +207,8 @@ pub struct Worktree {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Thread {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forked_from: Option<crate::ForkOrigin>,
     #[serde(default)]
     pub interaction_mode: InteractionMode,
     pub active_plan: Option<ProposedPlan>,
@@ -459,6 +461,8 @@ pub struct ProviderUsage {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ProviderStatus {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commands: Vec<String>,
     pub provider: Provider,
     pub signed_in: bool,
     pub account: Option<String>,

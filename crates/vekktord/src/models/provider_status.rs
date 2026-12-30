@@ -24,6 +24,7 @@ impl TryFrom<&ProviderStatus> for protocol::ProviderStatus {
 
     fn try_from(status: &ProviderStatus) -> laravel::Result<Self> {
         Ok(Self {
+            commands: Vec::new(),
             provider: status.provider.parse()?,
             signed_in: status.signed_in,
             account: status.account.clone(),

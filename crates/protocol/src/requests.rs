@@ -216,3 +216,114 @@ pub struct CheckoutDiff {
     pub patch: String,
     pub truncated: bool,
 }
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GitStatus {
+    pub branch: String,
+    pub default_branch: bool,
+    pub files: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitAction {
+    Commit { files: Vec<String>, message: String },
+    Push,
+    Pull,
+    CreatePr { title: String, body: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GitRequest {
+    pub command_id: CommandId,
+    pub action: GitAction,
+    pub branch: String,
+    pub confirm_default: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GitDraft {
+    pub files: Vec<String>,
+    pub for_pr: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SuggestedText {
+    pub title: String,
+    pub body: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Fork {
+    pub command_id: CommandId,
+    pub thread_id: ThreadId,
+    pub message_id: crate::MessageId,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ForkOrigin {
+    pub thread_id: ThreadId,
+    pub message_id: crate::MessageId,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Search {
+    pub query: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SavedDraft {
+    pub content: String,
+    pub attachments: Vec<crate::Attachment>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Notify {
+    Off,
+    System,
+    Sound,
+    Both,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Alerts {
+    pub mode: Notify,
+    pub only_needs_input: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalAction {
+    Open,
+    Input(Vec<u8>),
+    Resize { cols: u16, rows: u16 },
+    Read { offset: u64 },
+    Close,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TerminalOutput {
+    pub bytes: Vec<u8>,
+    pub offset: u64,
+    pub exited: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CanvasPage {
+    pub title: String,
+    pub url: String,
+    pub waiting: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CanvasReply {
+    pub choices: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DesktopUpdate {
+    pub version: String,
+    pub url: String,
+    pub signature: String,
+}

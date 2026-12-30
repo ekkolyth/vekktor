@@ -35,6 +35,22 @@ macro_rules! samples {
 }
 
 samples! {
+    "desktopupdate.json" => DesktopUpdate,
+    "canvasreply.json" => CanvasReply,
+    "canvaspage.json" => CanvasPage,
+    "terminaloutput.json" => TerminalOutput,
+    "terminalaction.json" => TerminalAction,
+    "alerts.json" => Alerts,
+    "notify.json" => Notify,
+    "saveddraft.json" => SavedDraft,
+    "search.json" => Search,
+    "forkorigin.json" => ForkOrigin,
+    "fork.json" => Fork,
+    "suggestedtext.json" => SuggestedText,
+    "gitdraft.json" => GitDraft,
+    "gitrequest.json" => GitRequest,
+    "gitaction.json" => GitAction,
+    "gitstatus.json" => GitStatus,
     "rewind.json" => Rewind,
     "checkout-diff.json" => CheckoutDiff,
     "mcp-change.json" => ChangeMcp,
