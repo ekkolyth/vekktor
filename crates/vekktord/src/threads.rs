@@ -198,6 +198,29 @@ pub async fn send(thread_id: ThreadId, input: SendMessage) -> laravel::Result<()
     Ok(())
 }
 
+pub async fn stop_background(thread_id: ThreadId, command_id: CommandId) -> laravel::Result<()> {
+    commands::once(command_id, async move {
+        let thread = live_thread(thread_id.0).await?;
+        for mut task in Task::query()
+            .filter(
+                Task::thread_id.eq(thread.id)
+                    & Task::background.eq(true)
+                    & Task::status.eq(TaskStatus::Running),
+            )
+            .get()
+            .await?
+        {
+            update!(task {
+                stop_requested: true
+            })
+            .await?;
+        }
+        Ok(())
+    })
+    .await?;
+    Ok(())
+}
+
 pub async fn interrupt(thread_id: ThreadId, command_id: CommandId) -> laravel::Result<()> {
     live_thread(thread_id.0).await?;
     commands::once(command_id, async move {
@@ -334,12 +357,30 @@ pub async fn send_thread_message(
     model: &str,
     attachments: &[Attachment],
 ) -> laravel::Result<Sent> {
-    if active_turn(thread.id).await?.is_none() {
-        return start_thread_turn(thread, content, model, attachments, None, false)
+    send_or_queue(thread, content, model, attachments, false).await
+}
+
+pub(crate) async fn send_or_queue(
+    thread: &mut Thread,
+    content: &str,
+    model: &str,
+    attachments: &[Attachment],
+    hidden: bool,
+) -> laravel::Result<Sent> {
+    if active_turn(thread.id).await?.is_none()
+        && (!hidden
+            || QueuedMessage::query()
+                .filter(QueuedMessage::thread_id.eq(thread.id))
+                .first()
+                .await?
+                .is_none())
+    {
+        return start_thread_turn(thread, content, model, attachments, None, hidden)
             .await
             .map(Sent::Started);
     }
     let queued = create!(QueuedMessage {
+        hidden,
         thread_id: thread.id,
         content,
         model,
@@ -646,7 +687,7 @@ pub async fn promote_queued(thread_id: Ulid, stopped: bool) -> laravel::Result<b
                 &next.model,
                 &attachments,
                 Some(next.id),
-                false,
+                next.hidden,
             )
             .await?;
             let id = next.id.to_string();

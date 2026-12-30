@@ -149,6 +149,10 @@ pub trait Session: Send {
         &mut self,
         prompt: Prompt,
     ) -> BoxFuture<'_, anyhow::Result<BoxStream<'static, ProviderEvent>>>;
+    fn stop_background(&mut self, _ids: Vec<String>) -> BoxFuture<'_, anyhow::Result<()>> {
+        self.interrupt()
+    }
+
     fn interrupt(&mut self) -> BoxFuture<'_, anyhow::Result<()>>;
     /// writes `prompt` into the running turn as another user message
     fn steer(&mut self, prompt: Prompt) -> BoxFuture<'_, anyhow::Result<()>>;

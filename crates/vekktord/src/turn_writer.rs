@@ -273,6 +273,16 @@ impl TurnWriter {
             .find(|tool| tool.start.tool_id == tool_id)
     }
 
+    pub fn running_background(&self) -> Vec<Ulid> {
+        self.tasks
+            .iter()
+            .filter(|slot| {
+                slot.update.background && slot.update.status == protocol::TaskStatus::Running
+            })
+            .map(|slot| slot.id)
+            .collect()
+    }
+
     fn task_id(&self, native_task_id: Option<&str>) -> Option<Ulid> {
         let native_task_id = native_task_id?;
         self.tasks

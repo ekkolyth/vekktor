@@ -1568,3 +1568,96 @@ async fn restart_continues_twice_without_consuming_the_queue(
     }
     Ok(())
 }
+
+fn background_update() -> providers::TaskUpdate {
+    let started_at = laravel::now().timestamp();
+    providers::TaskUpdate {
+        kind: protocol::TaskKind::Subagent,
+        process_id: None,
+        native_task_id: "agent-1".into(),
+        tool_id: Some("spawn".into()),
+        parent_native_task_id: None,
+        subagent_type: Some("explorer".into()),
+        description: "Look around".into(),
+        status: protocol::TaskStatus::Running,
+        background: true,
+        last_tool: None,
+        summary: None,
+        tool_uses: None,
+        tokens: None,
+        started_at,
+        completed_at: None,
+    }
+}
+
+#[laravel::test(app = support::in_temp_home)]
+async fn completion_starts_a_hidden_continuation(app: Application) -> laravel::Result<()> {
+    let _queue = queue::fake();
+    let mut task = background_update();
+    let start = ProviderEvent::TaskUpdated(task.clone());
+    task.status = protocol::TaskStatus::Completed;
+    let fake = scripted(vec![
+        start,
+        ProviderEvent::WaitingOnTasks(true),
+        ProviderEvent::TaskUpdated(task),
+        ProviderEvent::Completed,
+    ]);
+    with_fake(&app, &fake);
+    let (thread, turn) = pending_chat("go").await?;
+    app.job(RunTurn {
+        turn_id: TurnId(turn.id),
+    })
+    .await
+    .assert_succeeded();
+    for _ in 0..100 {
+        if let Some(next) = app::threads::active_turn(thread.id).await?
+            && next.id != turn.id
+        {
+            let prompt = Message::find_or_fail(next.user_message_id).await?;
+            assert!(prompt.hidden);
+            assert!(prompt.content.contains("Subagent finished · Look around"));
+            return Ok(());
+        }
+        laravel::task::sleep(laravel::time::ToSpan::milliseconds(20)).await;
+    }
+    panic!("no continuation")
+}
+
+#[laravel::test(app = support::in_temp_home)]
+async fn background_work_allows_messages_and_stops_separately(
+    app: Application,
+) -> laravel::Result<()> {
+    let _queue = queue::fake();
+    let fake = FakeProvider::new(Provider::Claude);
+    fake.script_until_interrupt(
+        vec![
+            ProviderEvent::TaskUpdated(background_update()),
+            ProviderEvent::WaitingOnTasks(true),
+        ],
+        vec![ProviderEvent::Completed],
+    );
+    with_fake(&app, &fake);
+    let (mut thread, turn) = pending_chat("go").await?;
+    app.job(RunTurn {
+        turn_id: TurnId(turn.id),
+    })
+    .await
+    .assert_succeeded();
+    assert!(app::threads::active_turn(thread.id).await?.is_none());
+    let model = thread.model.clone();
+    assert!(matches!(
+        app::threads::send_thread_message(&mut thread, "and this", &model, &[]).await?,
+        app::threads::Sent::Started(_)
+    ));
+    app::threads::stop_background(ThreadId(thread.id), protocol::CommandId::new()).await?;
+    for _ in 0..100 {
+        if app::models::Task::query().first().await?.unwrap().status
+            == app::models::TaskStatus::Stopped
+        {
+            assert!(app::threads::active_turn(thread.id).await?.is_some());
+            return Ok(());
+        }
+        laravel::task::sleep(laravel::time::ToSpan::milliseconds(20)).await;
+    }
+    panic!("background stop timed out")
+}

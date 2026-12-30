@@ -291,6 +291,16 @@ impl Query {
             .unwrap_or_else(|| mpsc::unbounded().1)
     }
 
+    pub async fn stop_task(&self, task_id: &str) -> Result<()> {
+        self.inner
+            .control_request(
+                "stop_task",
+                json!({"subtype":"stop_task","task_id":task_id}),
+            )
+            .await
+            .map(|_| ())
+    }
+
     pub async fn interrupt(&self) -> Result<()> {
         self.inner
             .control_request("interrupt", json!({ "subtype": "interrupt" }))

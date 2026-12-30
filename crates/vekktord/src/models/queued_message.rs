@@ -4,6 +4,8 @@ use laravel::time::Timestamp;
 
 #[model]
 pub struct QueuedMessage {
+    #[default]
+    pub hidden: bool,
     pub id: Ulid,
     pub thread_id: Ulid,
     pub content: String,

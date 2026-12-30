@@ -1,3 +1,4 @@
+mod background;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -328,6 +329,21 @@ async fn drive(
                 let Some(event) = event else {
                     break failed(PROVIDER_FAILED);
                 };
+                if matches!(event,providers::ProviderEvent::WaitingOnTasks(true)) && !interrupted {
+                    let ids=writer.running_background();
+                    if !ids.is_empty(){
+                        writer.flush().await?;
+                        laravel::task::spawn(async move {
+                            if let Err(error)=background::listen(&ids,lease,events).await{
+                                tracing::warn!(%error,"background session ended unexpectedly");
+                            }
+                            if let Err(error)=background::fail_remaining(&ids).await{
+                                tracing::error!(%error,"failed to settle background tasks");
+                            }
+                        });
+                        return Ok(TurnEnd::Completed)
+                    }
+                }
                 if let Some(end) = writer.apply(event) {
                     break end;
                 }

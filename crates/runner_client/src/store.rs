@@ -80,7 +80,9 @@ impl Transcript {
     /// A row already here came from a change applied while the page was in flight, so it
     /// is newer than the page's copy and wins.
     fn merge_page(&mut self, page: MessagePage) {
-        for message in page.messages.into_iter().filter(|message| !message.hidden) {
+        for message in page.messages.into_iter().filter(|message| {
+            !message.hidden || message.content.starts_with(protocol::BACKGROUND_NOTICE)
+        }) {
             if let Err(ix) = self
                 .messages
                 .binary_search_by_key(&message.id, |row| row.id)
@@ -465,7 +467,7 @@ impl RunnerStore {
     }
 
     fn upsert_message(&mut self, message: Message, hold: bool, cx: &mut Context<Self>) {
-        if message.hidden {
+        if message.hidden && !message.content.starts_with(protocol::BACKGROUND_NOTICE) {
             return;
         }
         let thread = message.thread_id;

@@ -132,6 +132,10 @@ command_only_route!(Interrupt, thread_id: ThreadId, POST, |id| format!(
     "/threads/{}/interrupt",
     id.0
 ));
+command_only_route!(StopBackground, thread_id: ThreadId, POST, |id| format!(
+    "/threads/{}/background/stop",
+    id.0
+));
 command_only_route!(DeleteThread, thread_id: ThreadId, DELETE, |id| format!(
     "/threads/{}",
     id.0

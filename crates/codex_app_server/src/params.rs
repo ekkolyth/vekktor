@@ -20,7 +20,10 @@ pub fn initialize() -> InitializeParams {
             title: None,
             version: env!("CARGO_PKG_VERSION").into(),
         },
-        capabilities: None,
+        capabilities: Some(crate::generated::clientrequest::InitializeCapabilities {
+            experimental_api: true,
+            ..Default::default()
+        }),
     }
 }
 

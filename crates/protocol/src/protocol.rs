@@ -23,3 +23,5 @@ pub const PROTOCOL_VERSION: u32 = 4;
 pub const PROTOCOL_HEADER: &str = "x-vekktor-protocol";
 
 pub type Timestamp = jiff::Timestamp;
+
+pub const BACKGROUND_NOTICE: &str = "[background] ";

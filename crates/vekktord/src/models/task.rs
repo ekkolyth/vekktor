@@ -10,6 +10,8 @@ pub struct Task {
     pub kind: laravel::db::Json<protocol::TaskKind>,
     pub process_id: Option<String>,
     pub thread_id: Ulid,
+    #[default]
+    pub stop_requested: bool,
     pub id: Ulid,
     pub message_id: Ulid,
     pub native_task_id: String,

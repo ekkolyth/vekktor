@@ -28,6 +28,15 @@ pub async fn interrupt(Params(id): Params<Ulid>, request: Request) -> laravel::R
     Ok(NoContent)
 }
 
+pub async fn stop_background(
+    Params(id): Params<Ulid>,
+    request: Request,
+) -> laravel::Result<NoContent> {
+    let input: CommandOnly = input::body(&request)?;
+    threads::stop_background(ThreadId(id), input.command_id).await?;
+    Ok(NoContent)
+}
+
 pub async fn update(Params(id): Params<Ulid>, request: Request) -> laravel::Result<NoContent> {
     let input: UpdateThread = input::body(&request)?;
     thread_lifecycle::update(ThreadId(id), input).await?;

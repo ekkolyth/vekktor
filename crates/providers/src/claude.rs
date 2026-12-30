@@ -439,6 +439,20 @@ impl Session for ClaudeSession {
         .boxed()
     }
 
+    fn stop_background(&mut self, ids: Vec<String>) -> BoxFuture<'_, anyhow::Result<()>> {
+        async move {
+            let query = self
+                .query
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("Claude session ended"))?;
+            for id in ids {
+                query.stop_task(&id).await?;
+            }
+            Ok(())
+        }
+        .boxed()
+    }
+
     fn interrupt(&mut self) -> BoxFuture<'_, anyhow::Result<()>> {
         async move {
             let turn = self.shared.turn.lock().expect("turn lock").clone();

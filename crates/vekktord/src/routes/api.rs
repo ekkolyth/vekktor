@@ -44,6 +44,10 @@ pub fn routes(route: &mut Router) {
         route.post("/threads/{thread}/implement-plan", threads::implement_plan);
         route.post("/threads/{thread}/save-plan", threads::save_plan);
         route.post("/threads/{thread}/interrupt", threads::interrupt);
+        route.post(
+            "/threads/{thread}/background/stop",
+            threads::stop_background,
+        );
         route.patch("/queued/{queued}", queued::update);
         route.delete("/queued/{queued}", queued::destroy);
         route.post("/queued/{queued}/send-now", queued::send_now);

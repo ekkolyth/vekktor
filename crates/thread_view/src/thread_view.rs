@@ -1,3 +1,4 @@
+use gpui_kit::StatefulInteractiveElement as _;
 mod activity;
 mod approval_card;
 mod attachment_preview;
@@ -62,6 +63,8 @@ fn column(id: &'static str) -> impl gpui_kit::Styled + gpui_kit::ParentElement +
 }
 
 pub struct ThreadView {
+    show_background: bool,
+    background_tick: Option<gpui_kit::Task<()>>,
     first_failed: bool,
     find: Option<find::Find>,
     collapsed_plan: Option<protocol::TurnId>,
@@ -131,6 +134,8 @@ impl ThreadView {
         let checklist = cx.new(|cx| ChecklistPanel::new(runner.clone(), thread_id, cx));
         let queue = cx.new(|cx| QueuePanel::new(runner.clone(), thread_id, window, cx));
         let mut view = ThreadView {
+            show_background: false,
+            background_tick: None,
             first_failed: false,
             find: None,
             collapsed_plan: None,
@@ -607,6 +612,65 @@ impl Render for ThreadView {
                 .child(Label::new(text))
                 .into_any_element();
         };
+        let waiting = store
+            .background_tasks(self.thread_id)
+            .map(|t| t.started_at)
+            .min()
+            .map(|start| {
+                use gpui_kit::component::{button::Button, h_flex};
+                let elapsed = thread_list::status::elapsed(start, protocol::Timestamp::now());
+                let mut bar =
+                    v_flex().gap_2().child(
+                        h_flex()
+                            .gap_2()
+                            .child(Label::new(format!("Waiting · {elapsed}")))
+                            .child(Button::new("background-details").label("Details").on_click(
+                                cx.listener(|v, _, _, cx| {
+                                    v.show_background = !v.show_background;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(Button::new("stop-background").label("Stop").on_click(
+                                cx.listener(|v, _, w, cx| {
+                                    send(
+                                        &v.runner,
+                                        runner_client::commands::StopBackground::new(v.thread_id),
+                                        w,
+                                        cx,
+                                    )
+                                }),
+                            )),
+                    );
+                if self.show_background {
+                    let mut details = v_flex()
+                        .id("background-output")
+                        .max_h(px(160.))
+                        .overflow_y_scroll();
+                    for task in store.background_tasks(self.thread_id) {
+                        details = details
+                            .child(Label::new(task.description.clone()))
+                            .children(task.last_tool.clone().map(Label::new))
+                            .children(task.summary.clone().map(Label::new));
+                    }
+                    bar = bar.child(details);
+                }
+                column("background-slot").pb_2().child(bar)
+            });
+        if waiting.is_none() {
+            self.background_tick = None;
+            self.show_background = false;
+        } else if self.background_tick.is_none() {
+            self.background_tick = Some(cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_secs(60))
+                        .await;
+                    if this.update(cx, |_, cx| cx.notify()).is_err() {
+                        break;
+                    }
+                }
+            }));
+        }
         let messages = if self.first_failed && store.transcript(self.thread_id).is_none() {
             v_flex()
                 .flex_1()
@@ -690,6 +754,7 @@ impl Render for ThreadView {
             .child(column("queue-slot").pb_2().child(self.queue.clone()))
             .child(column("attention-slot").pb_2().child(attention))
             .children(setup_alert.map(|alert| column("setup-alert-slot").pb_2().child(alert)))
+            .children(waiting)
             .child(
                 column("composer-slot")
                     .pb_2()

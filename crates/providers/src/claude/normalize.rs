@@ -48,6 +48,7 @@ impl ToolRecord {
 }
 
 struct TaskRecord {
+    kind: protocol::TaskKind,
     task_id: String,
     tool_id: Option<String>,
     parent_task_id: Option<String>,
@@ -64,9 +65,19 @@ struct TaskRecord {
     events: Vec<ToolRecord>,
 }
 
+fn task_kind(name: Option<&str>) -> Option<protocol::TaskKind> {
+    match name {
+        Some("local_agent") => Some(protocol::TaskKind::Subagent),
+        Some("local_bash" | "bash") => Some(protocol::TaskKind::Command),
+        Some("local_monitor" | "monitor") => Some(protocol::TaskKind::Monitor),
+        _ => None,
+    }
+}
+
 impl TaskRecord {
     fn new(task_id: &str, description: &str, started_at: Timestamp) -> Self {
         Self {
+            kind: protocol::TaskKind::Subagent,
             task_id: task_id.to_owned(),
             tool_id: None,
             parent_task_id: None,
@@ -344,7 +355,7 @@ impl ClaudeNormalizer {
             }
         }
         TaskUpdate {
-            kind: protocol::TaskKind::Subagent,
+            kind: task.kind,
             process_id: None,
             native_task_id: task.task_id.clone(),
             tool_id: task.tool_id.clone(),
@@ -703,9 +714,9 @@ impl ClaudeNormalizer {
         let mut next: RunMap = HashMap::new();
         let mut ambient: RunMap = HashMap::new();
         for task in &changed.tasks {
-            if task.task_type.as_deref() != Some("local_agent") {
+            let Some(kind) = task_kind(task.task_type.as_deref()) else {
                 continue;
-            }
+            };
             let id = &task.task_id;
             let prior = self.runs.get(id).cloned();
             if let (Some(prior), Some(run)) = (&prior, &task.run_id)
@@ -733,6 +744,7 @@ impl ClaudeNormalizer {
             let mut record = TaskRecord::new(id, &task.description, now);
             record.subagent_type = task.subagent_type.as_deref().map(cap_task_text);
             record.parent_task_id = task.parent_task_id.clone();
+            record.kind = kind;
             record.background = true;
             self.register(record, task.run_id.as_deref());
         }
@@ -764,16 +776,22 @@ impl ClaudeNormalizer {
     }
 
     fn apply_task_started(&mut self, frame: &TaskStarted, now: Timestamp) {
-        let is_agent = frame.task_type.as_deref() == Some("local_agent");
+        let kind = task_kind(frame.task_type.as_deref());
         if frame.ambient == Some(true)
             || frame.skip_transcript == Some(true)
-            || (!is_agent && frame.subagent_type.is_none())
+            || (kind.is_none() && frame.subagent_type.is_none())
+            || (matches!(
+                kind,
+                Some(protocol::TaskKind::Command | protocol::TaskKind::Monitor)
+            ) && frame.is_backgrounded != Some(true)
+                && !self.background.contains_key(&frame.task_id))
         {
             return;
         }
         let id = &frame.task_id;
         let at = frame_time(frame.timestamp.as_deref(), now);
         let mut record = TaskRecord::new(id, frame.description.as_deref().unwrap_or_default(), at);
+        record.kind = kind.unwrap_or_default();
         record.tool_id = frame.tool_use_id.clone();
         record.subagent_type = frame.subagent_type.as_deref().map(cap_task_text);
         record.parent_task_id = frame.parent_task_id.clone();

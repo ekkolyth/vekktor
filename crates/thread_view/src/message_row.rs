@@ -254,6 +254,15 @@ fn message(entity: &Entity<ThreadView>, ix: usize, message_id: MessageId, cx: &A
     let thread = store.thread(view.thread_id);
     let id = message.id.0;
     match message.role {
+        Role::User if message.hidden => Label::new(
+            message
+                .content
+                .strip_prefix(protocol::BACKGROUND_NOTICE)
+                .unwrap_or_default()
+                .to_owned(),
+        )
+        .text_color(cx.theme().muted_foreground)
+        .into_any_element(),
         Role::User => {
             let skills = thread
                 .and_then(|thread| store.provider(thread.provider))
