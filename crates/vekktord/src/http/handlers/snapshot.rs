@@ -62,7 +62,7 @@ pub async fn build() -> laravel::Result<Snapshot> {
             .get()
             .await?
             .into_iter()
-            .filter(|queued| live_threads.contains(&queued.thread_id))
+            .filter(|queued| !queued.hidden && live_threads.contains(&queued.thread_id))
             .collect();
         let secrets: Vec<Secret> = Secret::query()
             .filter(Secret::status.eq(SecretStatus::Pending) & Secret::removed_at.is_null())

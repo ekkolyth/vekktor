@@ -390,7 +390,9 @@ pub(crate) async fn send_or_queue(
         created_at: now(),
     })
     .await?;
-    changes::record(Entity::QueuedMessage((&queued).into())).await?;
+    if !hidden {
+        changes::record(Entity::QueuedMessage((&queued).into())).await?;
+    }
     for attachment in attachments {
         let mut attachment = attachment.clone();
         attachments::claim(&mut attachment, None, Some(queued.id)).await?;

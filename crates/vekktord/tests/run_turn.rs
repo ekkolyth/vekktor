@@ -1663,3 +1663,58 @@ async fn background_work_allows_messages_and_stops_separately(
     }
     panic!("background stop timed out")
 }
+
+#[laravel::test(app = support::in_temp_home)]
+async fn completion_queues_behind_a_user_turn_and_pending_message(
+    app: Application,
+) -> laravel::Result<()> {
+    let _queue = queue::fake();
+    let fake = FakeProvider::new(Provider::Claude);
+    let mut task = background_update();
+    task.kind = protocol::TaskKind::Command;
+    task.description = "make test".into();
+    let start = ProviderEvent::TaskUpdated(task.clone());
+    task.status = protocol::TaskStatus::Failed;
+    task.exit_code = Some(1);
+    let finish = fake.script_until_interrupt(
+        vec![start, ProviderEvent::WaitingOnTasks(true)],
+        vec![ProviderEvent::TaskUpdated(task), ProviderEvent::Completed],
+    );
+    with_fake(&app, &fake);
+    let (mut thread, turn) = pending_chat("go").await?;
+    app.job(RunTurn {
+        turn_id: TurnId(turn.id),
+    })
+    .await
+    .assert_succeeded();
+    let model = thread.model.clone();
+    assert!(matches!(
+        app::threads::send_thread_message(&mut thread, "foreground", &model, &[]).await?,
+        app::threads::Sent::Started(_)
+    ));
+    assert!(matches!(
+        app::threads::send_thread_message(&mut thread, "queued", &model, &[]).await?,
+        app::threads::Sent::Queued(_)
+    ));
+    finish.notify_one();
+    for _ in 0..100 {
+        let rows: Vec<QueuedMessage> = QueuedMessage::query()
+            .order_by(QueuedMessage::created_at.asc())
+            .get()
+            .await?;
+        if rows.len() == 2 {
+            assert_eq!(rows[0].content, "queued");
+            assert!(rows[1].hidden);
+            assert_eq!(
+                rows[1].content,
+                format!(
+                    "{}Command failed (exit 1) · make test",
+                    protocol::BACKGROUND_NOTICE
+                )
+            );
+            return Ok(());
+        }
+        laravel::task::sleep(laravel::time::ToSpan::milliseconds(20)).await;
+    }
+    panic!("no queued continuation")
+}

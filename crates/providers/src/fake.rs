@@ -16,6 +16,7 @@ use tokio::sync::Notify;
 enum Script {
     Events(Vec<ProviderEvent>),
     UntilInterrupt {
+        notify: Arc<Notify>,
         before: Vec<ProviderEvent>,
         after: Vec<ProviderEvent>,
     },
@@ -73,11 +74,19 @@ impl FakeProvider {
         self.state().scripts.push_back(Script::Events(events));
     }
 
-    /// Emits `before`, holds the stream open until `interrupt()`, then emits `after`.
-    pub fn script_until_interrupt(&self, before: Vec<ProviderEvent>, after: Vec<ProviderEvent>) {
-        self.state()
-            .scripts
-            .push_back(Script::UntilInterrupt { before, after });
+    /// Emits `after` when interrupted or when the caller releases the stream.
+    pub fn script_until_interrupt(
+        &self,
+        before: Vec<ProviderEvent>,
+        after: Vec<ProviderEvent>,
+    ) -> Arc<Notify> {
+        let notify = Arc::new(Notify::new());
+        self.state().scripts.push_back(Script::UntilInterrupt {
+            before,
+            after,
+            notify: notify.clone(),
+        });
+        notify
     }
 
     /// Emits `before`, holds the stream open until `steer()`, then emits `after`.
@@ -266,8 +275,11 @@ impl Session for FakeSession {
                 .boxed()
             }
             Some(Script::FromPrompt(events)) => stream::iter(events(&prompt)).boxed(),
-            Some(Script::UntilInterrupt { before, after }) => {
-                let notify = Arc::new(Notify::new());
+            Some(Script::UntilInterrupt {
+                before,
+                after,
+                notify,
+            }) => {
                 self.interrupt = Some(Arc::clone(&notify));
                 let held = stream::once(async move {
                     notify.notified().await;
