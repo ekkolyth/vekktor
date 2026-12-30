@@ -25,6 +25,7 @@ pub(crate) struct PendingAttachment {
     size_bytes: u64,
     pub(crate) status: AttachmentStatus,
     pub(crate) id: Option<AttachmentId>,
+    pub(super) saved: Option<protocol::Attachment>,
 }
 
 /// The MIME type the daemon and providers see, guessed from the file name.
@@ -36,6 +37,31 @@ fn mime_for(name: &str) -> String {
 }
 
 impl Composer {
+    pub(super) fn load_files(&mut self, rows: Vec<protocol::Attachment>) {
+        for file in rows
+            .into_iter()
+            .filter(|a| a.thread_id == self.thread_id)
+            .take(MAX_ATTACHMENTS)
+        {
+            self.next_key += 1;
+            let expired = file
+                .expires_at
+                .is_some_and(|t| t <= protocol::Timestamp::now());
+            self.attachments.push(PendingAttachment {
+                key: self.next_key,
+                name: file.name.clone(),
+                mime: file.mime.clone(),
+                size_bytes: file.size_bytes.max(0) as u64,
+                status: if expired {
+                    AttachmentStatus::Failed
+                } else {
+                    AttachmentStatus::Complete
+                },
+                id: Some(file.id),
+                saved: Some(file),
+            });
+        }
+    }
     pub(super) fn restore_attachments(
         &mut self,
         mut chips: Vec<PendingAttachment>,
@@ -211,6 +237,7 @@ impl Composer {
             mime: mime.clone(),
             size_bytes,
             status: AttachmentStatus::Uploading,
+            saved: None,
             id: None,
         });
         cx.notify();
@@ -238,6 +265,8 @@ impl Composer {
                     Ok(attachment) => {
                         pending.status = AttachmentStatus::Complete;
                         pending.id = Some(attachment.id);
+                        pending.saved = Some(attachment);
+                        this.persist(None, cx);
                     }
                     Err(message) => {
                         pending.status = AttachmentStatus::Failed;
@@ -253,6 +282,7 @@ impl Composer {
 
     fn remove_attachment(&mut self, key: u64, cx: &mut Context<Self>) {
         self.attachments.retain(|attachment| attachment.key != key);
+        self.persist(None, cx);
         cx.notify();
     }
 }
@@ -540,6 +570,7 @@ mod tests {
                     mime: "text/plain".into(),
                     size_bytes: 1,
                     status: super::AttachmentStatus::Complete,
+                    saved: None,
                     id: Some(protocol::AttachmentId::new()),
                 };
                 composer.attachments.push(chip.clone());

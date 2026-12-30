@@ -64,6 +64,12 @@ async fn every_client_command_reaches_its_own_daemon_route(app: Application) {
             vec![],
         )),
         route(Interrupt::new(thread_id)),
+        route(FindFiles {
+            thread_id,
+            body: protocol::Search {
+                query: "src".into(),
+            },
+        }),
         route(FindMessages {
             thread_id,
             body: protocol::Search { query: "x".into() },

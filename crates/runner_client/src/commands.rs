@@ -1124,3 +1124,17 @@ impl Command for FindMessages {
         format!("/threads/{}/find", self.thread_id.0)
     }
 }
+#[derive(Serialize)]
+pub struct FindFiles {
+    #[serde(skip)]
+    pub thread_id: ThreadId,
+    #[serde(flatten)]
+    pub body: protocol::Search,
+}
+impl Command for FindFiles {
+    type Response = Vec<String>;
+    const METHOD: Method = Method::POST;
+    fn path(&self) -> String {
+        format!("/threads/{}/files", self.thread_id.0)
+    }
+}

@@ -32,3 +32,40 @@ pub async fn show(
     .map_err(|error| laravel::Error::msg(error.to_string()))??;
     Ok(Json(content))
 }
+
+pub async fn search(
+    Params(id): Params<Ulid>,
+    request: laravel::http::Request,
+) -> laravel::Result<Json<Vec<String>>> {
+    let input: protocol::Search = crate::http::input::body(&request)?;
+    let thread = live_thread(id).await?;
+    let Some(tree) = thread.worktree_id else {
+        return Ok(Json(vec![]));
+    };
+    let Some(path) = Worktree::find_or_fail(tree).await?.path else {
+        return Ok(Json(vec![]));
+    };
+    let names = crate::git::git_sandboxed(
+        Path::new(&path),
+        &[
+            "ls-files",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "-z",
+        ],
+        10,
+        &[],
+    )
+    .await
+    .map_err(|_| crate::errors::ApiError::Invalid("Couldn’t read this file.".into()))?;
+    let needle = input.query.to_lowercase();
+    Ok(Json(
+        names
+            .split_terminator('\0')
+            .filter(|s| !s.contains(['\r', '\n']) && s.to_lowercase().contains(&needle))
+            .take(30)
+            .map(String::from)
+            .collect(),
+    ))
+}

@@ -180,6 +180,9 @@ fn max_rows(line_height: Pixels) -> usize {
 }
 
 pub struct Composer {
+    draft_key: String,
+    history: Vec<String>,
+    history_index: Option<usize>,
     runner: Entity<Runner>,
     thread_id: ThreadId,
     pub interaction_mode: protocol::InteractionMode,
@@ -227,6 +230,28 @@ impl Composer {
         window: &mut Window,
         cx: &mut Context<Composer>,
     ) -> Composer {
+        let runner_id = runner.read(cx).config().id;
+        let draft_key = format!(
+            "{runner_id}/{}",
+            if provider_lock.is_some() {
+                thread_id.0.to_string()
+            } else {
+                "new".into()
+            }
+        );
+        let list = runner_client::runner_list::RunnerList::available(cx);
+        let draft = list.as_ref().and_then(|l| l.read(cx).draft(&draft_key));
+        let thread_id = if provider_lock.is_none() {
+            draft
+                .as_ref()
+                .and_then(|d| d.attachments.first())
+                .map_or(thread_id, |a| a.thread_id)
+        } else {
+            thread_id
+        };
+        let history = list
+            .map(|l| l.read(cx).history(runner_id))
+            .unwrap_or_default();
         let line_height = window.line_height();
         let input = cx.new(|cx| {
             let mut state = TextareaState::new(window, cx)
@@ -276,7 +301,11 @@ impl Composer {
                 |this, _, event: &InputEvent, window, cx| match event {
                     InputEvent::PressEnter { shift: false, .. } => this.submit(window, cx),
                     InputEvent::PressEnter { shift: true, .. } => this.continue_list(window, cx),
-                    InputEvent::Change => this.refresh_picker(cx),
+                    InputEvent::Change => {
+                        this.history_index = None;
+                        this.refresh_picker(cx);
+                        this.persist(None, cx)
+                    }
                     _ => {}
                 },
             ),
@@ -294,7 +323,10 @@ impl Composer {
                 },
             ),
         ];
-        Composer {
+        let mut composer = Composer {
+            draft_key,
+            history,
+            history_index: None,
             runner,
             thread_id,
             provider_lock,
@@ -318,7 +350,55 @@ impl Composer {
             running: false,
             _subscriptions: subscriptions,
             _secret_subscription: None,
+        };
+        if let Some(draft) = draft {
+            composer
+                .input
+                .update(cx, |input, cx| input.set_value(draft.content, window, cx));
+            composer.load_files(draft.attachments);
         }
+        composer
+    }
+    fn persist(&self, sent: Option<String>, cx: &mut Context<Self>) {
+        if self.answering.is_some() {
+            return;
+        }
+        let Some(list) = runner_client::runner_list::RunnerList::available(cx) else {
+            return;
+        };
+        let runner = self.runner.read(cx).config().id;
+        let draft = protocol::SavedDraft {
+            content: self.input.read(cx).value().to_string(),
+            attachments: self
+                .attachments
+                .iter()
+                .filter_map(|a| a.saved.clone())
+                .collect(),
+        };
+        list.update(cx, |l, cx| {
+            l.save_draft(self.draft_key.clone(), draft, sent.map(|s| (runner, s)), cx)
+        });
+    }
+    fn recall(&mut self, up: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.answering.is_some()
+            || self.history.is_empty()
+            || self.history_index.is_none() && !self.input.read(cx).value().is_empty()
+        {
+            return;
+        }
+        let i = self.history_index.unwrap_or(self.history.len());
+        let i = if up {
+            i.saturating_sub(1)
+        } else {
+            (i + 1).min(self.history.len())
+        };
+        self.history_index = (i < self.history.len()).then_some(i);
+        self.input.update(cx, |input, cx| {
+            input.set_value(self.history.get(i).cloned().unwrap_or_default(), window, cx)
+        });
+        self.persist(None, cx);
+        cx.stop_propagation();
+        cx.notify();
     }
 
     fn placeholder(&self) -> &'static str {
@@ -575,6 +655,7 @@ impl Composer {
             });
         }
         self.restore_attachments(draft.attachments, window, cx);
+        self.persist(None, cx);
         cx.notify();
     }
 
@@ -597,6 +678,108 @@ impl Composer {
         }
         let skills = runner_skills(&self.runner, self.provider_lock, cx);
         let selected = self.picker.as_ref().map_or(0, |picker| picker.selected);
+        let before = &value[..caret];
+        if let Some(start) = before.rfind('@').filter(|i| {
+            before[..*i]
+                .chars()
+                .next_back()
+                .is_none_or(char::is_whitespace)
+                && !before[*i..].contains(char::is_whitespace)
+        }) {
+            self.picker = None;
+            let query = before[start + 1..].to_owned();
+            let runner = self.runner.clone();
+            let thread_id = self.thread_id;
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(140))
+                    .await;
+                let valid = |v: &Self, cx: &App| {
+                    let input = v.input.read(cx);
+                    input.cursor() == caret
+                        && input
+                            .value()
+                            .get(start..caret)
+                            .is_some_and(|s| s.strip_prefix('@') == Some(&query))
+                };
+                let Ok(Some(task)) = this.update(cx, |v, cx| {
+                    valid(v, cx).then(|| {
+                        runner.update(cx, |r, cx| {
+                            r.send(
+                                runner_client::commands::FindFiles {
+                                    thread_id,
+                                    body: protocol::Search {
+                                        query: query.clone(),
+                                    },
+                                },
+                                cx,
+                            )
+                        })
+                    })
+                }) else {
+                    return;
+                };
+                let Ok(paths) = task.await else { return };
+                this.update(cx, |v, cx| {
+                    if !valid(v, cx) || paths.is_empty() {
+                        return;
+                    }
+                    v.picker = Some(SkillPicker {
+                        start,
+                        query: query.clone(),
+                        selected: 0,
+                        items: paths
+                            .into_iter()
+                            .map(|name| protocol::Skill {
+                                name,
+                                description: None,
+                            })
+                            .collect(),
+                    });
+                    cx.notify()
+                })
+                .ok();
+            })
+            .detach();
+            cx.notify();
+            return;
+        }
+        if let Some(query) = before
+            .strip_prefix('/')
+            .filter(|s| !s.contains(char::is_whitespace))
+        {
+            let mut items = skills;
+            if let Some(status) = self
+                .runner
+                .read(cx)
+                .store()
+                .read(cx)
+                .provider(self.selected_provider)
+            {
+                for name in status
+                    .commands
+                    .iter()
+                    .map(String::as_str)
+                    .chain(["compact"])
+                {
+                    if !items.iter().any(|s| s.name == name) {
+                        items.push(protocol::Skill {
+                            name: name.to_owned(),
+                            description: None,
+                        });
+                    }
+                }
+            }
+            items.retain(|s| s.name.starts_with(query));
+            self.picker = (!items.is_empty()).then(|| SkillPicker {
+                start: 0,
+                query: query.to_owned(),
+                selected: 0,
+                items,
+            });
+            cx.notify();
+            return;
+        }
         self.picker = picker_for(&value, caret, &skills, self.dismissed).map(|mut picker| {
             picker.selected = selected.min(picker.items.len() - 1);
             picker
@@ -631,7 +814,16 @@ impl Composer {
         let Some(skill) = picker.items.get(ix) else {
             return;
         };
-        let token = InlineToken::new(skill.name.clone(), format!("${}", skill.name));
+        let marker = self.input.read(cx).value().as_bytes()[picker.start] as char;
+        let marker = if marker == '/'
+            && self.selected_provider == Provider::Codex
+            && skill.name != "compact"
+        {
+            '$'
+        } else {
+            marker
+        };
+        let token = InlineToken::new(skill.name.clone(), format!("{marker}{}", skill.name));
         self.input.update(cx, |input, cx| {
             let caret = input.cursor();
             if input
@@ -696,6 +888,9 @@ impl Composer {
             content: content.clone(),
             attachments: std::mem::take(&mut self.attachments),
         };
+        let sent = content.clone();
+        self.history_index = None;
+        self.history.push(sent.clone());
         cx.emit(ComposerEvent::Submit {
             content,
             model: self.model.clone(),
@@ -704,6 +899,7 @@ impl Composer {
         });
         self.input
             .update(cx, |input, cx| input.set_value("", window, cx));
+        self.persist(Some(sent), cx);
         self.picker = None;
         cx.notify();
     }
@@ -806,13 +1002,21 @@ impl Render for Composer {
                     .on_prepaint(move |bounds, _, cx| {
                         measure.update(cx, |composer, _| composer.field = bounds)
                     })
-                    .capture_action(cx.listener(|this, _: &MoveDown, _, cx| {
+                    .capture_action(cx.listener(|this, _: &MoveDown, window, cx| {
+                        if this.picker.is_none() {
+                            this.recall(false, window, cx);
+                            return;
+                        }
                         if this.picker.is_some() {
                             this.move_selection(true, cx);
                             cx.stop_propagation();
                         }
                     }))
-                    .capture_action(cx.listener(|this, _: &MoveUp, _, cx| {
+                    .capture_action(cx.listener(|this, _: &MoveUp, window, cx| {
+                        if this.picker.is_none() {
+                            this.recall(true, window, cx);
+                            return;
+                        }
                         if this.picker.is_some() {
                             this.move_selection(false, cx);
                             cx.stop_propagation();

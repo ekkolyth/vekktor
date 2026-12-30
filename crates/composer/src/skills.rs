@@ -316,6 +316,20 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn slash_and_history_preserve_the_prompt(cx: &mut TestAppContext) {
+        let f = open(cx);
+        focus(&f, cx);
+        type_text(&f, cx, "/compa");
+        press(&f, cx, "enter");
+        assert_eq!(value(&f, cx), "/compact ");
+        press(&f, cx, "enter");
+        press(&f, cx, "up");
+        assert_eq!(value(&f, cx), "/compact");
+        press(&f, cx, "down");
+        assert_eq!(value(&f, cx), "");
+    }
+
+    #[gpui_kit::test]
     fn the_sent_text_contains_dollar_name(cx: &mut TestAppContext) {
         let fixture = open(cx);
         focus(&fixture, cx);

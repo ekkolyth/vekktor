@@ -22,6 +22,8 @@ pub fn client_file_path() -> PathBuf {
 #[derive(Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct ClientFile {
+    drafts: BTreeMap<String, protocol::SavedDraft>,
+    history: BTreeMap<Ulid, Vec<String>>,
     pub runners: Vec<RunnerConfig>,
     pub active: Option<Ulid>,
     pub last_project: BTreeMap<Ulid, ProjectId>,
@@ -70,6 +72,38 @@ impl RunnerList {
         cx.set_global(GlobalRunnerList(list));
     }
 
+    pub fn available(cx: &App) -> Option<Entity<Self>> {
+        cx.try_global::<GlobalRunnerList>().map(|g| g.0.clone())
+    }
+    pub fn draft(&self, key: &str) -> Option<protocol::SavedDraft> {
+        self.file.drafts.get(key).cloned()
+    }
+    pub fn history(&self, runner: Ulid) -> Vec<String> {
+        self.file.history.get(&runner).cloned().unwrap_or_default()
+    }
+    pub fn save_draft(
+        &mut self,
+        key: String,
+        draft: protocol::SavedDraft,
+        sent: Option<(Ulid, String)>,
+        cx: &mut Context<Self>,
+    ) {
+        if draft.content.is_empty() && draft.attachments.is_empty() {
+            self.file.drafts.remove(&key);
+        } else {
+            self.file.drafts.insert(key, draft);
+        }
+        if let Some((runner, text)) = sent {
+            let rows = self.file.history.entry(runner).or_default();
+            if rows.last() != Some(&text) {
+                rows.push(text);
+            }
+            if rows.len() > 100 {
+                rows.remove(0);
+            }
+        }
+        self.save(cx)
+    }
     pub fn global(cx: &App) -> Entity<RunnerList> {
         cx.global::<GlobalRunnerList>().0.clone()
     }
@@ -257,9 +291,23 @@ fn write_atomically(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let temporary = path.with_extension("json.tmp");
-    std::fs::write(&temporary, contents)?;
-    std::fs::rename(&temporary, path)
+    use std::io::Write as _;
+    let temporary = path.with_extension(format!("{}.tmp", Ulid::new()));
+    let mut options = std::fs::OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&temporary)?;
+    let result = file.write_all(contents);
+    drop(file);
+    let result = result.and_then(|()| std::fs::rename(&temporary, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(temporary);
+    }
+    result
 }
 
 #[cfg(test)]

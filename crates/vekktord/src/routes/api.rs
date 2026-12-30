@@ -32,6 +32,7 @@ pub fn routes(route: &mut Router) {
         route.patch("/threads/{thread}", threads::update);
         route.delete("/threads/{thread}", threads::destroy);
         route.get("/threads/{thread}/messages", threads::messages_page);
+        route.post("/threads/{thread}/files", files::search);
         route.get("/threads/{thread}/file", files::show);
         route.post("/threads/{thread}/messages", threads::messages);
         route.get("/threads/{thread}/git", crate::git_actions::status);
