@@ -5,6 +5,7 @@ mod checkpoint_panel;
 mod details_row;
 mod file_link;
 mod file_viewer;
+mod find;
 mod git_panel;
 mod link_preview;
 mod markdown_images;
@@ -61,6 +62,7 @@ fn column(id: &'static str) -> impl gpui_kit::Styled + gpui_kit::ParentElement +
 }
 
 pub struct ThreadView {
+    find: Option<find::Find>,
     collapsed_plan: Option<protocol::TurnId>,
     runner: Entity<Runner>,
     thread_id: ThreadId,
@@ -128,6 +130,7 @@ impl ThreadView {
         let checklist = cx.new(|cx| ChecklistPanel::new(runner.clone(), thread_id, cx));
         let queue = cx.new(|cx| QueuePanel::new(runner.clone(), thread_id, window, cx));
         let mut view = ThreadView {
+            find: None,
             collapsed_plan: None,
             runner,
             thread_id,
@@ -227,6 +230,7 @@ impl ThreadView {
             self.load_older(window, cx);
         }
         self.sync_rows(cx);
+        self.jump_to_match(window, cx);
         self.ensure_text_states(cx);
         self.ensure_previews(cx);
         self.ensure_link_previews(cx);
@@ -641,6 +645,7 @@ impl Render for ThreadView {
         v_flex()
             .size_full()
             .items_center()
+            .children(self.find_bar(cx))
             .child(
                 column("messages-slot")
                     .flex_1()
@@ -2034,6 +2039,52 @@ pub(crate) mod tests {
             .unwrap();
         cx.run_until_parked();
         assert_eq!(before_requests(&fixture), 0);
+    }
+
+    #[gpui_kit::test]
+    fn finding_an_older_message_loads_the_page_without_scrolling(cx: &mut TestAppContext) {
+        let page: protocol::MessagePage = sample("message-page.json");
+        let first = page.messages[0].id;
+        let id = page.messages[0].thread_id.0;
+        let older = older_page(first);
+        let target: MessageId = serde_json::from_value(older["messages"][0]["id"].clone()).unwrap();
+        let fixture = open_thread_with(cx, tall_page(), |d| {
+            d.respond(
+                &format!("POST /api/threads/{id}/find"),
+                200,
+                json!([target]),
+            );
+            d.respond(
+                &format!("GET /api/threads/{id}/messages?before={}", first.0),
+                200,
+                older,
+            );
+        });
+        cx.update_window(fixture.window, |_, w, cx| {
+            let input = fixture.view.update(cx, |v, cx| {
+                v.open_find(w, cx);
+                v.find.as_ref().unwrap().input.clone()
+            });
+            input.update(cx, |input, cx| {
+                input.set_value("older", w, cx);
+                cx.emit(InputEvent::Change)
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(250));
+        cx.run_until_parked();
+        assert_eq!(
+            before_requests(&fixture),
+            1,
+            "{:?}",
+            fixture.daemon.requests()
+        );
+        fixture.view.read_with(cx, |v, cx| {
+            assert!(v.rows.contains(&RowKey::Message(target)));
+            assert_eq!(v.scroller.read(cx).logical_scroll_top().item_ix, 0);
+        });
     }
 
     #[gpui_kit::test]

@@ -37,6 +37,7 @@ pub fn routes(route: &mut Router) {
         route.get("/threads/{thread}/git", crate::git_actions::status);
         route.post("/threads/{thread}/git", crate::git_actions::apply);
         route.post("/threads/{thread}/git/draft", crate::git_actions::draft);
+        route.post("/threads/{thread}/find", threads::find);
         route.get("/threads/{thread}/diff", threads::diff);
         route.post("/threads/{thread}/rewind", threads::rewind);
         route.post("/threads/{thread}/implement-plan", threads::implement_plan);

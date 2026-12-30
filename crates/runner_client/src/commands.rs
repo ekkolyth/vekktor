@@ -1109,3 +1109,18 @@ impl Command for DraftGit {
         format!("/threads/{}/git/draft", self.thread_id.0)
     }
 }
+
+#[derive(Serialize)]
+pub struct FindMessages {
+    #[serde(skip)]
+    pub thread_id: ThreadId,
+    #[serde(flatten)]
+    pub body: protocol::Search,
+}
+impl Command for FindMessages {
+    type Response = Vec<MessageId>;
+    const METHOD: Method = Method::POST;
+    fn path(&self) -> String {
+        format!("/threads/{}/find", self.thread_id.0)
+    }
+}

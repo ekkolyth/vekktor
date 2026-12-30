@@ -93,3 +93,38 @@ pub async fn rewind(Params(id): Params<Ulid>, request: Request) -> laravel::Resu
     crate::checkpoints::rewind(id, input::body(&request)?).await?;
     Ok(NoContent)
 }
+
+pub async fn find(
+    Params(id): Params<Ulid>,
+    request: Request,
+) -> laravel::Result<Json<Vec<MessageId>>> {
+    use crate::models::{Message, Turn};
+    threads::live_thread(id).await?;
+    let search: protocol::Search = input::body(&request)?;
+    let needle = search.query.trim().to_lowercase();
+    if needle.is_empty() {
+        return Ok(Json(Vec::new()));
+    }
+    let plans: std::collections::HashSet<_> = Turn::query()
+        .filter(Turn::thread_id.eq(id) & Turn::plan.is_not_null())
+        .get()
+        .await?
+        .into_iter()
+        .filter(|turn| {
+            turn.plan
+                .as_ref()
+                .is_some_and(|p| p.0.markdown.to_lowercase().contains(&needle))
+        })
+        .filter_map(|turn| turn.assistant_message_id)
+        .collect();
+    let matches = Message::query()
+        .filter(Message::thread_id.eq(id) & Message::hidden.eq(false))
+        .order_by(Message::id.asc())
+        .get()
+        .await?
+        .into_iter()
+        .filter(|m| plans.contains(&m.id) || m.content.to_lowercase().contains(&needle))
+        .map(|m| MessageId(m.id))
+        .collect();
+    Ok(Json(matches))
+}

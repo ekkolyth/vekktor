@@ -506,6 +506,15 @@ async fn message_pages_hold_fifty_and_page_backwards(app: Application) -> larave
         .await?;
     }
 
+    let hits = app
+        .post(&format!("/api/threads/{}/find", thread_id.0))
+        .client(&token)
+        .json(&protocol::Search {
+            query: "FIRST".into(),
+        })
+        .await;
+    hits.assert_ok();
+    assert_eq!(hits.json().as_array().unwrap().len(), 1);
     // settled questions on each side of the page boundary, and one exactly on it
     let turn = app::models::Turn::query()
         .filter(app::models::Turn::thread_id.eq(thread_id.0))

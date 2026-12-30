@@ -1,6 +1,7 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::empty::{Empty, EmptyContent, EmptyHeader, EmptyTitle};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::sidebar::{
     Sidebar, SidebarCollapsible, SidebarGroup, SidebarHeader, SidebarToggleButton,
@@ -33,6 +34,7 @@ pub enum Center {
 }
 
 pub struct Workspace {
+    search: Entity<InputState>,
     runners: Entity<RunnerList>,
     thread_list: Entity<ThreadList>,
     center: Center,
@@ -48,7 +50,13 @@ impl Workspace {
         let runners = RunnerList::global(cx);
         let thread_list = cx.new(ThreadList::new);
         Theme::sync_system_appearance(Some(window), cx);
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search threads"));
         let subscriptions = vec![
+            cx.subscribe(&search, |_, _, event, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify()
+                }
+            }),
             cx.observe(&thread_list, |_, _, cx| cx.notify()),
             cx.observe(&runners, |this, _, cx| {
                 this.watch_active_runner(cx);
@@ -61,6 +69,7 @@ impl Workspace {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
         let mut workspace = Workspace {
+            search,
             runners,
             thread_list,
             center: Center::Empty,
@@ -260,11 +269,32 @@ impl Render for Workspace {
                     .child(new_thread),
             );
 
-        let sections_block = self.thread_list.read(cx).sections_block(cx);
+        let query = self.search.read(cx).value();
+        let header = header.when(!self.sidebar_collapsed && has_runners, |h| {
+            h.child(Input::new(&self.search))
+        });
+        let sections_block = self
+            .thread_list
+            .read(cx)
+            .sections_block(cx)
+            .filter(|_| query.trim().is_empty());
 
         h_flex()
             .size_full()
             .track_focus(&self.focus_handle)
+            .capture_key_down(
+                cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
+                    let key = &event.keystroke;
+                    if key.key == "f"
+                        && (key.modifiers.platform || key.modifiers.control)
+                        && let Center::Thread(view) = &this.center
+                        && let Ok(thread) = view.clone().downcast::<ThreadView>()
+                    {
+                        thread.update(cx, |view, cx| view.open_find(window, cx));
+                        cx.stop_propagation();
+                    }
+                }),
+            )
             .on_action(cx.listener(Self::switch_runner))
             .on_action(cx.listener(Self::new_thread))
             .on_action(cx.listener(Self::open_runners))
@@ -277,7 +307,7 @@ impl Render for Workspace {
                     .collapsible(SidebarCollapsible::Icon)
                     .collapsed(self.sidebar_collapsed)
                     .header(header)
-                    .children(self.thread_list.read(cx).groups(cx))
+                    .children(self.thread_list.read(cx).filtered_groups(query.trim(), cx))
                     .when_some(
                         sections_block.filter(|_| !self.sidebar_collapsed),
                         |sidebar, block| {

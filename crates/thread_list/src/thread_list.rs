@@ -128,10 +128,24 @@ impl ThreadList {
 
     /// Chats, then one group per project; empty groups are left out.
     pub fn groups(&self, cx: &App) -> Vec<SidebarGroup<ThreadRows>> {
+        self.filtered_groups("", cx)
+    }
+    pub fn filtered_groups(&self, query: &str, cx: &App) -> Vec<SidebarGroup<ThreadRows>> {
         let Some(runner) = &self.runner else {
             return Vec::new();
         };
         let store = runner.read(cx).store().read(cx);
+        if !query.is_empty() {
+            let query = query.to_lowercase();
+            let mut matches: Vec<_> = store
+                .threads()
+                .filter(|t| t.title.to_lowercase().contains(&query))
+                .collect();
+            matches.sort_by_key(|t| std::cmp::Reverse(t.last_message_at));
+            return vec![
+                SidebarGroup::new("Search results").child(self.rows(runner, store, &matches, None)),
+            ];
+        }
         let sections = split(store);
         std::iter::once((SharedString::from("Chats"), sections.chats))
             .chain(
