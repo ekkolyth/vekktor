@@ -121,7 +121,7 @@ async fn codex_replies_pong_and_reaches_its_mcp_server() {
         listener.local_addr().unwrap().port()
     );
     let provider = CodexProvider::new(Arc::new(|| Some("codex".into())));
-    reply_with_pong(&provider, config(cwd, "gpt-5.5", url)).await;
+    reply_with_pong(&provider, config(cwd, "gpt-6-luna", url)).await;
     // proves Codex took the `mcp_servers.vekktor.*` settings from its command line
     assert!(
         listener.accept().is_ok(),
