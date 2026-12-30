@@ -71,6 +71,7 @@ pub fn thread_status(
     thread: &Thread,
     turn: Option<&Turn>,
     pending: Option<PendingInput>,
+    background: bool,
 ) -> ThreadStatus {
     match pending {
         Some(PendingInput::Approval) => return ThreadStatus::Approval,
@@ -78,12 +79,11 @@ pub fn thread_status(
         Some(PendingInput::Secret) => return ThreadStatus::Secret,
         None => {}
     }
+    if background {
+        return ThreadStatus::Waiting;
+    }
     if is_working(turn) {
-        return if turn.is_some_and(|turn| turn.waiting_on_tasks) {
-            ThreadStatus::Waiting
-        } else {
-            ThreadStatus::Working
-        };
+        return ThreadStatus::Working;
     }
     if thread.active_plan.is_some() {
         return ThreadStatus::PlanReady;
@@ -148,7 +148,7 @@ mod tests {
             panic!("change-turn.json carries a turn")
         };
         turn.status = status;
-        turn.waiting_on_tasks = false;
+
         turn
     }
 
@@ -157,13 +157,16 @@ mod tests {
     }
 
     fn status(thread: &protocol::Thread, turn: &protocol::Turn) -> ThreadStatus {
-        thread_status(thread, Some(turn), None)
+        thread_status(thread, Some(turn), None, false)
     }
 
     #[test]
     fn a_plain_thread_is_idle() {
         assert_eq!(status(&thread(), &turn(Completed)), ThreadStatus::Idle);
-        assert_eq!(thread_status(&thread(), None, None), ThreadStatus::Idle);
+        assert_eq!(
+            thread_status(&thread(), None, None, false),
+            ThreadStatus::Idle
+        );
     }
 
     #[test]
@@ -238,21 +241,22 @@ mod tests {
     }
 
     #[test]
-    fn waiting_on_tasks_is_waiting_only_while_running() {
-        let mut running = turn(Running);
-        running.waiting_on_tasks = true;
-        assert_eq!(status(&thread(), &running), ThreadStatus::Waiting);
-        let mut interrupted = turn(Interrupted);
-        interrupted.waiting_on_tasks = true;
-        assert_eq!(status(&thread(), &interrupted), ThreadStatus::Interrupted);
+    fn waiting_outlives_the_turn() {
+        assert_eq!(
+            thread_status(&thread(), None, None, true),
+            ThreadStatus::Waiting
+        );
+        assert_eq!(
+            thread_status(&thread(), None, None, false),
+            ThreadStatus::Idle
+        );
     }
 
     #[test]
     fn pending_input_outranks_the_turn_it_holds_open() {
-        let mut waiting = turn(Running);
-        waiting.waiting_on_tasks = true;
+        let waiting = turn(Running);
         let t = thread();
-        let with = |pending| thread_status(&t, Some(&waiting), pending);
+        let with = |pending| thread_status(&t, Some(&waiting), pending, true);
         assert_eq!(with(Some(PendingInput::Question)), ThreadStatus::Question);
         assert_eq!(with(Some(PendingInput::Secret)), ThreadStatus::Secret);
         assert_eq!(with(None), ThreadStatus::Waiting);

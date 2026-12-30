@@ -122,6 +122,8 @@ pub struct ToolStart {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct TaskUpdate {
+    pub kind: protocol::TaskKind,
+    pub process_id: Option<String>,
     pub native_task_id: String,
     pub tool_id: Option<String>,
     pub parent_native_task_id: Option<String>,

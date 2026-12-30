@@ -261,7 +261,6 @@ pub struct Turn {
     #[serde(default)]
     pub model_options: ModelOptions,
     pub interrupt_requested: bool,
-    pub waiting_on_tasks: bool,
     pub user_message_id: MessageId,
     pub assistant_message_id: Option<MessageId>,
     pub secret_capability_hash: Option<String>,
@@ -310,6 +309,8 @@ pub struct ToolEvent {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Task {
+    pub kind: TaskKind,
+    pub thread_id: ThreadId,
     pub id: TaskId,
     pub message_id: MessageId,
     pub native_task_id: String,
@@ -613,4 +614,13 @@ pub struct ProposedPlan {
     pub turn_id: crate::TurnId,
     pub markdown: String,
     pub status: PlanStatus,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskKind {
+    #[default]
+    Subagent,
+    Command,
+    Monitor,
 }

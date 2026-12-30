@@ -17,7 +17,7 @@ pub use ids::*;
 pub use requests::*;
 pub use stream::*;
 
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 /// Every client request carries this header with `PROTOCOL_VERSION`; the daemon answers a
 /// different version with `409 version_mismatch` and its own version in the same header.
 pub const PROTOCOL_HEADER: &str = "x-vekktor-protocol";

@@ -86,7 +86,6 @@ pub struct TurnWriter {
     thinking: Option<String>,
     events_truncated: bool,
     message_dirty: bool,
-    waiting_on_tasks: Option<bool>,
     tools: Vec<ToolSlot>,
     tasks: Vec<TaskSlot>,
     budget: EventsBudget,
@@ -113,7 +112,6 @@ impl TurnWriter {
             events_truncated: message.events_truncated,
             message_id: message.id,
             message_dirty: false,
-            waiting_on_tasks: None,
             tools: Vec::new(),
             tasks: Vec::new(),
             budget: EventsBudget::new(),
@@ -136,7 +134,6 @@ impl TurnWriter {
             || self.plan.is_some()
             || self.message_dirty
             || self.session_id.is_some()
-            || self.waiting_on_tasks.is_some()
             || !self.checklist.is_empty()
             || self.tools.iter().any(|tool| tool.dirty)
             || self.tasks.iter().any(|task| task.dirty)
@@ -163,7 +160,7 @@ impl TurnWriter {
                 self.thinking = Some(full);
                 self.message_dirty = true;
             }
-            ProviderEvent::WaitingOnTasks(waiting) => self.waiting_on_tasks = Some(waiting),
+            ProviderEvent::WaitingOnTasks(_) => {}
             ProviderEvent::ToolStarted(start) => self.tools.push(ToolSlot {
                 id: laravel::str::ulid(),
                 start,
@@ -311,7 +308,6 @@ impl TurnWriter {
         self.plan = None;
         self.message_dirty = false;
         self.session_id = None;
-        self.waiting_on_tasks = None;
         self.checklist.clear();
         for tool in self.tools.iter_mut().filter(|tool| tool.dirty) {
             tool.dirty = false;
@@ -423,15 +419,8 @@ impl Redacted<'_> {
         for tool in self.writer.tools.iter().filter(|tool| tool.dirty) {
             self.write_tool(tool).await?;
         }
-        if self.writer.waiting_on_tasks.is_some() || !self.writer.checklist.is_empty() {
-            let mut turn = Turn::find_or_fail(self.writer.turn_id).await?;
-            if let Some(waiting) = self.writer.waiting_on_tasks {
-                update!(turn {
-                    waiting_on_tasks: waiting
-                })
-                .await?;
-                changes::record(Entity::Turn((&turn).into())).await?;
-            }
+        if !self.writer.checklist.is_empty() {
+            let turn = Turn::find_or_fail(self.writer.turn_id).await?;
             for update in &self.writer.checklist {
                 // apply numbers the update and logs a refusal itself; boxed because its future
                 // is too large for a test thread's stack nested this deep
@@ -498,6 +487,9 @@ impl Redacted<'_> {
             task
         } else {
             create!(Task {
+                thread_id: self.writer.thread_id,
+                kind: laravel::db::Json(update.kind),
+                process_id: update.process_id,
                 id: slot.id,
                 message_id: self.writer.message_id,
                 native_task_id: update.native_task_id,

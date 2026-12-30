@@ -252,7 +252,12 @@ impl ThreadList {
         let turn = store.latest_turn(thread.id);
         Some(ThreadRow {
             thread: thread.clone(),
-            status: thread_status(thread, turn, pending_input(store, thread.id)),
+            status: thread_status(
+                thread,
+                turn,
+                pending_input(store, thread.id),
+                store.background_tasks(thread.id).next().is_some(),
+            ),
             branch: thread
                 .worktree_id
                 .and_then(|id| store.worktree(id))

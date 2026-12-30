@@ -497,3 +497,30 @@ async fn revocation_ends_an_open_stream(app: Application) -> laravel::Result<()>
     );
     Ok(())
 }
+
+#[laravel::test(app = support::in_temp_home)]
+async fn background_work_survives_completion_but_fails_on_restart() -> laravel::Result<()> {
+    let seed = support::seed().await?;
+    let mut task = seed.task;
+    update!(task {
+        background: true,
+        status: app::models::TaskStatus::Running
+    })
+    .await?;
+    app::threads::finish_turn(seed.turn, app::threads::TurnEnd::Completed).await?;
+    let snapshot = app::http::handlers::snapshot::build().await?;
+    assert_eq!(snapshot.background_tasks.len(), 1);
+    assert_eq!(snapshot.background_tasks[0].id.0, task.id);
+    app::turns::recover().await?;
+    assert_eq!(
+        app::models::Task::find_or_fail(task.id).await?.status,
+        app::models::TaskStatus::Failed
+    );
+    assert!(
+        app::http::handlers::snapshot::build()
+            .await?
+            .background_tasks
+            .is_empty()
+    );
+    Ok(())
+}

@@ -6,6 +6,10 @@ use super::TaskStatus;
 
 #[model]
 pub struct Task {
+    #[default]
+    pub kind: laravel::db::Json<protocol::TaskKind>,
+    pub process_id: Option<String>,
+    pub thread_id: Ulid,
     pub id: Ulid,
     pub message_id: Ulid,
     pub native_task_id: String,
@@ -29,6 +33,8 @@ impl From<&Task> for protocol::Task {
     fn from(task: &Task) -> Self {
         Self {
             id: protocol::TaskId(task.id),
+            kind: task.kind.0,
+            thread_id: protocol::ThreadId(task.thread_id),
             message_id: protocol::MessageId(task.message_id),
             native_task_id: task.native_task_id.clone(),
             tool_id: task.tool_id.clone(),

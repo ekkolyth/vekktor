@@ -177,6 +177,7 @@ impl StreamFrame {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Snapshot {
+    pub background_tasks: Vec<crate::Task>,
     pub protocol_version: u32,
     pub sequence: i64,
     pub projects: Vec<Project>,

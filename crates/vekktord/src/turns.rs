@@ -684,6 +684,23 @@ pub async fn fail(turn_id: TurnId, message: &str) -> laravel::Result<()> {
 /// groups), provider sign-ins and updates (re-dispatching the turns an update held), and the
 /// checklist writers. Only safe while no worker runs. Returns how many turns it failed.
 pub async fn recover() -> laravel::Result<usize> {
+    use crate::models::{Task, TaskStatus};
+    for mut task in Task::query()
+        .filter(Task::background.eq(true) & Task::status.eq(TaskStatus::Running))
+        .get()
+        .await?
+    {
+        db::transaction(async move |_| {
+            update!(task {
+                status: TaskStatus::Failed,
+                completed_at: Some(laravel::now().timestamp())
+            })
+            .await?;
+            changes::record(Entity::Task((&task).into())).await?;
+            Ok(())
+        })
+        .await?;
+    }
     let running = Turn::query()
         .filter(Turn::status.eq(TurnStatus::Running))
         .get()

@@ -262,7 +262,7 @@ async fn insert_turn(
         model_options: thread.model_options.clone(),
         model,
         interrupt_requested: false,
-        waiting_on_tasks: false,
+
         usage_limited: false,
         user_message_id: message.id,
         created_at: now,
@@ -473,7 +473,6 @@ async fn finish(
                 error: error.clone(),
                 usage_limited,
                 usage_resets_at,
-                waiting_on_tasks: false,
             })
             .await?;
             changes::record(Entity::Turn((&turn).into())).await?;
@@ -517,6 +516,9 @@ async fn finish(
                     TaskStatus::Failed
                 };
                 for mut task in running {
+                    if task.background && status == TurnStatus::Completed {
+                        continue;
+                    }
                     update!(task {
                         status: task_status,
                         completed_at: Some(now),

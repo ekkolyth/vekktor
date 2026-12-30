@@ -353,7 +353,7 @@ async fn a_turn_claimed_twice_runs_once(app: Application) -> laravel::Result<()>
 }
 
 #[laravel::test(app = support::in_temp_home)]
-async fn waiting_on_tasks_and_a_provider_side_interrupt_reach_the_turn(
+async fn provider_interrupt_ends_the_turn_despite_a_waiting_event(
     app: Application,
 ) -> laravel::Result<()> {
     let _queue = queue::fake();
@@ -372,18 +372,7 @@ async fn waiting_on_tasks_and_a_provider_side_interrupt_reach_the_turn(
     .assert_succeeded();
 
     let turn = Turn::find(turn.id).await?.unwrap();
-    assert_eq!(
-        (turn.status, turn.waiting_on_tasks),
-        (TurnStatus::Interrupted, false)
-    );
-    let waited = support::changes("turn")
-        .await
-        .into_iter()
-        .any(|(_, row)| matches!(row, Some(protocol::Entity::Turn(turn)) if turn.waiting_on_tasks));
-    assert!(
-        waited,
-        "a flush carried waiting_on_tasks = true before the end cleared it"
-    );
+    assert_eq!(turn.status, TurnStatus::Interrupted);
     Ok(())
 }
 
@@ -806,6 +795,8 @@ async fn a_subagent_tool_links_to_its_task_and_output_is_capped(
     let started_at = laravel::now().timestamp();
     let fake = scripted(vec![
         ProviderEvent::TaskUpdated(providers::TaskUpdate {
+            kind: protocol::TaskKind::Subagent,
+            process_id: None,
             native_task_id: "agent-1".into(),
             tool_id: Some("spawn".into()),
             parent_native_task_id: None,

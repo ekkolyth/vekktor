@@ -120,7 +120,17 @@ pub async fn build() -> laravel::Result<Snapshot> {
             }
         }
 
+        use crate::models::{Task, TaskStatus};
+        let background_tasks = Task::query()
+            .filter(Task::background.eq(true) & Task::status.eq(TaskStatus::Running))
+            .get()
+            .await?;
         Ok(Snapshot {
+            background_tasks: background_tasks
+                .iter()
+                .filter(|t| threads.iter().any(|r| r.id == t.thread_id))
+                .map(Into::into)
+                .collect(),
             protocol_version: PROTOCOL_VERSION,
             sequence,
             projects: projects.iter().map(Into::into).collect(),

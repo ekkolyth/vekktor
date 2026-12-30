@@ -15,6 +15,7 @@ use crate::ConnectionState;
 /// log, plus the transcripts of threads whose message pages have been loaded.
 #[derive(Default)]
 pub struct RunnerStore {
+    background: HashMap<protocol::TaskId, protocol::Task>,
     sequence: i64,
     /// Mirrored from `Runner` so views read connection state from the store.
     connection: ConnectionState,
@@ -153,6 +154,11 @@ impl RunnerStore {
             self.checklist_tasks.clear();
             self.checklist_runs.clear();
         }
+        self.background = snapshot
+            .background_tasks
+            .into_iter()
+            .map(|t| (t.id, t))
+            .collect();
         self.sequence = snapshot.sequence;
         self.projects = snapshot
             .projects
@@ -314,7 +320,20 @@ impl RunnerStore {
         cx.notify();
     }
 
+    pub fn background_tasks(&self, id: ThreadId) -> impl Iterator<Item = &protocol::Task> {
+        self.background
+            .values()
+            .filter(move |task| task.thread_id == id)
+    }
     fn upsert(&mut self, row: Entity, cx: &mut Context<Self>) {
+        if let Entity::Task(t) = &row {
+            if t.background && t.status == protocol::TaskStatus::Running {
+                self.background.insert(t.id, t.clone());
+            } else {
+                self.background.remove(&t.id);
+            }
+            cx.emit(StoreEvent::ThreadUpdated(t.thread_id));
+        }
         match row {
             Entity::Thread(thread) => {
                 let id = thread.id;
@@ -607,6 +626,9 @@ impl RunnerStore {
             }
             EntityKind::Task => {
                 let id = parse(id);
+                if let Some(row) = id.and_then(|key| self.background.remove(&key)) {
+                    cx.emit(StoreEvent::ThreadUpdated(row.thread_id));
+                }
                 self.delete_entry(cx, |transcript| {
                     remove_by(&mut transcript.tasks, |row| Some(row.id) == id)
                 });
@@ -656,6 +678,7 @@ impl RunnerStore {
     /// The daemon writes no change rows for a deleted thread's children, so everything
     /// the store holds for it goes here.
     fn remove_thread(&mut self, thread: ThreadId) {
+        self.background.retain(|_, task| task.thread_id != thread);
         self.threads.remove(&thread);
         self.turns.retain(|_, row| row.thread_id != thread);
         self.queued.retain(|_, row| row.thread_id != thread);

@@ -462,8 +462,12 @@ impl ThreadView {
             return;
         }
         let pending = pending_input(store, self.thread_id);
-        let unread = thread_status(thread, store.latest_turn(self.thread_id), pending)
-            == ThreadStatus::Unread
+        let unread = thread_status(
+            thread,
+            store.latest_turn(self.thread_id),
+            pending,
+            store.background_tasks(self.thread_id).next().is_some(),
+        ) == ThreadStatus::Unread
             || thread.read_at < Some(thread.last_message_at);
         self.marked_read_at = Some(thread.last_message_at);
         if unread {

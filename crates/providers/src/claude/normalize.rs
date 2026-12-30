@@ -344,6 +344,8 @@ impl ClaudeNormalizer {
             }
         }
         TaskUpdate {
+            kind: protocol::TaskKind::Subagent,
+            process_id: None,
             native_task_id: task.task_id.clone(),
             tool_id: task.tool_id.clone(),
             parent_native_task_id: task.parent_task_id.clone(),

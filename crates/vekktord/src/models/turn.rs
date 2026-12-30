@@ -21,8 +21,7 @@ pub struct Turn {
     pub model: String,
     #[default]
     pub interrupt_requested: bool,
-    #[default]
-    pub waiting_on_tasks: bool,
+
     pub user_message_id: Ulid,
     pub assistant_message_id: Option<Ulid>,
     pub secret_capability_hash: Option<String>,
@@ -48,7 +47,7 @@ impl From<&Turn> for protocol::Turn {
             model_options: turn.model_options.0.clone(),
             model: turn.model.clone(),
             interrupt_requested: turn.interrupt_requested,
-            waiting_on_tasks: turn.waiting_on_tasks,
+
             user_message_id: protocol::MessageId(turn.user_message_id),
             assistant_message_id: turn.assistant_message_id.map(protocol::MessageId),
             secret_capability_hash: turn.secret_capability_hash.clone(),

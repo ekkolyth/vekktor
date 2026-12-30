@@ -242,6 +242,7 @@ pub async fn seed() -> laravel::Result<Seeded> {
         changes::record(Entity::Turn((&turn).into())).await?;
 
         let parent_task = create!(Task {
+            thread_id: thread.id,
             message_id: assistant_message.id,
             native_task_id: "task_0",
             description: "Plan the fix",
@@ -250,6 +251,7 @@ pub async fn seed() -> laravel::Result<Seeded> {
         })
         .await?;
         let task = create!(Task {
+            thread_id: thread.id,
             message_id: assistant_message.id,
             native_task_id: "task_1",
             tool_id: Some("toolu_00".to_owned()),
