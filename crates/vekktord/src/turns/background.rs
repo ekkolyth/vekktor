@@ -1,7 +1,7 @@
 use super::*;
 use crate::models::{Task, TaskStatus};
 use futures::stream::BoxStream;
-use providers::{ProviderEvent, SessionLease, TaskUpdate};
+use providers::{BackgroundLease, ProviderEvent, TaskUpdate};
 
 async fn settle(id: Ulid, status: TaskStatus, event: Option<&TaskUpdate>) -> laravel::Result<()> {
     db::transaction_with_attempts(WRITE_ATTEMPTS, async |_tx| {
@@ -69,9 +69,10 @@ pub(super) async fn fail_remaining(ids: &[Ulid]) -> laravel::Result<()> {
 
 pub(super) async fn listen(
     ids: &[Ulid],
-    mut lease: SessionLease,
+    lease: Option<BackgroundLease>,
     mut events: BoxStream<'static, ProviderEvent>,
 ) -> laravel::Result<()> {
+    let Some(lease) = lease else { return Ok(()) };
     let mut checks = tokio::time::interval(INTERRUPT_CHECK);
     loop {
         laravel::task::select! {
@@ -92,8 +93,9 @@ pub(super) async fn listen(
                 for &id in ids{
                     if let Some(task)=Task::find(id).await? && task.status==TaskStatus::Running{running.push(task)}
                 }
-                if running.is_empty(){break}
-                if running.iter().any(|t|t.stop_requested){
+                if running.is_empty() || lease.closed(){break}
+                let deleted = Thread::find(running[0].thread_id).await?.is_none_or(|t|t.deleted_at.is_some());
+                if deleted || running.iter().any(|t|t.stop_requested){
                     let native=running.iter().map(|task|task.native_task_id.clone()).collect();
                     if let Err(error)=lease.stop_background(native).await{
                         tracing::warn!(%error,"background stop failed");

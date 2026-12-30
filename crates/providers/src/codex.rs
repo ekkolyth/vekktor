@@ -78,6 +78,7 @@ impl Provider for CodexProvider {
             stall: self.stall,
             skills_root,
             carry: Arc::new(Mutex::new(Carry {
+                watching: Default::default(),
                 connection: None,
                 grants: Grants::open(config.thread_id, config.permission_revision),
                 thread_id: config.resume.clone(),
@@ -131,13 +132,26 @@ impl Grants {
     }
 }
 
+type Subscribers =
+    Arc<Mutex<Option<Vec<futures::channel::mpsc::UnboundedSender<ServerNotification>>>>>;
+
+fn subscribe(subscribers: &Subscribers) -> BoxStream<'static, ServerNotification> {
+    let (tx, rx) = futures::channel::mpsc::unbounded();
+    if let Some(active) = subscribers.lock().expect("Codex subscribers").as_mut() {
+        active.push(tx);
+    }
+    rx.boxed()
+}
+
 struct Connection {
+    subscribers: Subscribers,
     client: Arc<CodexClient>,
     notifications: BoxStream<'static, ServerNotification>,
     server_requests: BoxStream<'static, ServerRequest>,
 }
 
 struct Carry {
+    watching: std::collections::HashSet<String>,
     connection: Option<Connection>,
     grants: Grants,
     thread_id: Option<String>,
@@ -240,6 +254,7 @@ impl Session for CodexSession {
                 .filter(|conn| conn.client.exit().now_or_never().is_none());
             let reused = warm.is_some();
             let Connection {
+                subscribers,
                 client,
                 notifications,
                 server_requests,
@@ -268,8 +283,21 @@ impl Session for CodexSession {
                         return Err(error);
                     }
                 };
+                let subscribers: Subscribers = Arc::new(Mutex::new(Some(Vec::new())));
+                let notifications = subscribe(&subscribers);
+                let targets = subscribers.clone();
+                let mut frames = client.notifications();
+                tokio::spawn(async move {
+                    while let Some(frame) = frames.next().await {
+                        if let Some(senders) = targets.lock().expect("Codex subscribers").as_mut() {
+                            senders.retain(|tx| tx.unbounded_send(frame.clone()).is_ok());
+                        }
+                    }
+                    targets.lock().expect("Codex subscribers").take();
+                });
                 Connection {
-                    notifications: client.notifications().boxed(),
+                    subscribers,
+                    notifications,
                     server_requests: client.server_requests().boxed(),
                     client: Arc::new(client),
                 }
@@ -309,6 +337,8 @@ impl Session for CodexSession {
                 turn.start()
             };
             let mut run = Run {
+                subscribers,
+                detached: false,
                 saw_terminal: false,
                 terminals: vec![],
                 notifications,
@@ -341,6 +371,20 @@ impl Session for CodexSession {
             .boxed())
         }
         .boxed()
+    }
+
+    fn task_control(&self) -> crate::StopTasks {
+        let control = self.handles.lock().expect("handles lock").terminals.clone();
+        Box::new(move |ids| {
+            let control = control.clone();
+            async move {
+                control
+                    .context("Background session closed")?
+                    .stop(&ids)
+                    .await
+            }
+            .boxed()
+        })
     }
 
     fn stop_background(&mut self, ids: Vec<String>) -> BoxFuture<'_, anyhow::Result<()>> {
@@ -426,6 +470,8 @@ type Reply = (u64, Result<Value, RequestError>);
 /// One turn's stream: runs `app-server` until the turn ends, Codex goes silent past `stall`, or
 /// `interrupt()` stops it.
 struct Run {
+    subscribers: Subscribers,
+    detached: bool,
     saw_terminal: bool,
     terminals: Vec<crate::TaskUpdate>,
     /// `None` once the turn has ended and the process is shut down
@@ -462,7 +508,7 @@ enum Step {
 
 impl Run {
     async fn advance(&mut self) {
-        if !self.terminals.is_empty() {
+        if self.detached {
             self.poll_terminals().await;
             return;
         }
@@ -538,13 +584,13 @@ impl Run {
             }
         }
         self.dispatch(out);
+        if (self.turn.has_children_running()
+            || (self.saw_terminal && matches!(self.pending.back(), Some(ProviderEvent::Completed))))
+            && self.watch_terminals().await
+        {
+            return;
+        }
         if self.turn.finished() {
-            if self.saw_terminal
-                && matches!(self.pending.back(), Some(ProviderEvent::Completed))
-                && self.watch_terminals().await
-            {
-                return;
-            }
             self.shut_down().await;
         }
     }
@@ -663,6 +709,7 @@ impl Run {
             && let Some(client) = self.client.take()
         {
             self.carry.lock().expect("carry lock").connection = Some(Connection {
+                subscribers: self.subscribers.clone(),
                 client,
                 notifications: std::mem::replace(&mut self.notifications, stream::empty().boxed()),
                 server_requests: std::mem::replace(
@@ -693,7 +740,12 @@ impl Run {
 impl Drop for Run {
     // a stream dropped before its turn ended takes its process down with it
     fn drop(&mut self) {
-        if !self.done {
+        if self.detached {
+            let mut carry = self.carry.lock().expect("carry lock");
+            for task in &self.terminals {
+                carry.watching.remove(&task.native_task_id);
+            }
+        } else if !self.done {
             self.release_handles();
         }
     }

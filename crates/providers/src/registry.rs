@@ -42,6 +42,7 @@ impl SessionKey {
 }
 
 struct Entry {
+    listeners: tokio::sync::watch::Sender<()>,
     key: SessionKey,
     // a thread may be removed and recreated while a previous lease still exists
     generation: Arc<()>,
@@ -79,15 +80,24 @@ impl SessionRegistry {
     ) -> anyhow::Result<SessionLease> {
         let key = SessionKey::of(&config);
         let generation = Arc::new(());
-        let previous = lock(&self.entries).insert(
-            thread,
-            Entry {
-                key: key.clone(),
-                generation: generation.clone(),
-                session: None,
-                idle: None,
-            },
-        );
+        let previous = {
+            let mut entries = lock(&self.entries);
+            let listeners = entries
+                .get(&thread)
+                .filter(|e| e.key == key && e.session.as_ref().is_some_and(|s| s.is_reusable()))
+                .map(|e| e.listeners.clone())
+                .unwrap_or_else(|| tokio::sync::watch::channel(()).0);
+            entries.insert(
+                thread,
+                Entry {
+                    listeners,
+                    key: key.clone(),
+                    generation: generation.clone(),
+                    session: None,
+                    idle: None,
+                },
+            )
+        };
         let mut lease = SessionLease {
             thread,
             generation,
@@ -159,6 +169,36 @@ pub struct SessionLease {
     entries: Weak<Mutex<HashMap<ThreadId, Entry>>>,
 }
 
+/// Keeps the registry entry alive while the foreground can borrow it again.
+pub struct BackgroundLease {
+    listener: tokio::sync::watch::Receiver<()>,
+    stop: crate::StopTasks,
+}
+
+impl BackgroundLease {
+    pub fn closed(&self) -> bool {
+        self.listener.has_changed().is_err()
+    }
+    pub async fn stop_background(&self, ids: Vec<String>) -> anyhow::Result<()> {
+        (self.stop)(ids).await
+    }
+}
+
+impl SessionLease {
+    pub fn park(self) -> Option<BackgroundLease> {
+        let entries = self.entries.upgrade()?;
+        let listener = lock(&entries)
+            .get(&self.thread)
+            .filter(|entry| Arc::ptr_eq(&entry.generation, &self.generation))?
+            .listeners
+            .subscribe();
+        Some(BackgroundLease {
+            listener,
+            stop: self.task_control(),
+        })
+    }
+}
+
 impl Deref for SessionLease {
     type Target = Box<dyn Session>;
 
@@ -197,7 +237,9 @@ impl Drop for SessionLease {
                 entry.session = self.session.take();
                 let (thread, generation, idle) = (self.thread, self.generation.clone(), self.idle);
                 let timer_entries = Arc::clone(&entries);
+                let listeners = entry.listeners.clone();
                 let timer = tokio::spawn(async move {
+                    listeners.closed().await;
                     tokio::time::sleep(idle).await;
                     close_if_idle(&timer_entries, thread, generation).await;
                 });
@@ -282,6 +324,33 @@ mod tests {
         registry.close(thread).await;
         assert!(lock(&registry.entries).is_empty());
         assert_eq!(fake.closed(), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn background_listener_prevents_expiry_across_foreground_turns() {
+        let registry = SessionRegistry::default();
+        let fake = FakeProvider::new(protocol::Provider::Claude);
+        let thread = ThreadId::new();
+        let listener = registry
+            .session(thread, config(), fake.clone())
+            .await
+            .unwrap()
+            .park()
+            .unwrap();
+        for _ in 0..2 {
+            tokio::time::sleep(SessionRegistry::IDLE + Duration::from_secs(1)).await;
+            drop(
+                registry
+                    .session(thread, config(), fake.clone())
+                    .await
+                    .unwrap(),
+            );
+            assert!(!listener.closed());
+            assert_eq!(fake.opened().len(), 1);
+        }
+        drop(listener);
+        tokio::time::sleep(SessionRegistry::IDLE + Duration::from_secs(1)).await;
+        assert_eq!(fake.closed(), 1);
     }
 
     #[tokio::test]

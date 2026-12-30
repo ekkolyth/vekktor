@@ -795,6 +795,7 @@ async fn a_subagent_tool_links_to_its_task_and_output_is_capped(
     let started_at = laravel::now().timestamp();
     let fake = scripted(vec![
         ProviderEvent::TaskUpdated(providers::TaskUpdate {
+            exit_code: None,
             kind: protocol::TaskKind::Subagent,
             process_id: None,
             native_task_id: "agent-1".into(),
@@ -1572,6 +1573,7 @@ async fn restart_continues_twice_without_consuming_the_queue(
 fn background_update() -> providers::TaskUpdate {
     let started_at = laravel::now().timestamp();
     providers::TaskUpdate {
+        exit_code: None,
         kind: protocol::TaskKind::Subagent,
         process_id: None,
         native_task_id: "agent-1".into(),

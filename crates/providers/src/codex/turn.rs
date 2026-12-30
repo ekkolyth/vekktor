@@ -179,6 +179,20 @@ impl CodexTurn {
         Some((self.thread_id.clone()?, self.turn_id.clone()?))
     }
 
+    pub(super) fn background_children(&mut self, frame: &ServerNotification) -> Vec<ProviderEvent> {
+        let Some(root) = self.thread_id.as_deref() else {
+            return vec![];
+        };
+        if view::thread_id(frame) == Some(root) {
+            return vec![];
+        }
+        self.tasks.apply(root, frame, true, false, Timestamp::now())
+    }
+
+    pub(super) fn has_children_running(&self) -> bool {
+        self.parent_idle && self.tasks.active()
+    }
+
     pub fn thread_id(&self) -> Option<&str> {
         self.thread_id.as_deref()
     }
@@ -867,7 +881,7 @@ impl CodexTurn {
             self.finished = true;
             return;
         }
-        let waiting = self.tasks.active() && (self.parent_idle || self.tasks.waiting());
+        let waiting = self.has_children_running();
         if waiting != self.waiting_announced {
             self.waiting_announced = waiting;
             out.events.push(ProviderEvent::WaitingOnTasks(waiting));

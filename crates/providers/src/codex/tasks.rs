@@ -41,6 +41,7 @@ struct Child {
 impl Child {
     fn update(&self) -> TaskUpdate {
         TaskUpdate {
+            exit_code: None,
             kind: protocol::TaskKind::Subagent,
             process_id: None,
             native_task_id: self.task_id.clone(),

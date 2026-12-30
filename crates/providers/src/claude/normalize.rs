@@ -48,6 +48,7 @@ impl ToolRecord {
 }
 
 struct TaskRecord {
+    exit_code: Option<i32>,
     kind: protocol::TaskKind,
     task_id: String,
     tool_id: Option<String>,
@@ -77,6 +78,7 @@ fn task_kind(name: Option<&str>) -> Option<protocol::TaskKind> {
 impl TaskRecord {
     fn new(task_id: &str, description: &str, started_at: Timestamp) -> Self {
         Self {
+            exit_code: None,
             kind: protocol::TaskKind::Subagent,
             task_id: task_id.to_owned(),
             tool_id: None,
@@ -355,6 +357,7 @@ impl ClaudeNormalizer {
             }
         }
         TaskUpdate {
+            exit_code: task.exit_code,
             kind: task.kind,
             process_id: None,
             native_task_id: task.task_id.clone(),
@@ -389,6 +392,13 @@ impl ClaudeNormalizer {
         let excluded_run = self.excluded.get(&task.task_id);
         task.status == TaskStatus::Running
             && !excluded_run.is_some_and(|run| run.as_ref() == self.runs.get(&task.task_id))
+    }
+
+    pub(super) fn background_ids(&self) -> impl Iterator<Item = String> + '_ {
+        self.tasks
+            .iter()
+            .filter(|t| t.background && self.is_active(t))
+            .map(|t| t.task_id.clone())
     }
 
     fn active(&self) -> bool {
@@ -840,6 +850,10 @@ impl ClaudeNormalizer {
         let at = frame_time(frame.timestamp.as_deref(), now);
         let task = &mut self.tasks[index];
         task.status = status;
+        task.exit_code = frame.exit_code.or(task.exit_code);
+        if let Some(output) = &frame.output {
+            task.summary = Some(cap_task_text(output));
+        }
         task.completed_at.get_or_insert(at);
         if let Some(summary) = &frame.summary {
             task.summary = Some(cap_task_text(summary));
@@ -893,6 +907,10 @@ impl ClaudeNormalizer {
             _ => None,
         };
         let task = &mut self.tasks[index];
+        task.exit_code = patch.exit_code.or(task.exit_code);
+        if let Some(output) = &patch.output {
+            task.summary = Some(cap_task_text(output));
+        }
         task.background = patch.is_backgrounded.unwrap_or(task.background);
         if let Some(description) = &patch.description {
             task.description = cap_task_text(description);

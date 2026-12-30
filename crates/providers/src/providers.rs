@@ -37,7 +37,7 @@ mod snapshot;
 pub use checklist::ChecklistTurn;
 pub use platform::ProcessIdentity;
 pub use protocol::checklist::ChecklistUpdate;
-pub use registry::{SessionKey, SessionLease, SessionRegistry};
+pub use registry::{BackgroundLease, SessionKey, SessionLease, SessionRegistry};
 
 #[derive(Clone)]
 pub struct SessionConfig {
@@ -122,6 +122,7 @@ pub struct ToolStart {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct TaskUpdate {
+    pub exit_code: Option<i32>,
     pub kind: protocol::TaskKind,
     pub process_id: Option<String>,
     pub native_task_id: String,
@@ -144,7 +145,13 @@ pub trait Provider: Send + Sync {
     fn open(&self, config: SessionConfig) -> BoxFuture<'static, anyhow::Result<Box<dyn Session>>>;
 }
 
+pub type StopTasks =
+    Box<dyn Fn(Vec<String>) -> BoxFuture<'static, anyhow::Result<()>> + Send + Sync>;
+
 pub trait Session: Send {
+    fn task_control(&self) -> StopTasks {
+        Box::new(|_| Box::pin(async { anyhow::bail!("background tasks unavailable") }))
+    }
     fn send(
         &mut self,
         prompt: Prompt,

@@ -18,6 +18,34 @@ pub(super) struct Control {
 impl Control {
     pub(super) async fn stop(self, ids: &[String]) -> anyhow::Result<()> {
         let client = self.client.upgrade().context("Background session closed")?;
+        for child in ids
+            .iter()
+            .filter(|id| !self.processes.iter().any(|(item, _)| item == *id))
+        {
+            let thread: Value = timeout(
+                EXIT_WAIT,
+                client.request(
+                    "thread/read",
+                    serde_json::json!({"threadId":child,"includeTurns":true}),
+                ),
+            )
+            .await??;
+            if let Some(turn) = thread["thread"]["turns"]
+                .as_array()
+                .and_then(|turns| turns.last())
+                && turn["status"] == "inProgress"
+                && let Some(id) = turn["id"].as_str()
+            {
+                timeout(
+                    EXIT_WAIT,
+                    client.request::<_, Value>(
+                        "turn/interrupt",
+                        params::turn_interrupt(child.to_owned(), id.to_owned()),
+                    ),
+                )
+                .await??;
+            }
+        }
         for (item, process_id) in self.processes {
             if ids.contains(&item) {
                 let params = Terminate {
@@ -59,6 +87,7 @@ async fn list(client: &CodexClient, thread: &str) -> anyhow::Result<Vec<Terminal
 
 fn update(item: Terminal) -> TaskUpdate {
     TaskUpdate {
+        exit_code: None,
         kind: TaskKind::Command,
         process_id: Some(item.process_id),
         native_task_id: item.item_id.clone(),
@@ -82,12 +111,32 @@ impl Run {
         let (Some(client), Some(thread)) = (&self.client, self.turn.thread_id()) else {
             return false;
         };
-        let Ok(Ok(items)) = timeout(EXIT_WAIT, list(client, thread)).await else {
-            return false;
+        let mut items = if self.saw_terminal {
+            timeout(EXIT_WAIT, list(client, thread))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
         };
-        if items.is_empty() {
-            return false;
+        {
+            let mut carry = self.carry.lock().expect("carry lock");
+            items.retain(|item| carry.watching.insert(item.item_id.clone()));
+            if items.is_empty() && !self.turn.has_children_running() {
+                return false;
+            }
+            carry.connection = Some(Connection {
+                client: client.clone(),
+                subscribers: self.subscribers.clone(),
+                notifications: subscribe(&self.subscribers),
+                server_requests: std::mem::replace(
+                    &mut self.server_requests,
+                    stream::empty().boxed(),
+                ),
+            });
         }
+        self.detached = true;
         self.handles.lock().expect("handles lock").terminals = Some(Control {
             client: Arc::downgrade(client),
             thread: thread.into(),
@@ -97,7 +146,12 @@ impl Run {
                 .collect(),
         });
         self.terminals = items.into_iter().map(update).collect();
-        self.pending.pop_back();
+        self.pending.pop_back_if(|event| {
+            matches!(
+                event,
+                ProviderEvent::Completed | ProviderEvent::WaitingOnTasks(true)
+            )
+        });
         self.pending.extend(
             self.terminals
                 .iter()
@@ -109,33 +163,89 @@ impl Run {
     }
 
     pub(super) async fn poll_terminals(&mut self) {
-        tokio::time::sleep(Duration::from_millis(500)).await;
         let (Some(client), Some(thread)) = (&self.client, self.turn.thread_id()) else {
+            self.done = true;
             return;
         };
-        let result = timeout(EXIT_WAIT, list(client, thread)).await;
-        self.terminals.retain_mut(|task| {
-            let live = match &result {
-                Ok(Ok(items)) => items
-                    .iter()
-                    .any(|item| task.process_id.as_ref() == Some(&item.process_id)),
-                _ => false,
-            };
-            if !live {
-                task.completed_at = Some(jiff::Timestamp::now());
-                task.status = if matches!(result, Ok(Ok(_))) {
-                    TaskStatus::Completed
-                } else {
-                    TaskStatus::Failed
-                };
-                self.pending
-                    .push_back(ProviderEvent::TaskUpdated(task.clone()));
+        tokio::select! {
+            frame=self.notifications.next()=>{
+                let Some(frame)=frame else {self.done=true;return;};
+                self.pending.extend(self.turn.background_children(&frame));
+                for task in &mut self.terminals {
+                    if command_frame(task,&frame){self.pending.push_back(ProviderEvent::TaskUpdated(task.clone()));}
+                }
             }
-            live
-        });
-        if self.terminals.is_empty() {
-            self.pending.push_back(ProviderEvent::Completed);
-            self.shut_down().await;
+            _=tokio::time::sleep(Duration::from_millis(500)), if !self.terminals.is_empty()=>{
+                let result=timeout(EXIT_WAIT,list(client,thread)).await;
+                for task in &mut self.terminals {
+                    let status=match &result {
+                        Ok(Ok(items)) if items.iter().any(|item|task.process_id.as_ref()==Some(&item.process_id))=>continue,
+                        Ok(Ok(_))=>TaskStatus::Completed,
+                        _=>TaskStatus::Failed,
+                    };
+                    task.status=status;
+                    task.completed_at=Some(jiff::Timestamp::now());
+                    self.pending.push_back(ProviderEvent::TaskUpdated(task.clone()));
+                }
+            }
         }
+        self.terminals.retain(|task| {
+            if task.status == TaskStatus::Running {
+                return true;
+            }
+            self.carry
+                .lock()
+                .expect("carry lock")
+                .watching
+                .remove(&task.native_task_id);
+            false
+        });
+        if self.terminals.is_empty() && !self.turn.has_children_running() {
+            self.pending.push_back(ProviderEvent::Completed);
+            self.done = true;
+        }
+    }
+}
+
+fn command_frame(task: &mut TaskUpdate, frame: &ServerNotification) -> bool {
+    use codex_app_server::{
+        generated::servernotification::ThreadItem,
+        view::{Event, event},
+    };
+    match event(frame) {
+        Event::Other(ServerNotification::Variant41 { params, .. })
+            if params.item_id == task.native_task_id =>
+        {
+            let mut output = task.summary.take().unwrap_or_default();
+            output.push_str(&params.delta);
+            task.summary = Some(cap_task_text(&output));
+            true
+        }
+        Event::ItemCompleted(p) => {
+            let ThreadItem::Variant6 {
+                id,
+                exit_code,
+                aggregated_output,
+                ..
+            } = &p.item
+            else {
+                return false;
+            };
+            if *id != task.native_task_id {
+                return false;
+            }
+            if let Some(output) = aggregated_output {
+                task.summary = Some(cap_task_text(output));
+            }
+            task.exit_code = *exit_code;
+            task.status = if exit_code.is_some_and(|c| c != 0) {
+                TaskStatus::Failed
+            } else {
+                TaskStatus::Completed
+            };
+            task.completed_at = Some(jiff::Timestamp::now());
+            true
+        }
+        _ => false,
     }
 }

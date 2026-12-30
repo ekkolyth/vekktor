@@ -172,6 +172,9 @@ pub struct TaskUsage {
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct TaskNotification {
+    #[serde(alias = "exitCode")]
+    pub exit_code: Option<i32>,
+    pub output: Option<String>,
     pub task_id: String,
     pub session_id: Option<String>,
     pub run_id: Option<String>,
@@ -194,6 +197,9 @@ pub struct TaskUpdated {
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct TaskPatch {
+    #[serde(alias = "exitCode")]
+    pub exit_code: Option<i32>,
+    pub output: Option<String>,
     pub is_backgrounded: Option<bool>,
     pub description: Option<String>,
     pub status: Option<String>,

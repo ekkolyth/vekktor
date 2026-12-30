@@ -301,13 +301,30 @@ impl Query {
     }
 
     pub async fn stop_task(&self, task_id: &str) -> Result<()> {
-        self.inner
-            .control_request(
-                "stop_task",
-                json!({"subtype":"stop_task","task_id":task_id}),
-            )
-            .await
-            .map(|_| ())
+        self.task_stopper()(task_id.to_owned()).await
+    }
+
+    pub fn task_stopper(
+        &self,
+    ) -> impl Fn(String) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>
+    + Send
+    + Sync
+    + use<> {
+        let inner = Arc::downgrade(&self.inner);
+        move |task_id| {
+            let inner = inner.clone();
+            Box::pin(async move {
+                inner
+                    .upgrade()
+                    .ok_or(Error::ProcessExited { code: None })?
+                    .control_request(
+                        "stop_task",
+                        json!({"subtype":"stop_task","task_id":task_id}),
+                    )
+                    .await
+                    .map(|_| ())
+            })
+        }
     }
 
     pub async fn interrupt(&self) -> Result<()> {

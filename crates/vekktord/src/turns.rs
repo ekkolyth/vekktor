@@ -333,6 +333,7 @@ async fn drive(
                     let ids=writer.running_background();
                     if !ids.is_empty(){
                         writer.flush().await?;
+                        let lease = lease.park();
                         laravel::task::spawn(async move {
                             if let Err(error)=background::listen(&ids,lease,events).await{
                                 tracing::warn!(%error,"background session ended unexpectedly");

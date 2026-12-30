@@ -280,6 +280,18 @@ impl Session for FakeSession {
         future::ready(Ok(events)).boxed()
     }
 
+    fn task_control(&self) -> crate::StopTasks {
+        let state = self.state.clone();
+        let interrupt = self.interrupt.clone();
+        Box::new(move |_| {
+            state.lock().expect("fake state lock").interrupts += 1;
+            if let Some(notify) = &interrupt {
+                notify.notify_one();
+            }
+            future::ready(Ok(())).boxed()
+        })
+    }
+
     fn interrupt(&mut self) -> BoxFuture<'_, anyhow::Result<()>> {
         self.state().interrupts += 1;
         if let Some(notify) = &self.interrupt {

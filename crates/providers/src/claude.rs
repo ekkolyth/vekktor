@@ -39,6 +39,7 @@ use tokio::{sync::Notify, time::timeout};
 
 pub mod normalize;
 mod prompt;
+mod routes;
 
 const MAX_FRAME_BYTES: usize = 2 * 1024 * 1024;
 const STDERR_LINES: usize = 20;
@@ -188,7 +189,8 @@ struct ClaudeSession {
     questions: Arc<Questions>,
     /// `None` when the CLI exited before it answered `initialize`
     query: Option<Query>,
-    messages: Arc<tokio::sync::Mutex<Messages>>,
+    routes: Arc<Mutex<routes::Routes>>,
+    first: Mutex<Option<Messages>>,
     shared: Arc<Shared>,
     stderr: StderrTail,
     temp_dirs: Arc<Mutex<Vec<PathBuf>>>,
@@ -335,6 +337,8 @@ impl ClaudeSession {
             Err(Error::ProcessExited { .. }) => (None, stream::empty().boxed()),
             Err(error) => return Err(error.into()),
         };
+        let routes = routes::Routes::start(messages);
+        let first = Some(routes.lock().expect("Claude routes").subscribe());
         Ok(Self {
             hook_turn,
             questions,
@@ -343,7 +347,8 @@ impl ClaudeSession {
                 turn: Mutex::new(None),
             }),
             query,
-            messages: Arc::new(tokio::sync::Mutex::new(messages)),
+            routes,
+            first: Mutex::new(first),
             stderr,
             temp_dirs,
             stall,
@@ -393,7 +398,12 @@ impl Session for ClaudeSession {
                 Ok(message) => message,
                 Err(failure) => return Ok(self.failed_stream(failure.to_owned())),
             };
-            let messages = Arc::clone(&self.messages).lock_owned().await;
+            let messages = self
+                .first
+                .get_mut()
+                .expect("first Claude stream")
+                .take()
+                .unwrap_or_else(|| self.routes.lock().expect("Claude routes").subscribe());
             if let Err(error) = query.send(message).await {
                 self.shared.reusable.store(false, Ordering::SeqCst);
                 let failure = match error {
@@ -414,6 +424,8 @@ impl Session for ClaudeSession {
             let turn = Turn {
                 checklist,
                 messages,
+                routes: self.routes.clone(),
+                detached: false,
                 normalizer: ClaudeNormalizer::new(),
                 pending: VecDeque::new(),
                 done: false,
@@ -437,6 +449,24 @@ impl Session for ClaudeSession {
             .boxed())
         }
         .boxed()
+    }
+
+    fn task_control(&self) -> crate::StopTasks {
+        let stop = Arc::new(self.query.as_ref().map(Query::task_stopper));
+        Box::new(move |ids| {
+            let stop = stop.clone();
+            async move {
+                let stop = stop
+                    .as_ref()
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("Claude session ended"))?;
+                for id in ids {
+                    stop(id).await?;
+                }
+                Ok(())
+            }
+            .boxed()
+        })
     }
 
     fn stop_background(&mut self, ids: Vec<String>) -> BoxFuture<'_, anyhow::Result<()>> {
@@ -529,7 +559,9 @@ impl Session for ClaudeSession {
 /// `interrupt()` stops the lineage.
 struct Turn {
     checklist: Option<TurnChecklist>,
-    messages: tokio::sync::OwnedMutexGuard<Messages>,
+    messages: Messages,
+    routes: Arc<Mutex<routes::Routes>>,
+    detached: bool,
     normalizer: ClaudeNormalizer,
     pending: VecDeque<ProviderEvent>,
     done: bool,
@@ -562,7 +594,9 @@ impl Turn {
             },
         };
         let now = jiff::Timestamp::now();
-        if let Some(plan) = self.questions.plan.lock().expect("plan lock").take() {
+        if !self.detached
+            && let Some(plan) = self.questions.plan.lock().expect("plan lock").take()
+        {
             self.pending.push_back(ProviderEvent::Plan(plan));
         }
         match step {
@@ -573,7 +607,7 @@ impl Turn {
                 self.finish(ProviderEvent::Interrupted, false);
             }
             // the CLI waits on the user's answer, so its silence is not a stall
-            Step::Silent if self.questions.open.load(Ordering::SeqCst) > 0 => {}
+            Step::Silent if self.detached || self.questions.open.load(Ordering::SeqCst) > 0 => {}
             Step::Silent => {
                 self.control.group.kill().ok();
                 self.finish(
@@ -627,6 +661,23 @@ impl Turn {
                     events.push(end);
                     self.close_turn(reusable);
                 }
+                if !self.detached
+                    && !ended
+                    && events.contains(&ProviderEvent::WaitingOnTasks(true))
+                    && self.normalizer.background_ids().next().is_some()
+                {
+                    self.routes
+                        .lock()
+                        .expect("Claude routes")
+                        .detach(self.normalizer.background_ids());
+                    self.close_turn(true);
+                    self.checklist = None;
+                    self.detached = true;
+                    self.done = false;
+                }
+                if self.detached && self.normalizer.background_ids().next().is_none() {
+                    self.done = true;
+                }
                 self.pending.extend(events);
             }
         }
@@ -641,6 +692,9 @@ impl Turn {
 
     fn close_turn(&mut self, reusable: bool) {
         self.done = true;
+        if self.detached {
+            return;
+        }
         if !reusable {
             self.shared.reusable.store(false, Ordering::SeqCst);
         }
@@ -655,7 +709,7 @@ impl Turn {
 impl Drop for Turn {
     // a stream dropped before its turn ended leaves the CLI mid-turn
     fn drop(&mut self) {
-        if !self.done {
+        if !self.done && !self.detached {
             self.shared.reusable.store(false, Ordering::SeqCst);
             *self.shared.turn.lock().expect("turn lock") = None;
             self.questions.clear_handler();
