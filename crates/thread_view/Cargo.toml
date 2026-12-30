@@ -12,6 +12,7 @@ path = "src/thread_view.rs"
 doctest = false
 
 [dependencies]
+vt100 = "0.16"
 composer.workspace = true
 settings_views.workspace = true
 gpui-kit = { workspace = true, features = [

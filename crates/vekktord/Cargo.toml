@@ -17,6 +17,7 @@ name = "vekktord"
 path = "src/main.rs"
 
 [dependencies]
+portable-pty = "0.9"
 tempfile.workspace = true
 anyhow.workspace = true
 axum.workspace = true

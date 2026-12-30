@@ -60,6 +60,7 @@ pub async fn update(thread_id: ThreadId, input: UpdateThread) -> laravel::Result
                 save(&thread).await?;
             }
             ThreadAction::Archive => {
+                crate::terminal::close(thread.id).await?;
                 crate::archive::prepare(&thread).await?;
                 crate::canvas::clear(&mut thread).await?;
                 update!(thread {

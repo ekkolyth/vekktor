@@ -37,6 +37,7 @@ pub mod routes;
 pub mod secrets;
 pub mod session_cleanup;
 pub mod sign_in;
+mod terminal;
 pub mod testing;
 pub mod thread_lifecycle;
 pub mod threads;

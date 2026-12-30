@@ -32,6 +32,7 @@ pub fn routes(route: &mut Router) {
         route.delete("/worktrees/{worktree}", worktrees::destroy);
         route.post("/worktrees/{worktree}/setup", worktrees::retry_setup);
         route.post("/threads", threads::store);
+        route.post("/threads/{thread}/terminal/{tab}", crate::terminal::handle);
         route.patch("/threads/{thread}", threads::update);
         route.delete("/threads/{thread}", threads::destroy);
         route.get("/threads/{thread}/messages", threads::messages_page);

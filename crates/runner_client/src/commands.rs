@@ -1143,3 +1143,21 @@ impl Command for FindFiles {
         format!("/threads/{}/files", self.thread_id.0)
     }
 }
+
+pub struct Terminal {
+    pub thread_id: ThreadId,
+    pub tab: u8,
+    pub action: protocol::TerminalAction,
+}
+impl Serialize for Terminal {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.action.serialize(serializer)
+    }
+}
+impl Command for Terminal {
+    type Response = protocol::TerminalOutput;
+    const METHOD: Method = Method::POST;
+    fn path(&self) -> String {
+        format!("/threads/{}/terminal/{}", self.thread_id.0, self.tab)
+    }
+}

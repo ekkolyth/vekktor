@@ -63,6 +63,11 @@ async fn every_client_command_reaches_its_own_daemon_route(app: Application) {
             String::new(),
             vec![],
         )),
+        route(Terminal {
+            thread_id,
+            tab: 0,
+            action: protocol::TerminalAction::Open,
+        }),
         route(StopCanvas::new(thread_id)),
         route(Interrupt::new(thread_id)),
         route(StopBackground::new(thread_id)),

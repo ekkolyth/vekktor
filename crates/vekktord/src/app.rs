@@ -37,6 +37,7 @@ pub fn configure() -> ApplicationBuilder {
 }
 
 async fn attachments_prune() -> laravel::Result<()> {
+    crate::terminal::sweep().await?;
     crate::canvas::expire(false).await?;
     crate::attachments::prune_expired().await.map(|_| ())
 }

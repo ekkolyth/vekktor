@@ -411,12 +411,18 @@ impl Render for Workspace {
             .capture_key_down(
                 cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
                     let key = &event.keystroke;
-                    if key.key == "f"
+                    if matches!(key.key.as_str(), "f" | "j")
                         && (key.modifiers.platform || key.modifiers.control)
                         && let Center::Thread(view) = &this.center
                         && let Ok(thread) = view.clone().downcast::<ThreadView>()
                     {
-                        thread.update(cx, |view, cx| view.open_find(window, cx));
+                        thread.update(cx, |view, cx| {
+                            if key.key == "j" {
+                                view.toggle_terminal(window, cx)
+                            } else {
+                                view.open_find(window, cx)
+                            }
+                        });
                         cx.stop_propagation();
                     }
                 }),

@@ -17,6 +17,7 @@ mod question_card;
 mod question_rows;
 mod secret_card;
 mod subagent_card;
+mod terminal;
 mod tool_step;
 mod usage_limit_card;
 
@@ -66,6 +67,7 @@ pub struct ThreadView {
     show_background: bool,
     background_tick: Option<gpui_kit::Task<()>>,
     first_failed: bool,
+    terminal: Option<terminal::Drawer>,
     find: Option<find::Find>,
     collapsed_plan: Option<protocol::TurnId>,
     runner: Entity<Runner>,
@@ -137,6 +139,7 @@ impl ThreadView {
             show_background: false,
             background_tick: None,
             first_failed: false,
+            terminal: None,
             find: None,
             collapsed_plan: None,
             runner,
@@ -754,6 +757,7 @@ impl Render for ThreadView {
             .child(column("queue-slot").pb_2().child(self.queue.clone()))
             .child(column("attention-slot").pb_2().child(attention))
             .children(setup_alert.map(|alert| column("setup-alert-slot").pb_2().child(alert)))
+            .children(self.drawer(cx))
             .children(waiting)
             .child(
                 column("composer-slot")
