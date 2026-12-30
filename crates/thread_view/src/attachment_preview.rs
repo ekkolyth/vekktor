@@ -98,9 +98,8 @@ impl ThreadView {
         window
             .spawn(cx, async move |cx| {
                 let written = match request.await {
-                    Ok(bytes) => {
-                        write_private_copy(&path, &bytes).map_err(|error| error.to_string())
-                    }
+                    Ok(bytes) => write_private_copy(&path, &bytes)
+                        .map_err(|_| "Couldn’t save this file.".to_owned()),
                     Err(error) => Err(error.user_message()),
                 };
                 cx.update(|window, cx| match written {
@@ -130,16 +129,20 @@ impl ThreadView {
                     Ok(Ok(Some(path))) => path,
                     // cancelled, or the picker went away with the window
                     Ok(Ok(None)) | Err(_) => return,
-                    Ok(Err(error)) => {
+                    Ok(Err(_error)) => {
                         cx.update(|window, cx| {
-                            window.push_notification(Notification::error(error.to_string()), cx)
+                            window.push_notification(
+                                Notification::error("Couldn’t save this file."),
+                                cx,
+                            )
                         })
                         .ok();
                         return;
                     }
                 };
                 let written = match request.await {
-                    Ok(bytes) => std::fs::write(&path, bytes).map_err(|error| error.to_string()),
+                    Ok(bytes) => std::fs::write(&path, bytes)
+                        .map_err(|_| "Couldn’t save this file.".to_owned()),
                     Err(error) => Err(error.user_message()),
                 };
                 if let Err(message) = written {

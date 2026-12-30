@@ -469,6 +469,17 @@ impl ProvidersSettings {
                 .into_any_element();
         }
 
+        let store = self.runner.read(cx).store();
+        let active = PROVIDER_NAMES
+            .iter()
+            .filter_map(|(provider, _)| store.read(cx).latest_provider_task(*provider))
+            .find(|t| t.status == ProviderTaskStatus::Waiting);
+        if active.is_some_and(|t| t.id != task_id) {
+            return h_flex()
+                .child(Label::new(working))
+                .child(cancel)
+                .into_any_element();
+        }
         let input = self.response_input(task, window, cx);
         let empty = input.read(cx).value().trim().is_empty();
         let responding = self.responding.contains(&task_id);
@@ -767,6 +778,42 @@ mod tests {
         };
         fixture.stream.unbounded_send(sse_change(&change)).unwrap();
         cx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    fn timeout_paints_the_last_update(cx: &mut TestAppContext) {
+        let fixture = open_with(cx, snapshot("0.100.0"));
+        assert!(shown(&fixture, cx).iter().any(|s| s == "Checking usage…"));
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(31));
+        cx.run_until_parked();
+        let labels = shown(&fixture, cx);
+        assert!(!labels.iter().any(|s| s == "Checking usage…"));
+        assert!(labels.iter().any(|s| s.starts_with("Updated ")));
+    }
+
+    #[gpui_kit::test]
+    fn only_one_sign_in_offers_submit(cx: &mut TestAppContext) {
+        let fixture = open_with(cx, snapshot("0.100.0"));
+        let a = task(
+            protocol::Provider::Claude,
+            ProviderTaskStatus::Waiting,
+            None,
+        );
+        let b = task(protocol::Provider::Codex, ProviderTaskStatus::Waiting, None);
+        push(&fixture, 43, &a, cx);
+        push(&fixture, 44, &b, cx);
+        cx.update_window(fixture.window, |_, w, _| {
+            let count = [a.id, b.id]
+                .iter()
+                .filter(|id| {
+                    w.try_find(SharedString::from(format!("provider-submit-{}", id.0)))
+                        .is_some()
+                })
+                .count();
+            assert_eq!(count, 1);
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]

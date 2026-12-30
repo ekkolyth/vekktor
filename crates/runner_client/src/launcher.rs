@@ -232,7 +232,7 @@ async fn open_tunnel(tools: &Tools, target: &str, remote_port: u16) -> Result<En
     let local_port = std::net::TcpListener::bind(("127.0.0.1", 0))?
         .local_addr()?
         .port();
-    let forward = format!("{local_port}:127.0.0.1:{remote_port}");
+    let forward = format!("127.0.0.1:{local_port}:127.0.0.1:{remote_port}");
     let mut child = command(&tools.ssh)
         .args([
             "-o",
@@ -243,6 +243,10 @@ async fn open_tunnel(tools: &Tools, target: &str, remote_port: u16) -> Result<En
             "RemoteCommand=none",
             "-o",
             "RequestTTY=no",
+            "-o",
+            "PermitLocalCommand=yes",
+            "-o",
+            "LocalCommand=echo vekktor-ready",
             "-o",
             "ExitOnForwardFailure=yes",
             "-o",
@@ -263,7 +267,7 @@ async fn open_tunnel(tools: &Tools, target: &str, remote_port: u16) -> Result<En
             target,
         ])
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()?;
@@ -272,7 +276,15 @@ async fn open_tunnel(tools: &Tools, target: &str, remote_port: u16) -> Result<En
     // the tunnel (a debug log level can fill it before the forward even listens)
     let stderr = smol::spawn(read_tail(stderr));
     let exited = {
-        let listening = wait_for_listener(local_port);
+        // OpenSSH runs LocalCommand only after the local forwarding sockets are bound.
+        let mut stdout = child.stdout.take().context("ssh stdout is not piped")?;
+        let listening = async {
+            let mut marker = [0; 13];
+            if stdout.read_exact(&mut marker).await.is_err() || &marker != b"vekktor-ready" {
+                std::future::pending::<()>().await;
+            }
+            wait_for_listener(local_port).await
+        };
         let exit = child.status();
         futures::pin_mut!(listening, exit);
         match futures::future::select(listening, exit).await {
@@ -455,7 +467,7 @@ mod tests {
             "ssh",
             &format!(
                 r#"echo "$*" >> {log}
-case "$*" in *" -N "*) exec sleep 30 ;; esac
+case "$*" in *" -N "*) echo vekktor-ready; exec sleep 30 ;; esac
 cat '{sample}'"#,
                 log = log.display(),
                 sample = cli_sample("cli-launch.json")
@@ -477,7 +489,7 @@ cat '{sample}'"#,
             .nth(1)
             .unwrap()
             .split(':')
-            .next()
+            .nth(1)
             .unwrap()
             .parse()
             .unwrap();
@@ -508,12 +520,39 @@ cat '{sample}'"#,
         );
         assert!(
             lines[1].ends_with(&format!(
-                "-n -N -L {}:127.0.0.1:{} -- lab",
+                "-n -N -L 127.0.0.1:{}:127.0.0.1:{} -- lab",
                 endpoint.port, remote.port
             )),
             "{}",
             lines[1]
         );
+    }
+
+    #[test]
+    fn a_foreign_listener_cannot_confirm_an_ssh_tunnel() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("ssh.log");
+        let ssh = script(
+            &dir,
+            "ssh",
+            &format!("echo \"$*\" >> {}\nsleep 0.5\nexit 255", log.display()),
+        );
+        let launching = std::thread::spawn(move || {
+            smol::block_on(open_tunnel(&tools(&ssh, "vktr"), "lab", 4000))
+        });
+        let lines = wait_for_lines(&log, 1);
+        let port: u16 = lines[0]
+            .split(" -L ")
+            .nth(1)
+            .unwrap()
+            .split(':')
+            .rev()
+            .nth(2)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let _foreign = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+        assert!(launching.join().unwrap().is_err());
     }
 
     #[test]
@@ -550,7 +589,7 @@ cat '{}'"#,
                 r#"echo "$*" >> {log}
 case "$*" in
   *" -N "*)
-    head -c 262144 /dev/zero | tr '\0' x >&2; touch {before}
+    head -c 262144 /dev/zero | tr '\0' x >&2; touch {before}; echo vekktor-ready
     while [ ! -e {after}.go ]; do sleep 0.05; done
     head -c 262144 /dev/zero | tr '\0' x >&2; touch {after}
     exec sleep 30 ;;
@@ -572,7 +611,7 @@ cat '{sample}'"#,
             .nth(1)
             .unwrap()
             .split(':')
-            .next()
+            .nth(1)
             .unwrap()
             .parse()
             .unwrap();

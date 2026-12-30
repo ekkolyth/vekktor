@@ -574,7 +574,7 @@ impl Composer {
                 input.set_value(skill_content(&draft.content, &skills), window, cx)
             });
         }
-        self.attachments.splice(0..0, draft.attachments);
+        self.restore_attachments(draft.attachments, window, cx);
         cx.notify();
     }
 
@@ -871,6 +871,10 @@ impl Render for Composer {
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 this.add_files(paths.paths().to_vec(), window, cx)
             }))
+            .when(
+                self.attachments.iter().any(|a| a.status.is_failed()),
+                |col| col.child(Label::new("Remove failed attachments before sending.")),
+            )
             .when(!self.attachments.is_empty(), |column| {
                 column.child(attachments::render(self, &entity))
             })

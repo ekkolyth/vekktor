@@ -63,8 +63,21 @@ pub(crate) fn from_now(then: Timestamp, now: Timestamp) -> String {
     let minutes = (seconds / 60.0).round();
     let hours = (seconds / 3600.0).round();
     let days = (seconds / 86400.0).round();
-    let months = (seconds / 86400.0 / 30.4).round();
-    let years = (seconds / 86400.0 / 30.4 / 12.0).round();
+    let start = jiff::tz::TimeZone::UTC.to_datetime(then.min(now));
+    let end = jiff::tz::TimeZone::UTC.to_datetime(then.max(now));
+    let span = start
+        .until(jiff::civil::DateTimeDifference::new(end).largest(jiff::Unit::Month))
+        .unwrap_or_default();
+    let full = span.get_months();
+    let anchor = start
+        .checked_add(jiff::Span::new().months(full))
+        .unwrap_or(start);
+    let days_in_month = anchor.date().days_in_month();
+    let fractional = f64::from(full)
+        + (f64::from(span.get_days()) + f64::from(span.get_hours()) / 24.)
+            / f64::from(days_in_month);
+    let months = fractional.round();
+    let years = (fractional / 12.).round();
     let counted = |count: f64, one: &str, many: &str| {
         if count <= 1.0 {
             one.to_string()
@@ -188,6 +201,17 @@ mod tests {
     }
 
     #[test]
+    fn calendar_months_use_the_length_of_the_current_month() {
+        assert_eq!(
+            from_now(
+                "2025-07-01T00:00:00Z".parse().unwrap(),
+                "2025-09-15T12:00:00Z".parse().unwrap()
+            ),
+            "2 months ago"
+        );
+    }
+
+    #[test]
     fn from_now_uses_dayjs_thresholds() {
         const M: i64 = 60;
         const H: i64 = 60 * M;
@@ -211,9 +235,10 @@ mod tests {
             (25 * D + 11 * H, "25 days ago"),
             (25 * D + 12 * H, "a month ago"),
             (45 * D, "a month ago"),
-            (45 * D + 12 * H, "a month ago"),
+            (45 * D + 12 * H, "2 months ago"),
             (46 * D, "2 months ago"),
-            (319 * D, "10 months ago"),
+            (318 * D, "10 months ago"),
+            (319 * D, "a year ago"),
             (320 * D, "a year ago"),
             (532 * D, "a year ago"),
             (548 * D, "2 years ago"),

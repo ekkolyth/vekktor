@@ -10,7 +10,7 @@ pub struct Find {
     _subscription: Subscription,
     hits: Vec<MessageId>,
     index: usize,
-    pending: Option<MessageId>,
+    pub(super) pending: Option<MessageId>,
     generation: u64,
 }
 impl ThreadView {

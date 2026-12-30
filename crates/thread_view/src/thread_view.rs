@@ -62,6 +62,7 @@ fn column(id: &'static str) -> impl gpui_kit::Styled + gpui_kit::ParentElement +
 }
 
 pub struct ThreadView {
+    first_failed: bool,
     find: Option<find::Find>,
     collapsed_plan: Option<protocol::TurnId>,
     runner: Entity<Runner>,
@@ -130,6 +131,7 @@ impl ThreadView {
         let checklist = cx.new(|cx| ChecklistPanel::new(runner.clone(), thread_id, cx));
         let queue = cx.new(|cx| QueuePanel::new(runner.clone(), thread_id, window, cx));
         let mut view = ThreadView {
+            first_failed: false,
             find: None,
             collapsed_plan: None,
             runner,
@@ -226,7 +228,7 @@ impl ThreadView {
         let store = self.store(cx);
         let connected = self.runner.read(cx).state() == ConnectionState::Connected;
         // A snapshot refetch drops loaded transcripts, so page one is fetched again here.
-        if connected && store.read(cx).transcript(self.thread_id).is_none() {
+        if connected && !self.first_failed && store.read(cx).transcript(self.thread_id).is_none() {
             self.load_older(window, cx);
         }
         self.sync_rows(cx);
@@ -506,16 +508,23 @@ impl ThreadView {
         let request = self
             .runner
             .update(cx, |runner, cx| runner.load_older(thread, cx));
-        window
-            .spawn(cx, async move |cx| {
-                if let Err(error) = request.await {
-                    cx.update(|window, cx| {
+        cx.spawn_in(window, async move |this, cx| {
+            if let Err(error) = request.await {
+                this.update_in(cx, |view, window, cx| {
+                    if view.store(cx).read(cx).transcript(thread).is_none() {
+                        view.first_failed = true;
+                        cx.notify();
+                    } else {
+                        if let Some(f) = &mut view.find {
+                            f.pending = None;
+                        }
                         window.push_notification(Notification::error(error.user_message()), cx)
-                    })
-                    .ok();
-                }
-            })
-            .detach();
+                    }
+                })
+                .ok();
+            }
+        })
+        .detach();
     }
 
     pub(crate) fn open_file(
@@ -594,7 +603,24 @@ impl Render for ThreadView {
                 .child(Label::new(text))
                 .into_any_element();
         };
-        let messages = if page_one_loading(store.transcript(self.thread_id)) {
+        let messages = if self.first_failed && store.transcript(self.thread_id).is_none() {
+            v_flex()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .child(Label::new("Couldn’t load this thread."))
+                .child(
+                    gpui_kit::component::button::Button::new("retry-page")
+                        .label("Retry")
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.first_failed = false;
+                            view.load_older(window, cx);
+                            cx.notify();
+                        })),
+                )
+                .into_any_element()
+        } else if page_one_loading(store.transcript(self.thread_id)) {
             v_flex()
                 .flex_1()
                 .min_h_0()
@@ -760,7 +786,7 @@ pub(crate) mod tests {
         let daemon = FakeDaemon::paired_with(thread_snapshot(thread, open_questions));
         daemon.respond(
             &format!("GET /api/threads/{}/messages", thread.0),
-            200,
+            if page.is_null() { 500 } else { 200 },
             page,
         );
         daemon.respond(
@@ -2029,6 +2055,24 @@ pub(crate) mod tests {
             .unwrap();
             cx.run_until_parked();
         }
+    }
+
+    #[gpui_kit::test]
+    fn retry_loads_a_failed_first_page(cx: &mut TestAppContext) {
+        let fixture = open_thread_with(cx, json!(null), |_| {});
+        assert!(painted_has(&fixture, "Couldn’t load this thread.", cx));
+        fixture.daemon.respond(
+            &format!("GET /api/threads/{}/messages", fixture.thread.0),
+            200,
+            sample_value("message-page.json"),
+        );
+        cx.update_window(fixture.window, |_, w, cx| w.click("retry-page", cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert!(!painted_has(&fixture, "Couldn’t load this thread.", cx));
+        fixture
+            .view
+            .read_with(cx, |v, _| assert!(!v.rows.is_empty()));
     }
 
     #[gpui_kit::test]
