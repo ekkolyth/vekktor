@@ -50,7 +50,21 @@ foreach ($file in 'bin/codex.exe', 'codex-resources/codex-command-runner.exe', '
 Copy-Item (Join-Path $PSScriptRoot '../crates/sandbox/LICENSE-APACHE-CODEX') (Join-Path $runtime 'LICENSE')
 Remove-Item $archive
 
+function Set-VekktorSignature([string] $Path) {
+    $signed = Set-AuthenticodeSignature -FilePath $Path -Certificate $certificate -HashAlgorithm SHA256 -TimestampServer 'http://timestamp.digicert.com'
+    if ($signed.Status -ne 'Valid') { throw "Signature verification failed for $Path" }
+}
+
+if ($env:WINDOWS_PFX) {
+    $bytes = [Convert]::FromBase64String($env:WINDOWS_PFX)
+    $certificate = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($bytes, $env:WINDOWS_PFX_PASSWORD)
+    foreach ($program in 'vekktor', 'vktr', 'vekktord') {
+        Set-VekktorSignature (Join-Path $release "$program.exe")
+    }
+}
+
 & $iscc /Q "/DVersion=$Version" "/DRelease=$release" "/DOutput=$output" (Join-Path $PSScriptRoot 'vekktor.iss')
 if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
 
+if ($env:WINDOWS_PFX) { Set-VekktorSignature $setup }
 $setup
