@@ -76,16 +76,16 @@ async fn run(
     cwd: &Path,
     args: &[&str],
     timeout_seconds: i64,
-    writable: Option<&[PathBuf]>,
+    policy: Option<sandbox::Policy>,
     index: Option<&Path>,
 ) -> Result<Finished, GitError> {
     let arguments: Vec<OsString> = SAFE_CONFIG.iter().chain(args).map(OsString::from).collect();
     let mut temp_dir = None;
-    let mut process = match writable {
+    let mut process = match policy {
         None => Process::new(std::iter::once(OsString::from("git")).chain(arguments)),
-        Some(writable) => {
+        Some(policy) => {
             let wrapped = sandbox::native()
-                .wrap(Path::new("git"), &arguments, cwd, &git_policy(writable))
+                .wrap(Path::new("git"), &arguments, cwd, &policy)
                 .map_err(|error| GitError {
                     message: error.to_string(),
                 })?;
@@ -166,7 +166,27 @@ pub async fn git_sandboxed(
     timeout_seconds: i64,
     writable: &[PathBuf],
 ) -> Result<String, GitError> {
-    succeeded(run(cwd, args, timeout_seconds, Some(writable), None).await?)
+    let mut policy = git_policy(writable);
+    if writable.is_empty() {
+        let checkout = resolved(cwd);
+        let home = runner_home();
+        // Managed checkouts live under the hidden runner home. Linux also gives Git a private /tmp.
+        let managed = checkout
+            .strip_prefix(home.join("worktrees"))
+            .is_ok_and(|relative| relative.components().count() == 2);
+        if managed {
+            let common = common_dir(cwd).await?;
+            if common.starts_with("/tmp")
+                && !common.starts_with(&home)
+                && !home.starts_with(&common)
+                && common.ends_with(".git")
+            {
+                policy.readable.push(common);
+            }
+            policy.readable.push(checkout);
+        }
+    }
+    succeeded(run(cwd, args, timeout_seconds, Some(policy), None).await?)
 }
 
 fn succeeded(finished: Finished) -> Result<String, GitError> {
@@ -217,7 +237,7 @@ pub async fn indexed(
             cwd,
             args,
             DEFAULT_TIMEOUT_SECONDS,
-            Some(&[cwd.to_owned(), common.to_owned()]),
+            Some(git_policy(&[cwd.to_owned(), common.to_owned()])),
             Some(index),
         )
         .await?,

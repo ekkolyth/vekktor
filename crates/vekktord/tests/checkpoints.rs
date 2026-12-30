@@ -141,3 +141,44 @@ async fn fork_stops_at_the_reply_and_retries_once(_app: Application) -> laravel:
     assert!(!rows.iter().any(|m| m.content == "later"));
     Ok(())
 }
+
+#[laravel::test(app = support::in_temp_home)]
+async fn diff_reads_a_managed_worktree_inside_the_runner_home(
+    _app: Application,
+) -> laravel::Result<()> {
+    use laravel::model::update;
+    let source = support::git_repository().await;
+    let temp = tempfile::tempdir().unwrap();
+    support::fixture_git(
+        temp.path(),
+        &["clone", source.to_str().unwrap(), "original"],
+    )
+    .await;
+    let repo = temp.path().join("original");
+    let seed = support::seed().await?;
+    let mut tree = seed.worktree;
+    let checkout = app::git::runner_home()
+        .join("worktrees")
+        .join(tree.project_id.to_string())
+        .join("demo");
+    std::fs::create_dir_all(checkout.parent().unwrap()).unwrap();
+    support::fixture_git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            checkout.to_str().unwrap(),
+            "HEAD",
+        ],
+    )
+    .await;
+    update!(tree {
+        path: Some(checkout.to_string_lossy().into_owned())
+    })
+    .await?;
+    std::fs::write(checkout.join("README.md"), "changed\n").unwrap();
+    let diff = app::checkpoints::diff(seed.thread.id, "working", "").await?;
+    assert!(diff.patch.contains("+changed"));
+    Ok(())
+}
