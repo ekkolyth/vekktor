@@ -562,3 +562,22 @@ async fn recovering_a_running_turn_at_start_keeps_legacy_values_redacted(
     assert!(is_empty_or_missing(&app::secrets::folder(&home, thread.id)));
     Ok(())
 }
+
+#[laravel::test(app = support::in_temp_home)]
+async fn short_secrets_do_not_become_redaction_patterns(app: Application) -> laravel::Result<()> {
+    let _queue = queue::fake();
+    let token = support::token().await;
+    let (_, secret) = pending_secret(&app, &token).await?;
+    for short in ["1", "us", "✓✓✓", "    "] {
+        app.post(&format!("/api/secrets/{}/answer", secret.id))
+            .client(&token)
+            .json(&AnswerSecret {
+                command_id: support::command_id(),
+                values: [("FLY_TOKEN".to_owned(), short.to_owned())].into(),
+            })
+            .await
+            .assert_unprocessable();
+    }
+    answer(&app, &token, &secret).await;
+    Ok(())
+}

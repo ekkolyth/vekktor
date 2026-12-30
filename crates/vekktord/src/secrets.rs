@@ -671,6 +671,9 @@ pub async fn answer(secret_id: SecretId, input: AnswerSecret) -> laravel::Result
         if !matches_fields || values.values().any(String::is_empty) {
             return Err(ApiError::Invalid(FILL_EVERY_FIELD.to_owned()).into());
         }
+        if values.values().any(|value|value.trim().chars().count()<4){
+            return Err(ApiError::Invalid("Use at least four characters for each secret.".into()).into());
+        }
         if values.values().any(|value| value.len() > MAX_VALUE_BYTES) {
             return Err(ApiError::Invalid(TOO_LARGE.to_owned()).into());
         }
