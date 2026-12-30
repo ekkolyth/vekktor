@@ -632,7 +632,27 @@ impl Turn {
                 let failure = stderr_tail_or(&self.stderr, AGENT_EXITED);
                 self.finish(ProviderEvent::Failed(failure), false);
             }
-            Step::Frame(Some(Ok(message))) => {
+            Step::Frame(Some(Ok(mut message))) => {
+                // Claude can report the exit code in a notification just after the terminal patch.
+                if self.detached
+                    && let Message::System(SystemMessage::TaskUpdated(patch)) = &message
+                    && matches!(patch.patch.status.as_deref(), Some("completed" | "failed"))
+                    && let Ok(Some(next)) =
+                        timeout(Duration::from_millis(200), self.messages.next()).await
+                {
+                    match next {
+                        Ok(Message::System(SystemMessage::TaskNotification(note)))
+                            if note.task_id == patch.task_id =>
+                        {
+                            message = Message::System(SystemMessage::TaskNotification(note));
+                        }
+                        frame => {
+                            let rest =
+                                std::mem::replace(&mut self.messages, stream::empty().boxed());
+                            self.messages = stream::iter([frame]).chain(rest).boxed();
+                        }
+                    }
+                }
                 if let Message::System(SystemMessage::Init(init)) = &message {
                     *self
                         .questions

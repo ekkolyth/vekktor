@@ -249,3 +249,43 @@ fn command_frame(task: &mut TaskUpdate, frame: &ServerNotification) -> bool {
         _ => false,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use codex_app_server::{
+        generated::servernotification::ThreadItem,
+        view::{Event, event},
+    };
+
+    #[test]
+    fn command_completion_settles_the_recorded_process() {
+        let frames = include_str!("../../../codex_app_server/testdata/contracts/turn.jsonl");
+        let mut task = None;
+        for frame in frames
+            .lines()
+            .filter_map(|line| serde_json::from_str::<ServerNotification>(line).ok())
+        {
+            if let Event::ItemStarted(p) = event(&frame)
+                && let ThreadItem::Variant6 {
+                    id,
+                    command,
+                    process_id: Some(process),
+                    ..
+                } = &p.item
+            {
+                task=Some(update(serde_json::from_value(serde_json::json!({"itemId":id,"command":command,"processId":process,"cwd":"/tmp"})).unwrap()));
+            }
+            if let Some(t) = task.as_mut()
+                && command_frame(t, &frame)
+                && t.status == TaskStatus::Completed
+            {
+                assert_eq!(t.exit_code, Some(0));
+                assert!(t.summary.as_deref().is_some_and(|text| text.contains("hi")));
+                assert!(t.completed_at.is_some());
+                return;
+            }
+        }
+        panic!("missing command completion");
+    }
+}

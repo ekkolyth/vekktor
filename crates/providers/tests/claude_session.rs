@@ -769,3 +769,52 @@ async fn a_policy_refusal_retries_supervised_before_sending_the_prompt() {
             .contains("--permission-mode=default")
     );
 }
+
+#[tokio::test]
+async fn background_frames_remain_on_the_original_stream_during_a_second_prompt() {
+    use protocol::{TaskKind, TaskStatus};
+    for (fixture, kind) in [
+        ("task_after_root", TaskKind::Command),
+        ("subagent_after_root", TaskKind::Subagent),
+        ("monitor_wake", TaskKind::Monitor),
+    ] {
+        let report = tempfile::NamedTempFile::new().unwrap();
+        let mut session = provider(Duration::from_secs(3))
+            .open(config(files(
+                &format!("{DIR}/background-{fixture}.jsonl"),
+                &format!("{DIR}/interrupt.jsonl"),
+                report.path(),
+                &["--next-turn", &format!("{DIR}/turn.jsonl")],
+            )))
+            .await
+            .unwrap();
+        let mut first = session.send(prompt("start")).await.unwrap();
+        let mut started = false;
+        while let Some(event) = first.next().await {
+            if let ProviderEvent::TaskUpdated(task) = &event
+                && task.kind == kind
+                && task.background
+                && task.status == TaskStatus::Running
+            {
+                started = true;
+            }
+            if event == ProviderEvent::WaitingOnTasks(true) {
+                break;
+            }
+        }
+        assert!(started, "{fixture}");
+        assert!(session.is_reusable());
+        let second = session
+            .send(prompt("continue"))
+            .await
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await;
+        assert_eq!(second.last(), Some(&ProviderEvent::Completed), "{fixture}");
+        let remaining = tokio::time::timeout(Duration::from_secs(2), first.collect::<Vec<_>>())
+            .await
+            .unwrap();
+        assert!(remaining.iter().any(|e| matches!(e,ProviderEvent::TaskUpdated(t) if t.status==TaskStatus::Completed && t.kind==kind && (kind!=TaskKind::Command || t.exit_code==Some(0)))),"{fixture}: {remaining:?}");
+        session.close().await;
+    }
+}

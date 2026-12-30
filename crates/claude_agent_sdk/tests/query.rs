@@ -397,3 +397,22 @@ async fn variables_the_wrap_removes_do_not_reach_the_cli() {
         serde_json::Value::Null
     );
 }
+
+#[tokio::test]
+async fn stop_task_names_only_the_requested_background_job() {
+    let report = tempfile::NamedTempFile::new().unwrap();
+    let query = Query::start(options(
+        "contracts/turn.jsonl",
+        "contracts/interrupt.jsonl",
+        report.path(),
+        &[],
+    ))
+    .await
+    .unwrap();
+    query.stop_task("watch-1").await.unwrap();
+    assert_eq!(
+        reports(report.path()).last().unwrap()["request"],
+        serde_json::json!({"subtype":"stop_task","task_id":"watch-1"})
+    );
+    query.close().await;
+}

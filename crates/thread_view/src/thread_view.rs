@@ -1848,6 +1848,49 @@ pub(crate) mod tests {
     }
 
     #[gpui_kit::test]
+    fn background_details_and_stop_remain_available_beside_the_composer(cx: &mut TestAppContext) {
+        let fixture = open_thread_with(cx, sample_value("message-page.json"), |daemon| {
+            let thread = sample::<protocol::MessagePage>("message-page.json").messages[0].thread_id;
+            daemon.respond(
+                &format!("POST /api/threads/{}/background/stop", thread.0),
+                204,
+                serde_json::Value::Null,
+            );
+        });
+        let mut task: protocol::Task = row("change-task.json");
+        task.thread_id = fixture.thread;
+        task.background = true;
+        task.started_at = protocol::Timestamp::now();
+        task.status = protocol::TaskStatus::Running;
+        task.description = "watch the log".into();
+        task.summary = Some("ready for changes".into());
+        push(&fixture, 90_501, protocol::Entity::Task(task.clone()), cx);
+        assert!(painted_has(&fixture, "Waiting · 0m", cx));
+        assert!(
+            fixture
+                .view
+                .read_with(cx, |view, _| view.composer.is_some())
+        );
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.click("background-details", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(painted_has(&fixture, "watch the log", cx));
+        assert!(painted_has(&fixture, "ready for changes", cx));
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.click("stop-background", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(fixture.daemon.requests().iter().filter(|r| r.0 == format!("POST /api/threads/{}/background/stop", fixture.thread.0)).count(), 1);
+        task.status = protocol::TaskStatus::Stopped;
+        push(&fixture, 90_502, protocol::Entity::Task(task), cx);
+        assert!(!painted_has(&fixture, "Waiting · 0m", cx));
+        assert!(!painted_has(&fixture, "ready for changes", cx));
+    }
+
+    #[gpui_kit::test]
     fn the_composer_sends_stops_and_shows_the_queue(cx: &mut TestAppContext) {
         let fixture = open_thread_with(cx, sample_value("message-page.json"), |daemon| {
             let thread = sample::<protocol::MessagePage>("message-page.json").messages[0].thread_id;

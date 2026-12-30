@@ -31,8 +31,8 @@ async fn settle(id: Ulid, status: TaskStatus, event: Option<&TaskUpdate>) -> lar
         })
         .await?;
         changes::record(Entity::Task((&task).into())).await?;
-        if event.is_some()
-            && matches!(status, TaskStatus::Completed | TaskStatus::Failed)
+        if (status == TaskStatus::Stopped
+            || (event.is_some() && matches!(status, TaskStatus::Completed | TaskStatus::Failed)))
             && let Some(mut thread) = Thread::find(task.thread_id).await?
             && thread.archived_at.is_none()
             && thread.deleted_at.is_none()
@@ -47,8 +47,32 @@ async fn settle(id: Ulid, status: TaskStatus, event: Option<&TaskUpdate>) -> lar
             } else {
                 "failed"
             };
+            if status == TaskStatus::Stopped {
+                let content = format!(
+                    "{}Stopped · {}",
+                    protocol::BACKGROUND_NOTICE,
+                    task.description
+                );
+                let notice = create!(Message {
+                    thread_id: task.thread_id,
+                    role: Role::User,
+                    content,
+                    streaming: false,
+                    events_truncated: false,
+                    hidden: true,
+                    created_at: stored_precision(laravel::now().timestamp()),
+                })
+                .await?;
+                changes::record(Entity::Message((&notice).into())).await?;
+                return Ok(());
+            }
+            let exit = event
+                .and_then(|u| u.exit_code)
+                .filter(|_| task.kind.0 == protocol::TaskKind::Command)
+                .map(|code| format!(" (exit {code})"))
+                .unwrap_or_default();
             let text = format!(
-                "{}{kind} {outcome} · {}",
+                "{}{kind} {outcome}{exit} · {}",
                 protocol::BACKGROUND_NOTICE,
                 task.description
             );

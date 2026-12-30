@@ -622,6 +622,7 @@ async fn stop_uses_the_background_terminal_process_id() {
     let folder = temp.path();
     let fixtures = Path::new(DIR);
     std::fs::copy(fixtures.join("turn.jsonl"), folder.join("turn.jsonl")).unwrap();
+    std::fs::copy(fixtures.join("resume.jsonl"), folder.join("resume.jsonl")).unwrap();
     let mut replies: Value =
         serde_json::from_slice(&std::fs::read(fixtures.join("responses.json")).unwrap()).unwrap();
     replies["thread/backgroundTerminals/list"] =
@@ -651,10 +652,27 @@ async fn stop_uses_the_background_terminal_process_id() {
         }
     }
     assert!(found);
-    session
-        .stop_background(vec!["job".to_string()])
+    let stop = session.task_control();
+    let second = session
+        .send(prompt("next"))
         .await
-        .unwrap();
+        .unwrap()
+        .collect::<Vec<_>>()
+        .await;
+    assert_eq!(second.last(), Some(&ProviderEvent::Completed));
+    assert!(
+        !second
+            .iter()
+            .any(|e| matches!(e,ProviderEvent::TaskUpdated(t) if t.native_task_id=="job"))
+    );
+    stop(vec!["job".to_string()]).await.unwrap();
+    assert_eq!(
+        requests(&report)
+            .iter()
+            .filter(|r| r["method"] == "initialize")
+            .count(),
+        1
+    );
     let log = requests(&report);
     assert!(
         log.iter()

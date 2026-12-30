@@ -23,6 +23,7 @@ type RunMap = HashMap<String, Option<String>>;
 struct ToolRecord {
     tool_id: String,
     name: String,
+    background: bool,
     preview: Option<String>,
     output: Option<String>,
     complete: bool,
@@ -469,6 +470,10 @@ impl ClaudeNormalizer {
                 self.tool_tasks.insert(tool_id, id);
             }
             if previous.status == TaskStatus::Running {
+                if previous.tool_id.is_some() && task.kind != protocol::TaskKind::Subagent {
+                    previous.kind = task.kind;
+                    previous.description = task.description;
+                }
                 previous.background |= task.background;
                 if previous.parent_task_id.is_none() {
                     previous.parent_task_id = task.parent_task_id;
@@ -604,6 +609,7 @@ impl ClaudeNormalizer {
                     self.events.push(ToolRecord {
                         tool_id: id.clone(),
                         name: self.child_text(name),
+                        background: input["run_in_background"] == true || name == "Monitor",
                         preview: preview.map(|preview| self.child_text(preview)),
                         output: None,
                         complete: false,
@@ -786,15 +792,25 @@ impl ClaudeNormalizer {
     }
 
     fn apply_task_started(&mut self, frame: &TaskStarted, now: Timestamp) {
-        let kind = task_kind(frame.task_type.as_deref());
+        let tool = self
+            .events
+            .iter()
+            .find(|t| Some(&t.tool_id) == frame.tool_use_id.as_ref());
+        let background = frame.is_backgrounded.unwrap_or_else(|| {
+            self.background.contains_key(&frame.task_id) || tool.is_some_and(|t| t.background)
+        });
+        let kind = if tool.is_some_and(|t| t.name == "Monitor") {
+            Some(protocol::TaskKind::Monitor)
+        } else {
+            task_kind(frame.task_type.as_deref())
+        };
         if frame.ambient == Some(true)
             || frame.skip_transcript == Some(true)
             || (kind.is_none() && frame.subagent_type.is_none())
             || (matches!(
                 kind,
                 Some(protocol::TaskKind::Command | protocol::TaskKind::Monitor)
-            ) && frame.is_backgrounded != Some(true)
-                && !self.background.contains_key(&frame.task_id))
+            ) && !background)
         {
             return;
         }
@@ -805,9 +821,14 @@ impl ClaudeNormalizer {
         record.tool_id = frame.tool_use_id.clone();
         record.subagent_type = frame.subagent_type.as_deref().map(cap_task_text);
         record.parent_task_id = frame.parent_task_id.clone();
-        record.background = frame
-            .is_backgrounded
-            .unwrap_or_else(|| self.background.contains_key(id));
+        record.background = background;
+        if matches!(
+            kind,
+            Some(protocol::TaskKind::Monitor | protocol::TaskKind::Command)
+        ) && let Some(command) = tool.and_then(|t| t.preview.as_ref())
+        {
+            record.description = cap_task_text(command);
+        }
         self.register(record, frame.run_id.as_deref());
         let current = self.runs.get(id).map(String::as_str);
         if frame.is_backgrounded == Some(false)
@@ -850,7 +871,19 @@ impl ClaudeNormalizer {
         let at = frame_time(frame.timestamp.as_deref(), now);
         let task = &mut self.tasks[index];
         task.status = status;
-        task.exit_code = frame.exit_code.or(task.exit_code);
+        task.exit_code = frame
+            .exit_code
+            .or_else(|| {
+                frame
+                    .summary
+                    .as_ref()?
+                    .rsplit_once("(exit code ")?
+                    .1
+                    .strip_suffix(')')?
+                    .parse()
+                    .ok()
+            })
+            .or(task.exit_code);
         if let Some(output) = &frame.output {
             task.summary = Some(cap_task_text(output));
         }
