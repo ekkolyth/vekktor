@@ -17,12 +17,21 @@ pub fn client_file_path() -> PathBuf {
     protocol::home::resolve(None, std::env::var_os("VKTR_HOME")).join("client.json")
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+pub struct TerminalPreferences {
+    pub height: u16,
+    pub font: u16,
+    pub copy_on_select: bool,
+}
+
 /// The persisted part of the list. `last_sequence` is not here: the app refetches the
 /// snapshot at start.
 #[derive(Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct ClientFile {
     pub alerts: Option<protocol::Alerts>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terminal: Option<TerminalPreferences>,
     drafts: BTreeMap<String, protocol::SavedDraft>,
     history: BTreeMap<Ulid, Vec<String>>,
     pub runners: Vec<RunnerConfig>,
@@ -76,6 +85,21 @@ impl RunnerList {
     pub fn available(cx: &App) -> Option<Entity<Self>> {
         cx.try_global::<GlobalRunnerList>().map(|g| g.0.clone())
     }
+    pub fn terminal_preferences(&self) -> Option<TerminalPreferences> {
+        self.file.terminal
+    }
+
+    pub fn save_terminal_preferences(
+        &mut self,
+        prefs: TerminalPreferences,
+        cx: &mut Context<Self>,
+    ) {
+        if self.file.terminal != Some(prefs) {
+            self.file.terminal = Some(prefs);
+            self.save(cx);
+        }
+    }
+
     pub fn alerts(&self) -> protocol::Alerts {
         self.file.alerts.clone().unwrap_or(protocol::Alerts {
             mode: protocol::Notify::Off,
@@ -401,6 +425,30 @@ mod tests {
             assert_eq!(list.active().unwrap().read(cx).config().id, id);
             assert!(list.file.open_sections.is_empty());
             assert!(list.file.closed_checklists.is_empty());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn terminal_preferences_survive_a_reload(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("client.json");
+        let factory: ConnectorFactory = Arc::new(|_| FakeConnector::never());
+        let prefs = TerminalPreferences {
+            height: 320,
+            font: 15,
+            copy_on_select: true,
+        };
+        cx.update(|cx| {
+            RunnerList::init(path.clone(), factory.clone(), cx);
+            RunnerList::global(cx).update(cx, |list, cx| list.save_terminal_preferences(prefs, cx));
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            RunnerList::init(path, factory, cx);
+            assert_eq!(
+                RunnerList::global(cx).read(cx).terminal_preferences(),
+                Some(prefs)
+            );
         });
     }
 

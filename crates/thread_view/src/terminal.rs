@@ -9,7 +9,10 @@ use gpui_kit::{
     },
 };
 use protocol::TerminalAction as Action;
-use runner_client::commands::Terminal;
+use runner_client::{
+    commands::Terminal,
+    runner_list::{RunnerList, TerminalPreferences},
+};
 
 const HISTORY: usize = 5000;
 
@@ -120,6 +123,17 @@ pub(super) struct Drawer {
 }
 
 impl Drawer {
+    fn save_preferences(&self, cx: &mut App) {
+        if let Some(list) = RunnerList::available(cx) {
+            let prefs = TerminalPreferences {
+                height: self.height,
+                font: self.font,
+                copy_on_select: self.copy_on_select,
+            };
+            list.update(cx, |list, cx| list.save_terminal_preferences(prefs, cx));
+        }
+    }
+
     fn resize(&mut self) {
         let count = self.panes.len().max(1) as u16;
         let rows =
@@ -199,6 +213,13 @@ impl ThreadView {
             group.ids.iter().map(|id| self.pane(*id, cx)).collect()
         };
         let (height, font) = self.terminal_layout.size.unwrap_or((248, 12));
+        let prefs = RunnerList::available(cx)
+            .and_then(|list| list.read(cx).terminal_preferences())
+            .unwrap_or(TerminalPreferences {
+                height,
+                font,
+                copy_on_select: self.terminal_layout.copy_on_select,
+            });
         let mut drawer = Drawer {
             tab,
             focus,
@@ -206,11 +227,11 @@ impl ThreadView {
             panes,
             active: group.active,
             vertical: group.vertical,
-            height,
-            font,
+            height: prefs.height.clamp(144, 576),
+            font: prefs.font.clamp(10, 22),
             paste: None,
             options: false,
-            copy_on_select: self.terminal_layout.copy_on_select,
+            copy_on_select: prefs.copy_on_select,
         };
         drawer.resize();
         self.terminal = Some(drawer);
@@ -447,6 +468,7 @@ impl ThreadView {
                     d.font = d.font.saturating_add_signed(font_delta).clamp(10, 22);
                     d.height = d.height.saturating_add_signed(height_delta).clamp(144, 576);
                     d.resize();
+                    d.save_preferences(cx);
                     cx.notify();
                 })));
             }
@@ -459,6 +481,7 @@ impl ThreadView {
                 .on_click(cx.listener(|v, _, _, cx| {
                     if let Some(d) = &mut v.terminal {
                         d.copy_on_select = !d.copy_on_select;
+                        d.save_preferences(cx);
                         cx.notify();
                     }
                 })),
