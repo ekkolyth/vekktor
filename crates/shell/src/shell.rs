@@ -1,3 +1,4 @@
+mod badge;
 mod connection_banner;
 mod runner_switcher;
 mod runners_dialog;

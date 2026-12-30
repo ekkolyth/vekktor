@@ -9067,7 +9067,10 @@ version = "0.1.2"
 dependencies = [
  "gpui-kit",
  "notify-rust",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
  "protocol",
+ "raw-window-handle",
  "runner_client",
  "serde",
  "settings_views",
@@ -9076,6 +9079,8 @@ dependencies = [
  "thread_view",
  "tracing",
  "ulid",
+ "windows 0.61.3",
+ "zbus 5.19.0",
 ]
 
 [[package]]

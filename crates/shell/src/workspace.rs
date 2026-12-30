@@ -34,6 +34,7 @@ pub enum Center {
 }
 
 pub struct Workspace {
+    badge: usize,
     notices: Option<std::collections::HashSet<(Ulid, &'static str)>>,
     search: Entity<InputState>,
     runners: Entity<RunnerList>,
@@ -70,6 +71,7 @@ impl Workspace {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
         let mut workspace = Workspace {
+            badge: 0,
             notices: None,
             search,
             runners,
@@ -160,6 +162,7 @@ impl Workspace {
         let store = store.read(cx);
         if *store.connection() != ConnectionState::Connected {
             self.notices = None;
+            self.update_badge(window, 0);
             return;
         }
         let prefs = self.runners.read(cx).alerts();
@@ -220,7 +223,16 @@ impl Workspace {
             }
         }
         self.notices = Some(seen);
-        if count > 0 && prefs.mode != Notify::Off {
+        self.update_badge(window, if prefs.mode == Notify::Off { 0 } else { count });
+    }
+
+    fn update_badge(&mut self, window: &mut Window, count: usize) {
+        if count == self.badge {
+            return;
+        }
+        self.badge = count;
+        crate::badge::set(window, count);
+        if count > 0 {
             window.set_window_title(&format!("({count}) Vekktor"));
         } else {
             window.set_window_title("Vekktor");
@@ -307,6 +319,8 @@ impl Render for Workspace {
         let active = self.runners.read(cx).active();
         if let Some(runner) = &active {
             self.notify_changes(runner, window, cx);
+        } else {
+            self.update_badge(window, 0);
         }
         let has_runners = !self.runners.read(cx).runners().is_empty();
         let banner = active
