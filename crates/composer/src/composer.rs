@@ -631,6 +631,22 @@ impl Composer {
         self.thread_id
     }
 
+    pub fn append_terminal_selection(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self.input.read(cx).value();
+        let separator = if current.is_empty() { "" } else { "\n" };
+        self.input.update(cx, |input, cx| {
+            input.set_value(format!("{current}{separator}{text}"), window, cx);
+            input.focus_handle(cx).focus(window, cx);
+        });
+        self.persist(None, cx);
+        cx.notify();
+    }
+
     pub fn can_restore_prompt(&self, cx: &gpui_kit::App) -> bool {
         self.input.read(cx).value().is_empty() && self.attachments.is_empty()
     }
@@ -1261,6 +1277,21 @@ pub(crate) mod tests {
             fixture.composer.read_with(cx, |c, _| c.attachment_count()),
             1
         );
+    }
+
+    #[gpui_kit::test]
+    fn terminal_selection_appends_without_submitting_the_draft(cx: &mut TestAppContext) {
+        let fixture = open_composer(cx, Some(protocol::Provider::Claude));
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.click(fixture.input.clone(), cx);
+            window.input("Explain", cx);
+            fixture.composer.update(cx, |c, cx| {
+                c.append_terminal_selection("line 1\nline 2", window, cx)
+            });
+        })
+        .unwrap();
+        assert_eq!(input_value(&fixture, cx), "Explain\nline 1\nline 2");
+        assert!(fixture.events.borrow().is_empty());
     }
 
     #[gpui_kit::test]
