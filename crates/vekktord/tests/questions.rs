@@ -1047,11 +1047,10 @@ async fn an_ask_after_the_interrupt_opens_a_row_and_expires_at_once(
     with_fake(&app, &fake);
     let (thread, turn) = pending_chat("go").await?;
     let turn_id = turn.id;
+    let provider = fake.clone();
     let side = laravel::task::spawn(async move {
-        until(
-            || async move { Ok(Turn::find(turn_id).await?.unwrap().status == TurnStatus::Running) },
-        )
-        .await?;
+        // a stop before the prompt is sent ends the turn without asking the provider
+        until(|| async { Ok(!provider.sends().is_empty()) }).await?;
         let mut turn = Turn::find(turn_id).await?.unwrap();
         laravel::model::update!(turn {
             interrupt_requested: true
