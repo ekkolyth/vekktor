@@ -51,6 +51,13 @@ pub trait Sandbox: Send + Sync {
     ) -> anyhow::Result<WrappedCommand>;
 }
 
+#[cfg(any(windows, test))]
+pub mod windows;
+#[cfg(windows)]
+pub fn native() -> Box<dyn Sandbox> {
+    Box::new(windows::Windows)
+}
+
 #[cfg(target_os = "linux")]
 pub fn native() -> Box<dyn Sandbox> {
     Box::new(bwrap::Bwrap {
@@ -66,10 +73,10 @@ pub fn native() -> Box<dyn Sandbox> {
     })
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 struct Unsupported;
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 impl Sandbox for Unsupported {
     fn wrap(
         &self,
@@ -82,7 +89,7 @@ impl Sandbox for Unsupported {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 pub fn native() -> Box<dyn Sandbox> {
     Box::new(Unsupported)
 }

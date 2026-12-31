@@ -5,7 +5,8 @@ pub mod cli;
 mod entities;
 pub mod home;
 mod ids;
-pub mod process;
+mod mcp;
+pub use mcp::*;
 mod requests;
 pub mod skill_mention;
 mod stream;
@@ -16,9 +17,11 @@ pub use ids::*;
 pub use requests::*;
 pub use stream::*;
 
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 4;
 /// Every client request carries this header with `PROTOCOL_VERSION`; the daemon answers a
 /// different version with `409 version_mismatch` and its own version in the same header.
 pub const PROTOCOL_HEADER: &str = "x-vekktor-protocol";
 
 pub type Timestamp = jiff::Timestamp;
+
+pub const BACKGROUND_NOTICE: &str = "[background] ";

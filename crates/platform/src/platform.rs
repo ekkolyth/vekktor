@@ -6,6 +6,10 @@
 //! is the leader's pid. Windows has no equivalent a pid can name after the fact, so a group there
 //! is the leader plus its descendants, found by walking parent pids at kill time.
 
+pub mod lines;
+mod process;
+pub use process::{ProcessGroup, ProcessIdentity};
+
 use std::fs::OpenOptions;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -142,6 +146,60 @@ pub fn find_in_path(name: &str) -> Option<PathBuf> {
     })
 }
 
+#[cfg(target_os = "linux")]
+fn provider_socket_rules() -> io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    // ABI 6 landlock_ruleset_attr: handled_access_fs, handled_access_net, scoped.
+    const SCOPE_ABSTRACT_UNIX_SOCKET: u64 = 1;
+    let attr = [0u64, 0, SCOPE_ABSTRACT_UNIX_SOCKET];
+    // SAFETY: attr has the kernel's three consecutive u64 fields and lives through the call.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_landlock_create_ruleset,
+            attr.as_ptr(),
+            std::mem::size_of_val(&attr),
+            0u32,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::other(format!(
+            "Linux provider isolation requires Landlock ABI 6: {}",
+            io::Error::last_os_error()
+        )));
+    }
+    // SAFETY: the syscall returned a fresh ruleset descriptor owned by this command.
+    let rules = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+    Ok(rules)
+}
+
+#[cfg(target_os = "linux")]
+pub fn check_provider_isolation() -> io::Result<()> {
+    provider_socket_rules().map(drop)
+}
+/// Linux turns keep loopback TCP for MCP but cannot reach abstract sockets on the host.
+pub fn isolate_provider(command: &mut std::process::Command) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::process::CommandExt as _;
+        let rules = provider_socket_rules()?;
+        // SAFETY: only direct syscalls and errno reads run between fork and exec.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
+                    || libc::syscall(libc::SYS_landlock_restrict_self, rules.as_raw_fd(), 0u32) != 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = command;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -177,7 +235,14 @@ mod tests {
         let grandchild = wait_for_pid(&grandchild_file);
         assert!(alive(grandchild));
 
-        kill_group(child.id()).unwrap();
+        let group = ProcessGroup::new(child.id());
+        let mut stale = group.identity().unwrap();
+        stale.started.push_str("-stale");
+        stale.kill_if_current().unwrap();
+        assert!(child.try_wait().unwrap().is_none());
+        group.kill().unwrap();
+        assert!(group.identity().is_none());
+        group.kill().unwrap();
 
         #[allow(clippy::disallowed_methods)]
         child.wait().unwrap();
@@ -229,5 +294,42 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "no grandchild pid");
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
+    }
+}
+
+#[cfg(all(target_os = "linux", test))]
+mod socket_tests {
+    use std::net::{TcpListener, TcpStream};
+    use std::os::{
+        linux::net::SocketAddrExt,
+        unix::net::{SocketAddr, UnixListener, UnixStream},
+    };
+    #[test]
+    fn provider_cannot_connect_to_host_abstract_sockets() {
+        if let Ok(name) = std::env::var("VKTR_TEST_SOCKET") {
+            let addr = SocketAddr::from_abstract_name(name).unwrap();
+            let result = UnixStream::connect_addr(&addr);
+            assert_eq!(
+                result.unwrap_err().kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+            TcpStream::connect(std::env::var("VKTR_TEST_TCP").unwrap()).unwrap();
+            return;
+        }
+        let name = format!("vktr-test-{}", std::process::id());
+        let addr = SocketAddr::from_abstract_name(&name).unwrap();
+        let _listener = UnixListener::bind_addr(&addr).unwrap();
+        UnixStream::connect_addr(&addr).unwrap();
+        let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .arg("--exact")
+            .arg("socket_tests::provider_cannot_connect_to_host_abstract_sockets")
+            .env("VKTR_TEST_SOCKET", name)
+            .env("VKTR_TEST_TCP", tcp.local_addr().unwrap().to_string());
+        super::isolate_provider(&mut child).unwrap();
+        #[allow(clippy::disallowed_methods, reason = "synchronous child process test")]
+        let status = child.status().unwrap();
+        assert!(status.success());
     }
 }

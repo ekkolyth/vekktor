@@ -67,8 +67,7 @@ impl ThreadView {
                     (Ok(_), None) => Preview::Failed,
                     (Err(error), _) => {
                         log::warn!(
-                            "failed to fetch attachment attachment_id={} error={error:#}",
-                            id.0
+                            attachment_id:% = id.0, error = error.log_kind(); "failed to fetch attachment"
                         );
                         Preview::Failed
                     }
@@ -99,9 +98,8 @@ impl ThreadView {
         window
             .spawn(cx, async move |cx| {
                 let written = match request.await {
-                    Ok(bytes) => {
-                        write_private_copy(&path, &bytes).map_err(|error| error.to_string())
-                    }
+                    Ok(bytes) => write_private_copy(&path, &bytes)
+                        .map_err(|_| "Couldn’t save this file.".to_owned()),
                     Err(error) => Err(error.user_message()),
                 };
                 cx.update(|window, cx| match written {
@@ -131,16 +129,20 @@ impl ThreadView {
                     Ok(Ok(Some(path))) => path,
                     // cancelled, or the picker went away with the window
                     Ok(Ok(None)) | Err(_) => return,
-                    Ok(Err(error)) => {
+                    Ok(Err(_error)) => {
                         cx.update(|window, cx| {
-                            window.push_notification(Notification::error(error.to_string()), cx)
+                            window.push_notification(
+                                Notification::error("Couldn’t save this file."),
+                                cx,
+                            )
                         })
                         .ok();
                         return;
                     }
                 };
                 let written = match request.await {
-                    Ok(bytes) => std::fs::write(&path, bytes).map_err(|error| error.to_string()),
+                    Ok(bytes) => std::fs::write(&path, bytes)
+                        .map_err(|_| "Couldn’t save this file.".to_owned()),
                     Err(error) => Err(error.user_message()),
                 };
                 if let Err(message) = written {
@@ -178,7 +180,7 @@ fn safe_file_name(name: &str) -> String {
         .to_string()
 }
 
-fn download_directory() -> PathBuf {
+pub(crate) fn download_directory() -> PathBuf {
     let Some(home) = platform::user_home() else {
         return std::env::temp_dir();
     };

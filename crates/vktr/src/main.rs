@@ -6,7 +6,16 @@ use protocol::home::{HOME_ENV, resolve};
 use vktr::cli::{Cli, Command, ProviderAction, ProviderArg};
 use vktr::{daemon, provider, release};
 
+#[cfg(windows)]
+mod windows_sandbox;
 fn main() -> ExitCode {
+    #[cfg(windows)]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("__sandbox")) {
+        return windows_sandbox::run().unwrap_or_else(|error| {
+            eprintln!("Cannot start the Windows sandbox: {error}");
+            ExitCode::FAILURE
+        });
+    }
     let cli = Cli::parse();
     let home = resolve(cli.home, std::env::var_os(HOME_ENV));
     match run(&home, cli.command) {
@@ -55,7 +64,13 @@ fn run(home: &Path, command: Command) -> anyhow::Result<()> {
                 println!("{}", daemon::Status::Stopped);
             }
         }
+        #[cfg(windows)]
+        Command::SandboxSetup => windows_sandbox::setup()?,
         Command::Provider { action } => {
+            #[cfg(windows)]
+            if !sandbox::windows::home()?.join("ready").is_file() {
+                windows_sandbox::setup()?;
+            }
             let installed = match action {
                 ProviderAction::Install {
                     provider: ProviderArg::Codex,

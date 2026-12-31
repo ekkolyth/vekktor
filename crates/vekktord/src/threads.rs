@@ -14,8 +14,8 @@ use crate::commands::{self, WRITE_ATTEMPTS};
 use crate::errors::{ApiError, NOT_FOUND_FALLBACK};
 use crate::jobs::{RefreshPrLinks, RunTurn};
 use crate::models::{
-    self, Attachment, Message, Project, Question, QuestionStatus, QueuedMessage, Role, SetupStatus,
-    Task, TaskStatus, Thread, ToolEvent, Turn, TurnStatus, Worktree,
+    self, Approval, Attachment, Message, Project, Question, QuestionStatus, QueuedMessage, Role,
+    SetupStatus, Task, TaskStatus, Thread, ToolEvent, Turn, TurnStatus, Worktree,
 };
 use crate::questions;
 use crate::queued::is_edit_held;
@@ -104,10 +104,10 @@ pub(crate) async fn live_thread(id: Ulid) -> laravel::Result<Thread> {
 }
 
 pub async fn create(input: CreateThread) -> laravel::Result<()> {
-    if input.project_id.is_none() && matches!(input.worktree, WorktreeChoice::Existing(_)) {
+    if input.project_id.is_none() && !matches!(input.worktree, WorktreeChoice::New) {
         return Err(ApiError::Invalid(WORKTREES_NEED_A_PROJECT.to_owned()).into());
     }
-    require_model(input.provider, &input.model)?;
+    crate::model_catalog::validate(input.provider, &input.model, &input.model_options).await?;
     let message = parse_content(&input.content)?;
 
     commands::once(input.command_id, async move {
@@ -123,6 +123,9 @@ pub async fn create(input: CreateThread) -> laravel::Result<()> {
             worktree_id: worktree.map(|worktree| worktree.id),
             title: placeholder_title(&message),
             provider: models::Provider::from(input.provider),
+            interaction_mode: db::Json(input.interaction_mode),
+            permission_mode: laravel::db::Json(input.permission_mode),
+            model_options: db::Json(input.model_options.clone()),
             model: input.model.as_str(),
             provider_session_id: None,
             read_at: Some(now),
@@ -150,10 +153,12 @@ pub async fn create(input: CreateThread) -> laravel::Result<()> {
 async fn thread_worktree(project_id: Ulid, choice: &WorktreeChoice) -> laravel::Result<Worktree> {
     let project = Project::find(project_id)
         .await?
-        .filter(|project| project.removed_at.is_none() && project.default_branch.is_some())
+        .filter(|project| project.removed_at.is_none())
         .ok_or_else(|| ApiError::Invalid(REPOSITORY_NOT_READY.to_owned()))?;
     match choice {
         WorktreeChoice::New => worktrees::create(&project).await,
+        WorktreeChoice::Main => worktrees::main_checkout(&project).await,
+        WorktreeChoice::FromBranch(branch) => worktrees::from_branch(&project, Some(branch)).await,
         WorktreeChoice::Existing(id) => {
             let worktree = Worktree::find(id.0)
                 .await?
@@ -174,7 +179,8 @@ pub async fn send(thread_id: ThreadId, input: SendMessage) -> laravel::Result<()
     live_thread(thread_id.0).await?;
     commands::once(input.command_id, async move {
         let mut thread = live_thread(thread_id.0).await?;
-        require_model(thread.provider.into(), &input.model)?;
+        crate::model_catalog::validate(thread.provider.into(), &input.model, &input.model_options)
+            .await?;
         let content = parse_content(&input.content)?;
         if let Some(worktree_id) = thread.worktree_id {
             let worktree = Worktree::find_or_fail(worktree_id).await?;
@@ -184,7 +190,31 @@ pub async fn send(thread_id: ThreadId, input: SendMessage) -> laravel::Result<()
             }
         }
         let attachments = attachments::consume(&input.attachment_ids, thread.id).await?;
+        thread.model_options = db::Json(input.model_options);
         send_thread_message(&mut thread, &content, &input.model, &attachments).await?;
+        Ok(())
+    })
+    .await?;
+    Ok(())
+}
+
+pub async fn stop_background(thread_id: ThreadId, command_id: CommandId) -> laravel::Result<()> {
+    commands::once(command_id, async move {
+        let thread = live_thread(thread_id.0).await?;
+        for mut task in Task::query()
+            .filter(
+                Task::thread_id.eq(thread.id)
+                    & Task::background.eq(true)
+                    & Task::status.eq(TaskStatus::Running),
+            )
+            .get()
+            .await?
+        {
+            update!(task {
+                stop_requested: true
+            })
+            .await?;
+        }
         Ok(())
     })
     .await?;
@@ -226,13 +256,14 @@ pub async fn limited_turn(thread_id: Ulid) -> laravel::Result<Option<Turn>> {
 }
 
 async fn insert_turn(
-    thread_id: Ulid,
+    thread: &Thread,
     content: &str,
     model: &str,
     attachments: &[Attachment],
     hidden: bool,
 ) -> laravel::Result<Turn> {
     let now = now();
+    let thread_id = thread.id;
     let message = create!(Message {
         thread_id,
         role: Role::User,
@@ -251,9 +282,10 @@ async fn insert_turn(
     let turn = create!(Turn {
         thread_id,
         status: TurnStatus::Pending,
+        model_options: thread.model_options.clone(),
         model,
         interrupt_requested: false,
-        waiting_on_tasks: false,
+
         usage_limited: false,
         user_message_id: message.id,
         created_at: now,
@@ -275,13 +307,14 @@ pub async fn start_thread_turn(
     // kept out of the conversation view: a late answer or a continue the user didn't type
     hidden: bool,
 ) -> laravel::Result<Turn> {
-    let turn = insert_turn(thread.id, content, model, attachments, hidden).await?;
+    let turn = insert_turn(thread, content, model, attachments, hidden).await?;
     if let Some(queued_id) = queued {
         secrets::bind_queued(queued_id, turn.id).await?;
     }
     if let Some(worktree_id) = thread.worktree_id {
         let mut worktree = Worktree::find_or_fail(worktree_id).await?;
         if worktree.removed_at.is_some() {
+            Box::pin(crate::archive::restore_branch(thread, &worktree)).await?;
             let restored = worktrees::restore(worktree).await?;
             // Outside the transaction, so `resume_setup` can tell whether a waiting run took it.
             db::after_commit(async move || worktrees::resume_setup(restored.id).await).await?;
@@ -293,7 +326,9 @@ pub async fn start_thread_turn(
             changes::record(Entity::Worktree((&worktree).into())).await?;
         }
     }
+    let model_options = thread.model_options.clone();
     update!(thread {
+        model_options,
         archived_at: None,
         snoozed_until: None,
         continue_at: None,
@@ -323,20 +358,41 @@ pub async fn send_thread_message(
     model: &str,
     attachments: &[Attachment],
 ) -> laravel::Result<Sent> {
-    if active_turn(thread.id).await?.is_none() {
-        return start_thread_turn(thread, content, model, attachments, None, false)
+    send_or_queue(thread, content, model, attachments, false).await
+}
+
+pub(crate) async fn send_or_queue(
+    thread: &mut Thread,
+    content: &str,
+    model: &str,
+    attachments: &[Attachment],
+    hidden: bool,
+) -> laravel::Result<Sent> {
+    if active_turn(thread.id).await?.is_none()
+        && (!hidden
+            || QueuedMessage::query()
+                .filter(QueuedMessage::thread_id.eq(thread.id))
+                .first()
+                .await?
+                .is_none())
+    {
+        return start_thread_turn(thread, content, model, attachments, None, hidden)
             .await
             .map(Sent::Started);
     }
     let queued = create!(QueuedMessage {
+        hidden,
         thread_id: thread.id,
         content,
         model,
+        model_options: thread.model_options.clone(),
         send_now_requested: false,
         created_at: now(),
     })
     .await?;
-    changes::record(Entity::QueuedMessage((&queued).into())).await?;
+    if !hidden {
+        changes::record(Entity::QueuedMessage((&queued).into())).await?;
+    }
     for attachment in attachments {
         let mut attachment = attachment.clone();
         attachments::claim(&mut attachment, None, Some(queued.id)).await?;
@@ -354,7 +410,7 @@ pub async fn stop_active_turn(thread_id: Ulid) -> laravel::Result<bool> {
             };
             if turn.status == TurnStatus::Pending {
                 // No process exists yet, and a stopped runner would never end it.
-                finish(turn, TurnEnd::Interrupted, None).await?;
+                finish(turn, TurnEnd::Interrupted, None, false).await?;
             } else {
                 update!(turn {
                     interrupt_requested: true
@@ -370,7 +426,11 @@ pub async fn stop_active_turn(thread_id: Ulid) -> laravel::Result<bool> {
 }
 
 pub async fn finish_turn(turn: Turn, end: TurnEnd) -> laravel::Result<()> {
-    finish(turn, end, None).await
+    finish(turn, end, None, false).await
+}
+
+pub(crate) async fn recover_turn(turn: Turn, failure: TurnEnd) -> laravel::Result<()> {
+    finish(turn, failure, None, true).await
 }
 
 /// Finishes the turn only while `writer_id` still owns its checklist root; a stale writer
@@ -380,10 +440,15 @@ pub async fn finish_turn_for_writer(
     end: TurnEnd,
     writer_id: &str,
 ) -> laravel::Result<()> {
-    finish(turn, end, Some(writer_id)).await
+    finish(turn, end, Some(writer_id), false).await
 }
 
-async fn finish(turn: Turn, end: TurnEnd, writer_id: Option<&str>) -> laravel::Result<()> {
+async fn finish(
+    turn: Turn,
+    end: TurnEnd,
+    writer_id: Option<&str>,
+    restarting: bool,
+) -> laravel::Result<()> {
     let turn_id = turn.id;
     let thread_id = turn.thread_id;
     let writer_id = writer_id.map(str::to_owned);
@@ -395,8 +460,18 @@ async fn finish(turn: Turn, end: TurnEnd, writer_id: Option<&str>) -> laravel::R
             if !matches!(turn.status, TurnStatus::Pending | TurnStatus::Running) {
                 return Ok(());
             }
+            let resume = restarting
+                && !turn.interrupt_requested
+                && turn.restart_attempt < 2
+                && Thread::find(turn.thread_id).await?.is_some_and(|t| {
+                    t.provider_session_id.is_some()
+                        && t.archived_at.is_none()
+                        && t.deleted_at.is_none()
+                });
             let (status, error, usage_resets_at, usage_limited) = match end.clone() {
-                _ if turn.interrupt_requested => (TurnStatus::Interrupted, None, None, false),
+                _ if turn.interrupt_requested || resume => {
+                    (TurnStatus::Interrupted, None, None, false)
+                }
                 TurnEnd::Completed => (TurnStatus::Completed, None, None, false),
                 TurnEnd::Interrupted => (TurnStatus::Interrupted, None, None, false),
                 TurnEnd::Failed {
@@ -420,6 +495,21 @@ async fn finish(turn: Turn, end: TurnEnd, writer_id: Option<&str>) -> laravel::R
                     return Ok(());
                 }
             }
+            if let Some(message_id) = turn.assistant_message_id {
+                for mut tool in models::ToolEvent::query()
+                    .filter(
+                        models::ToolEvent::message_id.eq(message_id)
+                            & models::ToolEvent::progress.is_not_null(),
+                    )
+                    .get()
+                    .await?
+                {
+                    update!(tool { progress: None }).await?;
+                    changes::record(Entity::ToolEvent((&tool).into())).await?;
+                }
+            }
+            crate::plans::finish(&mut turn, status).await?;
+            crate::approvals::cancel(turn.id).await?;
             let now = now();
             update!(turn {
                 status,
@@ -427,7 +517,6 @@ async fn finish(turn: Turn, end: TurnEnd, writer_id: Option<&str>) -> laravel::R
                 error: error.clone(),
                 usage_limited,
                 usage_resets_at,
-                waiting_on_tasks: false,
             })
             .await?;
             changes::record(Entity::Turn((&turn).into())).await?;
@@ -471,6 +560,9 @@ async fn finish(turn: Turn, end: TurnEnd, writer_id: Option<&str>) -> laravel::R
                     TaskStatus::Failed
                 };
                 for mut task in running {
+                    if task.background && status == TurnStatus::Completed {
+                        continue;
+                    }
                     update!(task {
                         status: task_status,
                         completed_at: Some(now),
@@ -484,6 +576,40 @@ async fn finish(turn: Turn, end: TurnEnd, writer_id: Option<&str>) -> laravel::R
                 return Ok(());
             };
             if thread.deleted_at.is_some() {
+                return Ok(());
+            }
+            if restarting {
+                if turn.interrupt_requested
+                    || thread.archived_at.is_some()
+                    || Question::query()
+                        .filter(
+                            Question::thread_id.eq(thread.id)
+                                & Question::status.eq(QuestionStatus::Open),
+                        )
+                        .first()
+                        .await?
+                        .is_some()
+                {
+                    return Ok(());
+                }
+                if questions::deliver_owed(&mut thread).await? || !resume {
+                    return Ok(());
+                }
+                // Reserve the continuation in this transaction before the queue can advance.
+                thread.model_options = turn.model_options.clone();
+                let mut next = start_thread_turn(
+                    &mut thread,
+                    crate::thread_lifecycle::CONTINUE_PROMPT,
+                    &turn.model,
+                    &[],
+                    None,
+                    true,
+                )
+                .await?;
+                update!(next {
+                    restart_attempt: turn.restart_attempt + 1
+                })
+                .await?;
                 return Ok(());
             }
             let stopped = status == TurnStatus::Interrupted || usage_limited;
@@ -545,19 +671,26 @@ pub async fn promote_queued(thread_id: Ulid, stopped: bool) -> laravel::Result<b
                 return Ok(false);
             };
             let mut thread = Thread::find_or_fail(thread_id).await?;
+            if let Some(id) = thread.worktree_id {
+                let worktree = Worktree::find_or_fail(id).await?;
+                if worktree.removed_at.is_none() && worktree.setup_status != SetupStatus::Ready {
+                    return Ok(false);
+                }
+            }
             let attachments = Attachment::query()
                 .filter(Attachment::queued_message_id.eq(next.id))
                 .order_by(Attachment::created_at.asc())
                 .get()
                 .await?;
             // The attachments move from the queued row to the new message before the row goes.
+            thread.model_options = next.model_options.clone();
             start_thread_turn(
                 &mut thread,
                 &next.content,
                 &next.model,
                 &attachments,
                 Some(next.id),
-                false,
+                next.hidden,
             )
             .await?;
             let id = next.id.to_string();
@@ -622,6 +755,18 @@ pub async fn page(
                     .await?,
             )
         };
+        let mut approvals_query = Approval::query()
+            .filter(Approval::thread_id.eq(thread.id) & Approval::answered_at.is_not_null());
+        if has_more && let Some(oldest) = messages.first() {
+            approvals_query = approvals_query.filter(Approval::created_at.ge(oldest.created_at));
+        }
+        if let Some(cursor) = &cursor {
+            approvals_query = approvals_query.filter(Approval::created_at.lt(cursor.created_at));
+        }
+        let approvals = approvals_query
+            .order_by(Approval::created_at.asc())
+            .get()
+            .await?;
         let mut questions_query = Question::query()
             .filter(Question::thread_id.eq(thread.id) & Question::status.ne(QuestionStatus::Open));
         if has_more && let Some(oldest) = messages.first() {
@@ -655,6 +800,7 @@ pub async fn page(
             tool_events: tool_events.iter().map(Into::into).collect(),
             tasks: tasks.iter().map(Into::into).collect(),
             attachments: attachments.iter().map(Into::into).collect(),
+            approvals: approvals.iter().map(Into::into).collect(),
             questions: questions.iter().map(Into::into).collect(),
             turns: turns.iter().map(Into::into).collect(),
             checklist,
@@ -664,4 +810,82 @@ pub async fn page(
         })
     })
     .await
+}
+
+pub async fn fork(input: protocol::Fork) -> laravel::Result<()> {
+    commands::once(input.command_id, async move {
+        let reply = Message::find_or_fail(input.message_id.0).await?;
+        let original = live_thread(reply.thread_id).await?;
+        if reply.role != Role::Assistant || reply.streaming || reply.hidden || reply.error.is_some()
+        {
+            return Err(ApiError::Invalid("Choose a completed reply.".into()).into());
+        }
+        let now = now();
+        let thread = create!(Thread {
+            id: input.thread_id.0,
+            forked_from: Some(db::Json(protocol::ForkOrigin {
+                thread_id: ThreadId(original.id),
+                message_id: input.message_id
+            })),
+            pending_fork: reply.fork_point.clone(),
+            permission_revision: 1,
+            project_id: original.project_id,
+            worktree_id: original.worktree_id,
+            title: format!("Fork · {}", original.title)
+                .chars()
+                .take(MAX_THREAD_TITLE_LENGTH)
+                .collect::<String>(),
+            provider: original.provider,
+            interaction_mode: original.interaction_mode,
+            model_options: original.model_options.clone(),
+            model: original.model.as_str(),
+            read_at: Some(now),
+            created_at: now,
+            last_message_at: now,
+        })
+        .await?;
+        changes::record(Entity::Thread((&thread).into())).await?;
+        let history = Message::query()
+            .filter(Message::thread_id.eq(original.id))
+            .filter(Message::created_at.le(reply.created_at))
+            .order_by(Message::created_at.asc())
+            .order_by(Message::id.asc())
+            .get()
+            .await?;
+        for row in history {
+            if !row.hidden {
+                let copy = create!(Message {
+                    thread_id: thread.id,
+                    fork_point: row.fork_point.clone(),
+                    role: row.role,
+                    content: row.content.as_str(),
+                    created_at: row.created_at,
+                })
+                .await?;
+                changes::record(Entity::Message((&copy).into())).await?;
+            }
+            if row.id == reply.id {
+                break;
+            }
+        }
+        Ok(())
+    })
+    .await?;
+    Ok(())
+}
+
+pub async fn search_messages(query: &str) -> laravel::Result<Vec<ThreadId>> {
+    let needle = query.trim();
+    if needle.is_empty() {
+        return Ok(Vec::new());
+    }
+    if needle.len() > 1024 {
+        return Err(ApiError::Invalid("Search for a shorter phrase.".into()).into());
+    }
+    let rows = db::query!("SELECT DISTINCT m.thread_id FROM messages m JOIN threads t ON t.id = m.thread_id WHERE t.deleted_at IS NULL AND m.hidden = 0 AND instr(lower(m.content), lower({needle})) > 0").select().await?;
+    let mut threads = Vec::with_capacity(rows.len());
+    for row in rows {
+        threads.push(ThreadId(row.try_get::<Ulid>("thread_id")?));
+    }
+    Ok(threads)
 }

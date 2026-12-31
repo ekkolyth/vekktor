@@ -23,6 +23,7 @@ type RunMap = HashMap<String, Option<String>>;
 struct ToolRecord {
     tool_id: String,
     name: String,
+    background: bool,
     preview: Option<String>,
     output: Option<String>,
     complete: bool,
@@ -48,6 +49,8 @@ impl ToolRecord {
 }
 
 struct TaskRecord {
+    exit_code: Option<i32>,
+    kind: protocol::TaskKind,
     task_id: String,
     tool_id: Option<String>,
     parent_task_id: Option<String>,
@@ -64,9 +67,20 @@ struct TaskRecord {
     events: Vec<ToolRecord>,
 }
 
+fn task_kind(name: Option<&str>) -> Option<protocol::TaskKind> {
+    match name {
+        Some("local_agent") => Some(protocol::TaskKind::Subagent),
+        Some("local_bash" | "bash") => Some(protocol::TaskKind::Command),
+        Some("local_monitor" | "monitor") => Some(protocol::TaskKind::Monitor),
+        _ => None,
+    }
+}
+
 impl TaskRecord {
     fn new(task_id: &str, description: &str, started_at: Timestamp) -> Self {
         Self {
+            exit_code: None,
+            kind: protocol::TaskKind::Subagent,
             task_id: task_id.to_owned(),
             tool_id: None,
             parent_task_id: None,
@@ -102,6 +116,8 @@ pub struct ClaudeNormalizer {
     content: String,
     thinking: String,
     session: Option<String>,
+    context_used: Option<u64>,
+    last_model: Option<String>,
     turn_end: Option<TurnEnd>,
     interrupted: bool,
     limited: bool,
@@ -139,6 +155,8 @@ impl ClaudeNormalizer {
             content: String::new(),
             thinking: String::new(),
             session: None,
+            context_used: None,
+            last_model: None,
             turn_end: None,
             interrupted: false,
             limited: false,
@@ -166,6 +184,87 @@ impl ClaudeNormalizer {
         }
         self.apply_message(message, now);
         let mut events = self.advance();
+        match message {
+            Message::Assistant(frame) if frame.parent_tool_use_id.is_none() => {
+                if let Some(u) = &frame.message.usage {
+                    self.context_used = claude_input(u).and_then(|n| {
+                        n.checked_add(u["output_tokens"].as_u64().unwrap_or_default())
+                    });
+                    self.last_model = frame.message.model.clone();
+                }
+            }
+            Message::System(SystemMessage::CompactBoundary { compact_metadata }) => {
+                let before = compact_metadata
+                    .as_ref()
+                    .and_then(|v| v["pre_tokens"].as_u64())
+                    .or(self.context_used.take());
+                events.push(ProviderEvent::Compacted(protocol::Compaction {
+                    before,
+                    after: compact_metadata
+                        .as_ref()
+                        .and_then(|v| v["post_tokens"].as_u64()),
+                }));
+            }
+            Message::Result(frame) if frame.usage.is_some() => {
+                if let Some(u) = &frame.usage {
+                    let model = frame
+                        .model_usage
+                        .as_ref()
+                        .and_then(|m| m.as_object())
+                        .and_then(|models| {
+                            self.last_model
+                                .as_ref()
+                                .and_then(|key| models.get(key))
+                                .or_else(|| {
+                                    if models.len() == 1 {
+                                        models.values().next()
+                                    } else {
+                                        None
+                                    }
+                                })
+                        });
+                    events.push(ProviderEvent::Usage(protocol::TurnUsage {
+                        input: claude_input(u),
+                        cached: u["cache_read_input_tokens"].as_u64(),
+                        output: u["output_tokens"].as_u64(),
+                        reasoning: u["output_tokens_details"]["thinking_tokens"].as_u64(),
+                        context_used: self.context_used,
+                        context_limit: model.and_then(|v| v["contextWindow"].as_u64()),
+                    }));
+                }
+            }
+            Message::System(SystemMessage::TaskProgress(progress)) => {
+                if let (Some(id), Some(text)) = (&progress.tool_use_id, &progress.summary) {
+                    events.push(ProviderEvent::ToolOutput {
+                        tool_id: id.clone(),
+                        output: text.clone(),
+                    });
+                }
+            }
+            Message::User(frame) => {
+                if let (Some(result), UserContent::Blocks(blocks)) =
+                    (&frame.tool_use_result, &frame.message.content)
+                {
+                    let exit_code = result["exitCode"]
+                        .as_i64()
+                        .or_else(|| result["exit_code"].as_i64())
+                        .and_then(|n| i32::try_from(n).ok());
+                    let diff = edit_diff(result);
+                    if (exit_code.is_some() || diff.is_some())
+                        && let Some(UserBlock::ToolResult { tool_use_id, .. }) = blocks
+                            .iter()
+                            .find(|b| matches!(b, UserBlock::ToolResult { .. }))
+                    {
+                        events.push(ProviderEvent::ToolResultDetails {
+                            tool_id: tool_use_id.clone(),
+                            exit_code,
+                            diff,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
         match &self.turn_end {
             Some(TurnEnd::Completed) => events.push(ProviderEvent::Completed),
             Some(TurnEnd::Interrupted) => events.push(ProviderEvent::Interrupted),
@@ -259,6 +358,9 @@ impl ClaudeNormalizer {
             }
         }
         TaskUpdate {
+            exit_code: task.exit_code,
+            kind: task.kind,
+            process_id: None,
             native_task_id: task.task_id.clone(),
             tool_id: task.tool_id.clone(),
             parent_native_task_id: task.parent_task_id.clone(),
@@ -291,6 +393,13 @@ impl ClaudeNormalizer {
         let excluded_run = self.excluded.get(&task.task_id);
         task.status == TaskStatus::Running
             && !excluded_run.is_some_and(|run| run.as_ref() == self.runs.get(&task.task_id))
+    }
+
+    pub(super) fn background_ids(&self) -> impl Iterator<Item = String> + '_ {
+        self.tasks
+            .iter()
+            .filter(|t| t.background && self.is_active(t))
+            .map(|t| t.task_id.clone())
     }
 
     fn active(&self) -> bool {
@@ -361,6 +470,10 @@ impl ClaudeNormalizer {
                 self.tool_tasks.insert(tool_id, id);
             }
             if previous.status == TaskStatus::Running {
+                if previous.tool_id.is_some() && task.kind != protocol::TaskKind::Subagent {
+                    previous.kind = task.kind;
+                    previous.description = task.description;
+                }
                 previous.background |= task.background;
                 if previous.parent_task_id.is_none() {
                     previous.parent_task_id = task.parent_task_id;
@@ -496,6 +609,7 @@ impl ClaudeNormalizer {
                     self.events.push(ToolRecord {
                         tool_id: id.clone(),
                         name: self.child_text(name),
+                        background: input["run_in_background"] == true || name == "Monitor",
                         preview: preview.map(|preview| self.child_text(preview)),
                         output: None,
                         complete: false,
@@ -606,7 +720,9 @@ impl ClaudeNormalizer {
             SystemMessage::TaskNotification(frame) => self.apply_task_notification(frame, now),
             SystemMessage::TaskProgress(frame) => self.apply_task_progress(frame, now),
             SystemMessage::TaskUpdated(frame) => self.apply_task_updated(frame, now),
-            SystemMessage::Init(_) | SystemMessage::Other => {}
+            SystemMessage::Init(_)
+            | SystemMessage::CompactBoundary { .. }
+            | SystemMessage::Other => {}
         }
     }
 
@@ -614,9 +730,9 @@ impl ClaudeNormalizer {
         let mut next: RunMap = HashMap::new();
         let mut ambient: RunMap = HashMap::new();
         for task in &changed.tasks {
-            if task.task_type.as_deref() != Some("local_agent") {
+            let Some(kind) = task_kind(task.task_type.as_deref()) else {
                 continue;
-            }
+            };
             let id = &task.task_id;
             let prior = self.runs.get(id).cloned();
             if let (Some(prior), Some(run)) = (&prior, &task.run_id)
@@ -644,6 +760,7 @@ impl ClaudeNormalizer {
             let mut record = TaskRecord::new(id, &task.description, now);
             record.subagent_type = task.subagent_type.as_deref().map(cap_task_text);
             record.parent_task_id = task.parent_task_id.clone();
+            record.kind = kind;
             record.background = true;
             self.register(record, task.run_id.as_deref());
         }
@@ -675,22 +792,43 @@ impl ClaudeNormalizer {
     }
 
     fn apply_task_started(&mut self, frame: &TaskStarted, now: Timestamp) {
-        let is_agent = frame.task_type.as_deref() == Some("local_agent");
+        let tool = self
+            .events
+            .iter()
+            .find(|t| Some(&t.tool_id) == frame.tool_use_id.as_ref());
+        let background = frame.is_backgrounded.unwrap_or_else(|| {
+            self.background.contains_key(&frame.task_id) || tool.is_some_and(|t| t.background)
+        });
+        let kind = if tool.is_some_and(|t| t.name == "Monitor") {
+            Some(protocol::TaskKind::Monitor)
+        } else {
+            task_kind(frame.task_type.as_deref())
+        };
         if frame.ambient == Some(true)
             || frame.skip_transcript == Some(true)
-            || (!is_agent && frame.subagent_type.is_none())
+            || (kind.is_none() && frame.subagent_type.is_none())
+            || (matches!(
+                kind,
+                Some(protocol::TaskKind::Command | protocol::TaskKind::Monitor)
+            ) && !background)
         {
             return;
         }
         let id = &frame.task_id;
         let at = frame_time(frame.timestamp.as_deref(), now);
         let mut record = TaskRecord::new(id, frame.description.as_deref().unwrap_or_default(), at);
+        record.kind = kind.unwrap_or_default();
         record.tool_id = frame.tool_use_id.clone();
         record.subagent_type = frame.subagent_type.as_deref().map(cap_task_text);
         record.parent_task_id = frame.parent_task_id.clone();
-        record.background = frame
-            .is_backgrounded
-            .unwrap_or_else(|| self.background.contains_key(id));
+        record.background = background;
+        if matches!(
+            kind,
+            Some(protocol::TaskKind::Monitor | protocol::TaskKind::Command)
+        ) && let Some(command) = tool.and_then(|t| t.preview.as_ref())
+        {
+            record.description = cap_task_text(command);
+        }
         self.register(record, frame.run_id.as_deref());
         let current = self.runs.get(id).map(String::as_str);
         if frame.is_backgrounded == Some(false)
@@ -733,6 +871,22 @@ impl ClaudeNormalizer {
         let at = frame_time(frame.timestamp.as_deref(), now);
         let task = &mut self.tasks[index];
         task.status = status;
+        task.exit_code = frame
+            .exit_code
+            .or_else(|| {
+                frame
+                    .summary
+                    .as_ref()?
+                    .rsplit_once("(exit code ")?
+                    .1
+                    .strip_suffix(')')?
+                    .parse()
+                    .ok()
+            })
+            .or(task.exit_code);
+        if let Some(output) = &frame.output {
+            task.summary = Some(cap_task_text(output));
+        }
         task.completed_at.get_or_insert(at);
         if let Some(summary) = &frame.summary {
             task.summary = Some(cap_task_text(summary));
@@ -786,6 +940,10 @@ impl ClaudeNormalizer {
             _ => None,
         };
         let task = &mut self.tasks[index];
+        task.exit_code = patch.exit_code.or(task.exit_code);
+        if let Some(output) = &patch.output {
+            task.summary = Some(cap_task_text(output));
+        }
         task.background = patch.is_backgrounded.unwrap_or(task.background);
         if let Some(description) = &patch.description {
             task.description = cap_task_text(description);
@@ -814,6 +972,41 @@ fn frame_time(timestamp: Option<&str>, now: Timestamp) -> Timestamp {
     timestamp
         .and_then(|text| text.parse::<Timestamp>().ok())
         .unwrap_or(now)
+}
+
+fn claude_input(u: &serde_json::Value) -> Option<u64> {
+    u["input_tokens"]
+        .as_u64()?
+        .checked_add(u["cache_read_input_tokens"].as_u64().unwrap_or_default())?
+        .checked_add(
+            u["cache_creation_input_tokens"]
+                .as_u64()
+                .unwrap_or_default(),
+        )
+}
+
+fn edit_diff(result: &serde_json::Value) -> Option<String> {
+    let path = result["filePath"].as_str()?;
+    let mut lines = Vec::new();
+    if result["type"] == "create" {
+        let content = result["content"].as_str()?;
+        lines.push(format!("@@ -0,0 +1,{} @@", content.lines().count()));
+        lines.extend(content.lines().map(|l| format!("+{l}")));
+    } else {
+        for h in result["structuredPatch"].as_array()? {
+            lines.push(format!(
+                "@@ -{},{} +{},{} @@",
+                h["oldStart"], h["oldLines"], h["newStart"], h["newLines"]
+            ));
+            lines.extend(
+                h["lines"]
+                    .as_array()?
+                    .iter()
+                    .filter_map(|line| line.as_str().map(str::to_owned)),
+            );
+        }
+    }
+    (!lines.is_empty()).then(|| format!("--- a/{path}\n+++ b/{path}\n{}", lines.join("\n")))
 }
 
 fn result_text(content: &ToolResultContent) -> String {

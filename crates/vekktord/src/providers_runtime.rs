@@ -38,22 +38,21 @@ impl ProviderFactory {
     }
 }
 
-/// The managed Codex under `home`, else `codex` from `PATH`. Read on every send, so an install
-/// that lands mid-session is picked up.
-pub fn codex_binary(home: &std::path::Path) -> PathBuf {
-    crate::codex_install::executable(home).unwrap_or_else(|| "codex".into())
-}
-
 pub fn codex_provider(home: PathBuf) -> Arc<dyn Provider> {
-    Arc::new(providers::codex::CodexProvider::new(Arc::new(move || {
-        Some(codex_binary(&home))
-    })))
+    let mut provider = providers::codex::CodexProvider::new(Arc::new({
+        let home = home.clone();
+        move || crate::codex_install::executable(&home)
+    }));
+    provider.home = Some(home.join("providers"));
+    Arc::new(provider)
 }
 
 #[singleton]
 pub async fn provider_factory() -> laravel::Result<ProviderFactory> {
+    let mut claude = providers::claude::ClaudeProvider::new("claude".into());
+    claude.home = Some(crate::git::runner_home().join("providers"));
     Ok(ProviderFactory::new(
-        Arc::new(providers::claude::ClaudeProvider::new("claude".into())),
+        Arc::new(claude),
         codex_provider(crate::git::runner_home()),
     ))
 }

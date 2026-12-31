@@ -1,16 +1,24 @@
+pub use composer::NewThread;
+use gpui_kit::StatefulInteractiveElement as _;
 mod activity;
+mod approval_card;
 mod attachment_preview;
+mod checkpoint_panel;
 mod details_row;
 mod file_link;
 mod file_viewer;
+mod find;
+mod git_panel;
 mod link_preview;
 mod markdown_images;
 mod message_row;
+mod plan_card;
 mod preview_http;
 mod question_card;
 mod question_rows;
 mod secret_card;
 mod subagent_card;
+mod terminal;
 mod tool_step;
 mod usage_limit_card;
 
@@ -57,6 +65,13 @@ fn column(id: &'static str) -> impl gpui_kit::Styled + gpui_kit::ParentElement +
 }
 
 pub struct ThreadView {
+    show_background: bool,
+    background_tick: Option<gpui_kit::Task<()>>,
+    first_failed: bool,
+    terminal: Option<terminal::Drawer>,
+    terminal_layout: terminal::Layout,
+    find: Option<find::Find>,
+    collapsed_plan: Option<protocol::TurnId>,
     runner: Entity<Runner>,
     thread_id: ThreadId,
     scroller: Entity<MessageScrollerState>,
@@ -123,6 +138,13 @@ impl ThreadView {
         let checklist = cx.new(|cx| ChecklistPanel::new(runner.clone(), thread_id, cx));
         let queue = cx.new(|cx| QueuePanel::new(runner.clone(), thread_id, window, cx));
         let mut view = ThreadView {
+            show_background: false,
+            background_tick: None,
+            first_failed: false,
+            terminal: None,
+            terminal_layout: Default::default(),
+            find: None,
+            collapsed_plan: None,
             runner,
             thread_id,
             scroller,
@@ -217,10 +239,11 @@ impl ThreadView {
         let store = self.store(cx);
         let connected = self.runner.read(cx).state() == ConnectionState::Connected;
         // A snapshot refetch drops loaded transcripts, so page one is fetched again here.
-        if connected && store.read(cx).transcript(self.thread_id).is_none() {
+        if connected && !self.first_failed && store.read(cx).transcript(self.thread_id).is_none() {
             self.load_older(window, cx);
         }
         self.sync_rows(cx);
+        self.jump_to_match(window, cx);
         self.ensure_text_states(cx);
         self.ensure_previews(cx);
         self.ensure_link_previews(cx);
@@ -268,12 +291,13 @@ impl ThreadView {
                 attachment_ids,
                 draft,
             } => {
-                let command = SendMessage::new(
+                let mut command = SendMessage::new(
                     self.thread_id,
                     content.clone(),
                     model.clone(),
                     attachment_ids.clone(),
                 );
+                command.body.model_options = composer.read(cx).model_options.clone();
                 let request = self
                     .runner
                     .update(cx, |runner, cx| runner.send(command, cx));
@@ -449,8 +473,12 @@ impl ThreadView {
             return;
         }
         let pending = pending_input(store, self.thread_id);
-        let unread = thread_status(thread, store.latest_turn(self.thread_id), pending)
-            == ThreadStatus::Unread
+        let unread = thread_status(
+            thread,
+            store.latest_turn(self.thread_id),
+            pending,
+            store.background_tasks(self.thread_id).next().is_some(),
+        ) == ThreadStatus::Unread
             || thread.read_at < Some(thread.last_message_at);
         self.marked_read_at = Some(thread.last_message_at);
         if unread {
@@ -495,16 +523,23 @@ impl ThreadView {
         let request = self
             .runner
             .update(cx, |runner, cx| runner.load_older(thread, cx));
-        window
-            .spawn(cx, async move |cx| {
-                if let Err(error) = request.await {
-                    cx.update(|window, cx| {
+        cx.spawn_in(window, async move |this, cx| {
+            if let Err(error) = request.await {
+                this.update_in(cx, |view, window, cx| {
+                    if view.store(cx).read(cx).transcript(thread).is_none() {
+                        view.first_failed = true;
+                        cx.notify();
+                    } else {
+                        if let Some(f) = &mut view.find {
+                            f.pending = None;
+                        }
                         window.push_notification(Notification::error(error.user_message()), cx)
-                    })
-                    .ok();
-                }
-            })
-            .detach();
+                    }
+                })
+                .ok();
+            }
+        })
+        .detach();
     }
 
     pub(crate) fn open_file(
@@ -583,7 +618,83 @@ impl Render for ThreadView {
                 .child(Label::new(text))
                 .into_any_element();
         };
-        let messages = if page_one_loading(store.transcript(self.thread_id)) {
+        let waiting = store
+            .background_tasks(self.thread_id)
+            .map(|t| t.started_at)
+            .min()
+            .map(|start| {
+                use gpui_kit::component::{button::Button, h_flex};
+                let elapsed = thread_list::status::elapsed(start, protocol::Timestamp::now());
+                let mut bar =
+                    v_flex().gap_2().child(
+                        h_flex()
+                            .gap_2()
+                            .child(Label::new(format!("Waiting · {elapsed}")))
+                            .child(Button::new("background-details").label("Details").on_click(
+                                cx.listener(|v, _, _, cx| {
+                                    v.show_background = !v.show_background;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(Button::new("stop-background").label("Stop").on_click(
+                                cx.listener(|v, _, w, cx| {
+                                    send(
+                                        &v.runner,
+                                        runner_client::commands::StopBackground::new(v.thread_id),
+                                        w,
+                                        cx,
+                                    )
+                                }),
+                            )),
+                    );
+                if self.show_background {
+                    let mut details = v_flex()
+                        .id("background-output")
+                        .max_h(px(160.))
+                        .overflow_y_scroll();
+                    for task in store.background_tasks(self.thread_id) {
+                        details = details
+                            .child(Label::new(task.description.clone()))
+                            .children(task.last_tool.clone().map(Label::new))
+                            .children(task.summary.clone().map(Label::new));
+                    }
+                    bar = bar.child(details);
+                }
+                column("background-slot").pb_2().child(bar)
+            });
+        if waiting.is_none() {
+            self.background_tick = None;
+            self.show_background = false;
+        } else if self.background_tick.is_none() {
+            self.background_tick = Some(cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_secs(60))
+                        .await;
+                    if this.update(cx, |_, cx| cx.notify()).is_err() {
+                        break;
+                    }
+                }
+            }));
+        }
+        let messages = if self.first_failed && store.transcript(self.thread_id).is_none() {
+            v_flex()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .child(Label::new("Couldn’t load this thread."))
+                .child(
+                    gpui_kit::component::button::Button::new("retry-page")
+                        .label("Retry")
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.first_failed = false;
+                            view.load_older(window, cx);
+                            cx.notify();
+                        })),
+                )
+                .into_any_element()
+        } else if page_one_loading(store.transcript(self.thread_id)) {
             v_flex()
                 .flex_1()
                 .min_h_0()
@@ -612,9 +723,21 @@ impl Render for ThreadView {
             .map(|secret| secret_card::render(self, &view, secret, cx))
             .collect::<Vec<_>>();
 
-        let attention = match store.open_question(self.thread_id) {
-            Some(question) => question_card::render(self, &view, question, cx),
-            None => self.checklist.clone().into_any_element(),
+        let attention = if let Some(row) = store.open_approval(self.thread_id) {
+            approval_card::render(&self.runner, row, cx)
+        } else {
+            match store.open_question(self.thread_id) {
+                Some(question) => question_card::render(self, &view, question, cx),
+                None => match store
+                    .latest_turn(thread.id)
+                    .and_then(|turn| turn.plan.as_ref())
+                    .filter(|plan| plan.status == protocol::PlanStatus::Draft)
+                    .or(thread.active_plan.as_ref())
+                {
+                    Some(plan) => plan_card::render(self, thread, plan, cx),
+                    None => self.checklist.clone().into_any_element(),
+                },
+            }
         };
         let setup_alert = details_row::setup_alert(&self.runner, thread, store);
         let details = details_row::render(&self.runner, thread, store, cx);
@@ -622,6 +745,7 @@ impl Render for ThreadView {
         v_flex()
             .size_full()
             .items_center()
+            .children(self.find_bar(cx))
             .child(
                 column("messages-slot")
                     .flex_1()
@@ -636,6 +760,14 @@ impl Render for ThreadView {
             .child(column("queue-slot").pb_2().child(self.queue.clone()))
             .child(column("attention-slot").pb_2().child(attention))
             .children(setup_alert.map(|alert| column("setup-alert-slot").pb_2().child(alert)))
+            .children(self.drawer(cx))
+            .children(thread.forked_from.as_ref().map(|origin| {
+                let title = store
+                    .thread(origin.thread_id)
+                    .map_or_else(|| origin.thread_id.0.to_string(), |t| t.title.clone());
+                Label::new(format!("Forked from {title}"))
+            }))
+            .children(waiting)
             .child(
                 column("composer-slot")
                     .pb_2()
@@ -736,7 +868,7 @@ pub(crate) mod tests {
         let daemon = FakeDaemon::paired_with(thread_snapshot(thread, open_questions));
         daemon.respond(
             &format!("GET /api/threads/{}/messages", thread.0),
-            200,
+            if page.is_null() { 500 } else { 200 },
             page,
         );
         daemon.respond(
@@ -1725,6 +1857,49 @@ pub(crate) mod tests {
     }
 
     #[gpui_kit::test]
+    fn background_details_and_stop_remain_available_beside_the_composer(cx: &mut TestAppContext) {
+        let fixture = open_thread_with(cx, sample_value("message-page.json"), |daemon| {
+            let thread = sample::<protocol::MessagePage>("message-page.json").messages[0].thread_id;
+            daemon.respond(
+                &format!("POST /api/threads/{}/background/stop", thread.0),
+                204,
+                serde_json::Value::Null,
+            );
+        });
+        let mut task: protocol::Task = row("change-task.json");
+        task.thread_id = fixture.thread;
+        task.background = true;
+        task.started_at = protocol::Timestamp::now();
+        task.status = protocol::TaskStatus::Running;
+        task.description = "watch the log".into();
+        task.summary = Some("ready for changes".into());
+        push(&fixture, 90_501, protocol::Entity::Task(task.clone()), cx);
+        assert!(painted_has(&fixture, "Waiting · 0m", cx));
+        assert!(
+            fixture
+                .view
+                .read_with(cx, |view, _| view.composer.is_some())
+        );
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.click("background-details", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(painted_has(&fixture, "watch the log", cx));
+        assert!(painted_has(&fixture, "ready for changes", cx));
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.click("stop-background", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(fixture.daemon.requests().iter().filter(|r| r.0 == format!("POST /api/threads/{}/background/stop", fixture.thread.0)).count(), 1);
+        task.status = protocol::TaskStatus::Stopped;
+        push(&fixture, 90_502, protocol::Entity::Task(task), cx);
+        assert!(!painted_has(&fixture, "Waiting · 0m", cx));
+        assert!(!painted_has(&fixture, "ready for changes", cx));
+    }
+
+    #[gpui_kit::test]
     fn the_composer_sends_stops_and_shows_the_queue(cx: &mut TestAppContext) {
         let fixture = open_thread_with(cx, sample_value("message-page.json"), |daemon| {
             let thread = sample::<protocol::MessagePage>("message-page.json").messages[0].thread_id;
@@ -2008,6 +2183,24 @@ pub(crate) mod tests {
     }
 
     #[gpui_kit::test]
+    fn retry_loads_a_failed_first_page(cx: &mut TestAppContext) {
+        let fixture = open_thread_with(cx, json!(null), |_| {});
+        assert!(painted_has(&fixture, "Couldn’t load this thread.", cx));
+        fixture.daemon.respond(
+            &format!("GET /api/threads/{}/messages", fixture.thread.0),
+            200,
+            sample_value("message-page.json"),
+        );
+        cx.update_window(fixture.window, |_, w, cx| w.click("retry-page", cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert!(!painted_has(&fixture, "Couldn’t load this thread.", cx));
+        fixture
+            .view
+            .read_with(cx, |v, _| assert!(!v.rows.is_empty()));
+    }
+
+    #[gpui_kit::test]
     fn opening_does_not_fetch_older_pages(cx: &mut TestAppContext) {
         // `has_more: true`, two short messages: nothing to scroll
         let fixture = open_thread(cx);
@@ -2015,6 +2208,52 @@ pub(crate) mod tests {
             .unwrap();
         cx.run_until_parked();
         assert_eq!(before_requests(&fixture), 0);
+    }
+
+    #[gpui_kit::test]
+    fn finding_an_older_message_loads_the_page_without_scrolling(cx: &mut TestAppContext) {
+        let page: protocol::MessagePage = sample("message-page.json");
+        let first = page.messages[0].id;
+        let id = page.messages[0].thread_id.0;
+        let older = older_page(first);
+        let target: MessageId = serde_json::from_value(older["messages"][0]["id"].clone()).unwrap();
+        let fixture = open_thread_with(cx, tall_page(), |d| {
+            d.respond(
+                &format!("POST /api/threads/{id}/find"),
+                200,
+                json!([target]),
+            );
+            d.respond(
+                &format!("GET /api/threads/{id}/messages?before={}", first.0),
+                200,
+                older,
+            );
+        });
+        cx.update_window(fixture.window, |_, w, cx| {
+            let input = fixture.view.update(cx, |v, cx| {
+                v.open_find(w, cx);
+                v.find.as_ref().unwrap().input.clone()
+            });
+            input.update(cx, |input, cx| {
+                input.set_value("older", w, cx);
+                cx.emit(InputEvent::Change)
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(250));
+        cx.run_until_parked();
+        assert_eq!(
+            before_requests(&fixture),
+            1,
+            "{:?}",
+            fixture.daemon.requests()
+        );
+        fixture.view.read_with(cx, |v, cx| {
+            assert!(v.rows.contains(&RowKey::Message(target)));
+            assert_eq!(v.scroller.read(cx).logical_scroll_top().item_ix, 0);
+        });
     }
 
     #[gpui_kit::test]
@@ -2082,6 +2321,30 @@ pub(crate) mod tests {
         question
     }
 
+    #[gpui_kit::test]
+    fn a_subagent_approval_answers_the_right_request(cx: &mut TestAppContext) {
+        let fixture = open_thread(cx);
+        let change: protocol::Change = sample("change-approval.json");
+        let Some(protocol::Entity::Approval(mut row)) = change.row else {
+            panic!("approval sample")
+        };
+        row.thread_id = fixture.thread;
+        row.subagent = Some("Reviewer".into());
+        let id = row.id.0;
+        let route = format!("POST /api/approvals/{id}/answer");
+        fixture.daemon.respond(&route, 204, serde_json::Value::Null);
+        push(&fixture, 90_510, protocol::Entity::Approval(row), cx);
+        click_id(&fixture, format!("approval-{id}-Decline"), cx);
+        let posts: Vec<protocol::AnswerApproval> = fixture
+            .daemon
+            .requests()
+            .into_iter()
+            .filter(|request| request.0 == route)
+            .map(|request| serde_json::from_slice(&request.2).unwrap())
+            .collect();
+        assert_eq!(posts.len(), 1);
+        assert_eq!(posts[0].decision, protocol::ApprovalDecision::Decline);
+    }
     fn open_question_fixture(cx: &mut TestAppContext, answer_status: u16) -> (Fixture, String) {
         let question = two_step_question();
         let route = format!(

@@ -1,6 +1,10 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+pub(crate) fn user_home() -> PathBuf {
+    crate::git::resolved(&platform::user_home().unwrap_or_default())
+}
+
 pub const HOME_FLAG: &str = "--home";
 const DATABASE_FILE: &str = "vekktor.sqlite";
 const DATABASE_PARAMETERS: &str = "mode=rwc&journal_mode=wal&busy_timeout=5000";

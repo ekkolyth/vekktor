@@ -1,0 +1,19 @@
+[
+  {
+    "server": {
+      "name": "docs",
+      "transport": {
+        "kind": "http",
+        "url": "https://example.com/mcp",
+        "oauth": true
+      },
+      "providers": [
+        "claude"
+      ],
+      "source": null,
+      "secret_names": []
+    },
+    "claude": "sign_in_required",
+    "codex": "disabled"
+  }
+]

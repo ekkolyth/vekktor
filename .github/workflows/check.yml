@@ -1,0 +1,116 @@
+name: Check
+on:
+    pull_request:
+        paths:
+            - "crates/**"
+            - ".cargo/**"
+            - "Cargo.*"
+            - "rust-toolchain.toml"
+            - "scripts/**"
+            - ".github/workflows/**"
+permissions:
+    contents: read
+jobs:
+    workspace:
+        runs-on: ubuntu-24.04
+        timeout-minutes: 40
+        env:
+            CARGO_INCREMENTAL: "0"
+            CARGO_BUILD_BUILD_DIR: target
+        steps:
+            - uses: actions/checkout@v7
+              with:
+                  persist-credentials: false
+            - uses: dtolnay/rust-toolchain@stable
+              with:
+                  toolchain: 1.100.1
+                  components: clippy,rustfmt
+            - uses: Swatinem/rust-cache@v2
+            - name: Install desktop and sandbox dependencies
+              run: |
+                  sudo apt-get update
+                  sudo apt-get install -y bubblewrap libasound2-dev libfontconfig-dev libxkbcommon-x11-dev libwayland-dev libssl-dev libxcb-shape0-dev libxcb-xfixes0-dev libvulkan-dev
+            # Ubuntu 24.04 blocks the unprivileged user namespaces bwrap needs.
+            - name: Allow bwrap to create user namespaces
+              run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+            - run: cargo fmt --all --check
+            - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+            - run: cargo build --locked -p test_stubs
+            - name: Run workspace tests with systemd resource limits
+              timeout-minutes: 15
+              run: |
+                  uid=$(id -u)
+                  sudo systemctl start "user@$uid.service"
+                  export XDG_RUNTIME_DIR="/run/user/$uid"
+                  export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+                  systemd-run --user --scope --quiet -p MemoryMax=64M true
+                  cargo test --locked --workspace --no-fail-fast
+
+    # The build jobs run release.yml's build and bundle commands without signing secrets, so a
+    # platform that would fail the release fails the pull request first.
+    build-macos:
+        runs-on: macos-latest
+        timeout-minutes: 60
+        env:
+            CARGO_BUILD_BUILD_DIR: target
+        steps:
+            - uses: actions/checkout@v7
+              with:
+                  persist-credentials: false
+            - uses: dtolnay/rust-toolchain@stable
+              with:
+                  toolchain: 1.100.1
+                  targets: aarch64-apple-darwin
+            - uses: Swatinem/rust-cache@v2
+            - name: Build
+              run: cargo build --release --locked --target aarch64-apple-darwin -p vktr -p vekktord -p vekktor
+            - name: Bundle Vekktor.app into a dmg
+              run: scripts/bundle-macos.sh target/aarch64-apple-darwin/release 0.0.0 dist
+
+    build-linux:
+        runs-on: ubuntu-latest
+        timeout-minutes: 60
+        env:
+            CARGO_BUILD_BUILD_DIR: target
+        steps:
+            - uses: actions/checkout@v7
+              with:
+                  persist-credentials: false
+            - uses: dtolnay/rust-toolchain@stable
+              with:
+                  toolchain: 1.100.1
+                  targets: x86_64-unknown-linux-musl
+            - uses: Swatinem/rust-cache@v2
+            - name: Install cargo-zigbuild
+              run: |
+                  python3 -m venv /tmp/zigvenv
+                  /tmp/zigvenv/bin/pip install --quiet cargo-zigbuild==0.23.0 ziglang==0.16.0
+                  echo "/tmp/zigvenv/bin" >> "$GITHUB_PATH"
+            - name: Build
+              run: cargo zigbuild --release --locked --target x86_64-unknown-linux-musl -p vktr -p vekktord
+            - name: Package the Linux desktop
+              run: |
+                  sudo apt-get update
+                  sudo apt-get install -y libasound2-dev libfontconfig-dev libxkbcommon-x11-dev libwayland-dev libssl-dev libxcb-shape0-dev libxcb-xfixes0-dev libvulkan-dev
+                  cargo build --release --locked -p vekktor -p vktr -p vekktord
+                  scripts/bundle-linux.sh target/release 0.0.0 dist
+
+    build-windows:
+        runs-on: windows-latest
+        timeout-minutes: 60
+        env:
+            CARGO_BUILD_BUILD_DIR: target
+        steps:
+            - uses: actions/checkout@v7
+              with:
+                  persist-credentials: false
+            - uses: dtolnay/rust-toolchain@stable
+              with:
+                  toolchain: 1.100.1
+                  targets: x86_64-pc-windows-msvc
+            - uses: Swatinem/rust-cache@v2
+            - name: Build
+              run: cargo build --release --locked --target x86_64-pc-windows-msvc -p vktr -p vekktord -p vekktor
+            - name: Pack vekktor, vktr and vekktord into an installer
+              shell: pwsh
+              run: scripts/bundle-windows.ps1 target/x86_64-pc-windows-msvc/release 0.0.0 dist

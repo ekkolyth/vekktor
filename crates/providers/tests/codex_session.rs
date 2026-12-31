@@ -41,13 +41,20 @@ impl sandbox::Sandbox for Prefix {
 
 fn config(prefix: Vec<OsString>, resume: Option<String>) -> SessionConfig {
     SessionConfig {
+        thread_id: "01JF0000000000000000000003".parse().unwrap(),
+        permission_revision: 0,
+        model_options: Default::default(),
+        interaction_mode: Default::default(),
+        permission_mode: Default::default(),
         cwd: std::env::temp_dir(),
         sandbox: Arc::new(Prefix(prefix)),
         policy: sandbox::Policy::default(),
         model: "gpt-5.5".into(),
         resume,
+        fork: None,
         instructions: "thread rules".into(),
         mcp: McpConfig {
+            servers: vec![],
             url: "http://127.0.0.1:4000/mcp".into(),
             bearer: "cap".into(),
         },
@@ -91,7 +98,14 @@ async fn start_then_resume() {
         Duration::from_secs(900),
         Some(tempfile::tempdir().unwrap().keep()),
     );
-    let mut session = provider.open(config(prefix, None)).await.unwrap();
+    let mut options = config(prefix, None);
+    options.model_options = protocol::ModelOptions {
+        effort: Some("high".into()),
+        summary: Some("detailed".into()),
+        fast: Some(true),
+        ..Default::default()
+    };
+    let mut session = provider.open(options).await.unwrap();
     let first: Vec<String> = collapse_text(
         session
             .send(prompt("list the files"))
@@ -127,20 +141,31 @@ async fn start_then_resume() {
             "initialized",
             "thread/start",
             "turn/start",
-            "initialize",
-            "initialized",
+            "thread/backgroundTerminals/list",
             "thread/resume",
-            "turn/start"
+            "turn/start",
+            "thread/backgroundTerminals/list"
         ]
     );
+    for turn in sent.iter().filter(|r| r["method"] == "turn/start") {
+        assert_eq!(turn["params"]["effort"], "high");
+        assert_eq!(turn["params"]["summary"], "detailed");
+        assert_eq!(turn["params"]["serviceTier"], "fast");
+    }
     let start = sent.iter().find(|r| r["method"] == "thread/start").unwrap();
-    assert_eq!(start["params"]["approvalPolicy"], "never");
+    assert_eq!(
+        start["params"]["approvalPolicy"],
+        serde_json::json!({"granular":{"mcp_elicitations":true,"request_permissions":false,"rules":false,"sandbox_approval":false,"skill_approval":false}})
+    );
     assert_eq!(start["params"]["sandbox"], "danger-full-access");
     assert_eq!(start["params"]["developerInstructions"], "thread rules");
     let resume = sent
         .iter()
         .find(|r| r["method"] == "thread/resume")
         .unwrap();
+    for key in ["approvalPolicy", "approvalsReviewer", "sandbox"] {
+        assert_eq!(start["params"][key], resume["params"][key]);
+    }
     assert_eq!(
         (
             resume["params"]["threadId"].as_str(),
@@ -544,4 +569,117 @@ async fn a_secret_question_reaches_the_handler_as_secret() {
     let handler = Reply::new(answered(&["React"]));
     ask_turn(&user_input_request(true), Some(Arc::clone(&handler))).await;
     assert!(handler.seen.lock().unwrap()[0].questions[0].is_secret);
+}
+
+#[tokio::test]
+async fn steer_targets_the_bound_turn() {
+    let report = tempfile::NamedTempFile::new().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut replies: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(Path::new(DIR).join("responses.json")).unwrap())
+            .unwrap();
+    replies["turn/steer"] = serde_json::json!({"turnId":replies["turn/start"]["turn"]["id"]});
+    std::fs::write(dir.path().join("responses.json"), replies.to_string()).unwrap();
+    std::fs::copy(
+        Path::new(DIR).join("turn.jsonl"),
+        dir.path().join("turn.jsonl"),
+    )
+    .unwrap();
+    let mut session = stub(Duration::from_secs(5), None)
+        .open(config(
+            vec![
+                dir.path().into(),
+                "--echo-args".into(),
+                report.path().into(),
+            ],
+            None,
+        ))
+        .await
+        .unwrap();
+    assert!(session.steer(prompt("early")).await.is_err());
+    let mut events = session.send(prompt("start")).await.unwrap();
+    while let Some(event) = events.next().await {
+        if matches!(
+            event,
+            ProviderEvent::Text(_) | ProviderEvent::ToolStarted(_)
+        ) {
+            session.steer(prompt("also check tests")).await.unwrap();
+            break;
+        }
+    }
+    let sent = requests(report.path());
+    let steer = sent.iter().find(|r| r["method"] == "turn/steer").unwrap();
+    assert_eq!(
+        steer["params"]["expectedTurnId"],
+        replies["turn/start"]["turn"]["id"]
+    );
+    assert_eq!(steer["params"]["input"][0]["text"], "also check tests");
+}
+
+#[tokio::test]
+async fn stop_uses_the_background_terminal_process_id() {
+    use serde_json::{Value, json};
+    let temp = tempfile::tempdir().unwrap();
+    let folder = temp.path();
+    let fixtures = Path::new(DIR);
+    std::fs::copy(fixtures.join("turn.jsonl"), folder.join("turn.jsonl")).unwrap();
+    std::fs::copy(fixtures.join("resume.jsonl"), folder.join("resume.jsonl")).unwrap();
+    let mut replies: Value =
+        serde_json::from_slice(&std::fs::read(fixtures.join("responses.json")).unwrap()).unwrap();
+    replies["thread/backgroundTerminals/list"] =
+        json!({"data":[{"itemId":"job","processId":"123","cwd":"/tmp","command":"watch"}]});
+    replies["thread/backgroundTerminals/terminate"] = json!({});
+    std::fs::write(folder.join("responses.json"), replies.to_string()).unwrap();
+    let report = folder.join("report");
+    let provider = stub(Duration::from_secs(10), None);
+    let mut session = provider
+        .open(config(
+            vec![folder.into(), "--echo-args".into(), report.clone().into()],
+            None,
+        ))
+        .await
+        .unwrap();
+    let mut events = session.send(prompt("watch")).await.unwrap();
+    let mut found = false;
+    while let Some(event) = events.next().await {
+        if let ProviderEvent::TaskUpdated(task) = &event
+            && task.native_task_id == "job"
+        {
+            assert_eq!(task.process_id.as_deref(), Some("123"));
+            assert_eq!(task.kind, protocol::TaskKind::Command);
+            found = true;
+        } else if event == ProviderEvent::WaitingOnTasks(true) {
+            break;
+        }
+    }
+    assert!(found);
+    let stop = session.task_control();
+    let second = session
+        .send(prompt("next"))
+        .await
+        .unwrap()
+        .collect::<Vec<_>>()
+        .await;
+    assert_eq!(second.last(), Some(&ProviderEvent::Completed));
+    assert!(
+        !second
+            .iter()
+            .any(|e| matches!(e,ProviderEvent::TaskUpdated(t) if t.native_task_id=="job"))
+    );
+    stop(vec!["job".to_string()]).await.unwrap();
+    assert_eq!(
+        requests(&report)
+            .iter()
+            .filter(|r| r["method"] == "initialize")
+            .count(),
+        1
+    );
+    let log = requests(&report);
+    assert!(
+        log.iter()
+            .any(|r| r["method"] == "thread/backgroundTerminals/terminate"
+                && r["params"]["processId"] == "123")
+    );
+    drop(events);
+    session.close().await;
 }

@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Attachment, Checklist, ChecklistAgentRun, ChecklistTask, Message, PrLink, Project,
+    Approval, Attachment, Checklist, ChecklistAgentRun, ChecklistTask, Message, PrLink, Project,
     ProviderStatus, ProviderTask, Question, QueuedMessage, Secret, Task, Thread, Timestamp,
     ToolEvent, Turn, Worktree,
 };
@@ -19,6 +19,7 @@ pub enum Entity {
     QueuedMessage(QueuedMessage),
     Attachment(Attachment),
     Secret(Secret),
+    Approval(Approval),
     Question(Question),
     PrLink(PrLink),
     ProviderStatus(ProviderStatus),
@@ -41,6 +42,7 @@ pub enum EntityKind {
     QueuedMessage,
     Attachment,
     Secret,
+    Approval,
     Question,
     PrLink,
     ProviderStatus,
@@ -63,6 +65,7 @@ impl EntityKind {
             Self::QueuedMessage => "queued_message",
             Self::Attachment => "attachment",
             Self::Secret => "secret",
+            Self::Approval => "approval",
             Self::Question => "question",
             Self::PrLink => "pr_link",
             Self::ProviderStatus => "provider_status",
@@ -87,6 +90,7 @@ impl Entity {
             Self::QueuedMessage(_) => EntityKind::QueuedMessage,
             Self::Attachment(_) => EntityKind::Attachment,
             Self::Secret(_) => EntityKind::Secret,
+            Self::Approval(_) => EntityKind::Approval,
             Self::Question(_) => EntityKind::Question,
             Self::PrLink(_) => EntityKind::PrLink,
             Self::ProviderStatus(_) => EntityKind::ProviderStatus,
@@ -111,6 +115,7 @@ impl Entity {
             Self::QueuedMessage(row) => row.id.to_string(),
             Self::Attachment(row) => row.id.to_string(),
             Self::Secret(row) => row.id.to_string(),
+            Self::Approval(row) => row.id.to_string(),
             Self::Question(row) => row.id.to_string(),
             Self::PrLink(row) => row.id.to_string(),
             Self::ProviderStatus(row) => row.provider.as_str().to_owned(),
@@ -151,6 +156,10 @@ pub struct Change {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum StreamFrame {
+    ToolProgress {
+        id: crate::ToolEventId,
+        progress: String,
+    },
     Change(Change),
     SnapshotRequired,
 }
@@ -159,6 +168,7 @@ impl StreamFrame {
     /// The SSE event name the frame is sent under; its data is the whole frame as JSON.
     pub fn event_name(&self) -> &'static str {
         match self {
+            Self::ToolProgress { .. } => "tool_progress",
             Self::Change(_) => "change",
             Self::SnapshotRequired => "snapshot_required",
         }
@@ -167,6 +177,7 @@ impl StreamFrame {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Snapshot {
+    pub background_tasks: Vec<crate::Task>,
     pub protocol_version: u32,
     pub sequence: i64,
     pub projects: Vec<Project>,
@@ -176,6 +187,7 @@ pub struct Snapshot {
     pub turns: Vec<Turn>,
     pub queued_messages: Vec<QueuedMessage>,
     pub pending_secrets: Vec<Secret>,
+    pub open_approvals: Vec<Approval>,
     pub open_questions: Vec<Question>,
     pub pr_links: Vec<PrLink>,
     pub queued_attachments: Vec<Attachment>,
@@ -189,7 +201,8 @@ pub struct MessagePage {
     pub tool_events: Vec<ToolEvent>,
     pub tasks: Vec<Task>,
     pub attachments: Vec<Attachment>,
-    /// Settled questions created inside the page's time range, oldest first.
+    /// Settled approvals and questions created inside the page's time range, oldest first.
+    pub approvals: Vec<Approval>,
     pub questions: Vec<Question>,
     /// The turns the page's messages belong to.
     pub turns: Vec<Turn>,

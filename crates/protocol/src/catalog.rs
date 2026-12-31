@@ -1,5 +1,4 @@
-//! The models each provider offers, copied from EkkoOS `CODE_MODELS`
-//! (`packages/core/src/code/utils/models.ts`). The daemon refuses any other model id.
+//! Bundled fallback models for runners that have not reported a live catalog.
 
 use crate::Provider;
 

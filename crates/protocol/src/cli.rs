@@ -56,7 +56,9 @@ impl CodexLayout {
     }
 
     pub fn binary(&self, version: &str) -> PathBuf {
-        self.version_dir(version).join("bin").join("codex")
+        self.version_dir(version)
+            .join("bin")
+            .join(platform::exe_name("codex"))
     }
 }
 
@@ -208,7 +210,7 @@ mod tests {
         );
         assert_eq!(
             layout.binary("0.166.0"),
-            Path::new("/h/tools/codex/0.166.0/bin/codex")
+            Path::new("/h/tools/codex/0.166.0/bin").join(platform::exe_name("codex"))
         );
         let active: CodexActive =
             serde_json::from_str(include_str!("../testdata/contracts/cli-codex-active.json"))

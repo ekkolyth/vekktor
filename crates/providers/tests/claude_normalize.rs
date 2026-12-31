@@ -36,7 +36,9 @@ fn turn() {
             "tool_completed toolu_01WaryAiJnPfiJhMsu7SCgJM 200B",
             "tool_started toolu_01LgTkiXoihRe3dyQxKxwguU Write /home/agent/tmp/spike/repo/hello.txt task=None",
             "tool_completed toolu_01LgTkiXoihRe3dyQxKxwguU 134B",
+            r#"result toolu_01LgTkiXoihRe3dyQxKxwguU exit=None diff=Some("+hi")"#,
             "text 178B The directory held two entries before I added anything:",
+            "usage input=Some(95374) output=Some(262) context=Some(49247)",
             "completed",
         ]
     );
@@ -50,6 +52,7 @@ fn interrupt() {
             "session 7593bf5d-4b2e-4558-97f6-06459a5959f6",
             "tool_started toolu_01DspNRdRT23ftuqTVDzNx1h Bash git ls-files; echo ---; find . -path ./.git -prune -o -type f -print task=None",
             "tool_completed toolu_01DspNRdRT23ftuqTVDzNx1h 611B",
+            "usage input=Some(46134) output=Some(93) context=Some(46150)",
             "interrupted",
         ]
     );
@@ -78,6 +81,7 @@ fn error() {
         [
             "session 9cef6b77-912b-46ae-8ef1-66e9c14f721a".to_string(),
             format!("text 145B {line}"),
+            "usage input=Some(0) output=Some(0) context=Some(0)".to_string(),
             format!("failed 145B {line}"),
         ]
     );
@@ -91,6 +95,7 @@ fn usage_limit() {
         [
             "session 9cef6b77-912b-46ae-8ef1-66e9c14f721a".to_string(),
             format!("text 64B {line}"),
+            "usage input=Some(0) output=Some(0) context=Some(0)".to_string(),
             "usage_limit 2026-12-02T00:20:00Z".to_string(), // resetsAt 1796170800 s (usage-limit.jsonl:2)
             format!("failed 64B {line}"),
         ]

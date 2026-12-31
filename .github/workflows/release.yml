@@ -5,6 +5,8 @@ on:
         branches: [main]
         paths:
             - "crates/**"
+            - "scripts/**"
+            - ".cargo/**"
             - "Cargo.toml"
             - "Cargo.lock"
             - "rust-toolchain.toml"
@@ -48,6 +50,7 @@ jobs:
                   app-id: ${{ vars.EKKOLYTH_BOT_APP_ID }}
                   private-key: ${{ secrets.EKKOLYTH_BOT_PRIVATE_KEY }}
                   repositories: vekktor
+                  permission-contents: write
             # main's head, not the triggering sha: runs are serialized, and a
             # rerun after a failed build must see the changesets as already
             # consumed rather than bump the version a second time.
@@ -118,6 +121,13 @@ jobs:
             - name: Build
               run: cargo build --release --target aarch64-apple-darwin -p vktr -p vekktord -p vekktor
             - name: Bundle Vekktor.app into a dmg
+              env:
+                  APPLE_P12: ${{ secrets.APPLE_P12 }}
+                  APPLE_P12_PASSWORD: ${{ secrets.APPLE_P12_PASSWORD }}
+                  APPLE_IDENTITY: ${{ secrets.APPLE_IDENTITY }}
+                  APPLE_ACCOUNT: ${{ secrets.APPLE_ACCOUNT }}
+                  APPLE_TEAM: ${{ secrets.APPLE_TEAM }}
+                  APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
               run: scripts/bundle-macos.sh target/aarch64-apple-darwin/release "${{ needs.prep.outputs.version }}" dist
             - uses: actions/upload-artifact@v7
               with:
@@ -161,6 +171,17 @@ jobs:
                   name: vekktord-x86_64-unknown-linux-musl
                   path: target/x86_64-unknown-linux-musl/release/vekktord
 
+            - name: Package the Linux desktop
+              run: |
+                  sudo apt-get update
+                  sudo apt-get install -y libasound2-dev libfontconfig-dev libxkbcommon-x11-dev libwayland-dev libssl-dev libxcb-shape0-dev libxcb-xfixes0-dev libvulkan-dev
+                  cargo build --release --locked -p vekktor -p vktr -p vekktord
+                  scripts/bundle-linux.sh target/release "${{ needs.prep.outputs.version }}" dist
+            - uses: actions/upload-artifact@v7
+              with:
+                  name: desktop-linux
+                  path: dist/*.deb
+
     build-windows:
         needs: prep
         if: needs.prep.outputs.release == 'true'
@@ -178,6 +199,9 @@ jobs:
               run: cargo build --release --target x86_64-pc-windows-msvc -p vktr -p vekktord -p vekktor
             - name: Pack vekktor, vktr and vekktord into an installer
               shell: pwsh
+              env:
+                  WINDOWS_PFX: ${{ secrets.WINDOWS_PFX }}
+                  WINDOWS_PFX_PASSWORD: ${{ secrets.WINDOWS_PFX_PASSWORD }}
               run: scripts/bundle-windows.ps1 target/x86_64-pc-windows-msvc/release "${{ needs.prep.outputs.version }}" dist
             - uses: actions/upload-artifact@v7
               with:
@@ -193,6 +217,11 @@ jobs:
                   path: dist/Vekktor-${{ needs.prep.outputs.version }}-x86_64-setup.exe
 
     release:
+        permissions:
+            contents: read
+            id-token: write
+            attestations: write
+            artifact-metadata: write
         needs: [prep, build-macos, build-linux, build-windows]
         runs-on: ubuntu-latest
         steps:
@@ -202,6 +231,7 @@ jobs:
                   app-id: ${{ vars.EKKOLYTH_BOT_APP_ID }}
                   private-key: ${{ secrets.EKKOLYTH_BOT_PRIVATE_KEY }}
                   repositories: vekktor
+                  permission-contents: write
 
             - uses: actions/download-artifact@v8
               with:
@@ -217,6 +247,7 @@ jobs:
                   mv artifacts/vekktord-x86_64-pc-windows-msvc/vekktord.exe assets/vekktord-x86_64-pc-windows-msvc.exe
                   mv artifacts/vekktor-dmg-aarch64-apple-darwin/*.dmg assets/
                   mv artifacts/vekktor-setup-x86_64-pc-windows-msvc/*.exe assets/
+                  mv artifacts/desktop-linux/*.deb assets/
                   cd assets && sha256sum vktr-* vekktord-* Vekktor-* > checksums.txt
             - uses: actions/checkout@v7
               with:
@@ -224,6 +255,10 @@ jobs:
                   path: src
                   sparse-checkout: CHANGELOG.md
                   sparse-checkout-cone-mode: false
+            - name: Attest desktop installers
+              uses: actions/attest-build-provenance@v4
+              with:
+                  subject-path: assets/Vekktor-*
             - name: Release notes
               env:
                   VERSION: ${{ needs.prep.outputs.version }}

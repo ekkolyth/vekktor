@@ -420,6 +420,9 @@ async fn recovery_releases_turns_held_by_an_interrupted_update(
     app.post("/api/threads")
         .client(&support::token().await)
         .json(&protocol::CreateThread {
+            model_options: Default::default(),
+            interaction_mode: Default::default(),
+            permission_mode: Default::default(),
             command_id: support::command_id(),
             id: thread,
             project_id: None,
@@ -469,6 +472,9 @@ async fn turns_wait_for_their_providers_update(app: Application) -> laravel::Res
     app.post("/api/threads")
         .client(&support::token().await)
         .json(&protocol::CreateThread {
+            model_options: Default::default(),
+            interaction_mode: Default::default(),
+            permission_mode: Default::default(),
             command_id: support::command_id(),
             id: thread,
             project_id: None,

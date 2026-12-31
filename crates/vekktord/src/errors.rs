@@ -91,6 +91,9 @@ impl NotFound for Secret {
 }
 // The harness answers a missing question with its thread copy
 // (apps/web/convex/db/codeQuestions.ts:103).
+impl NotFound for crate::models::Approval {
+    const NOT_FOUND: &'static str = "Approval not found.";
+}
 impl NotFound for Question {
     const NOT_FOUND: &'static str = "Thread not found.";
 }
@@ -128,6 +131,7 @@ routed_models!(
     QueuedMessage,
     Secret,
     Question,
+    crate::models::Approval,
     Attachment,
     ProviderTask,
 );

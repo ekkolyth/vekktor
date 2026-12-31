@@ -21,6 +21,12 @@ pub(super) fn user_message(
     skills: &[SkillRef],
     checklist_context: &str,
 ) -> Result<UserMessage, &'static str> {
+    if prompt.text.trim() == "/compact"
+        && prompt.images.is_empty()
+        && prompt.attachment_text.is_empty()
+    {
+        return Ok(UserMessage::text("/compact".to_owned()));
+    }
     let mut blocks: Vec<Value> = Vec::new();
     match plan_claude_dispatch(&prompt.text, skills) {
         Some(plan) => {

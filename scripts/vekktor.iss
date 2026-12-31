@@ -41,6 +41,7 @@ CloseApplications=yes
 RestartApplications=no
 
 [Files]
+Source: "{#Output}\windows-sandbox\*"; DestDir: "{app}\windows-sandbox"; Flags: ignoreversion recursesubdirs
 Source: "{#Release}\vekktor.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Release}\vktr.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Release}\vekktord.exe"; DestDir: "{app}"; Flags: ignoreversion

@@ -1,6 +1,6 @@
 use std::fs::Metadata;
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Context, bail};
 use codex_app_server::generated::clientrequest::ThreadDeleteParams;
@@ -31,14 +31,9 @@ pub fn is_provider_session_id(id: &str) -> bool {
         })
 }
 
-fn user_home() -> PathBuf {
-    platform::user_home().unwrap_or_default()
-}
-
 pub fn delete_claude_session(session_id: &str) -> anyhow::Result<()> {
-    let config = std::env::var_os("CLAUDE_CONFIG_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| user_home().join(".claude"));
+    let config =
+        crate::provider_sandbox::prepare(&crate::git::runner_home(), protocol::Provider::Claude)?;
     delete_claude_session_in(&config, session_id)
 }
 
@@ -123,9 +118,9 @@ pub async fn delete_codex_session(session_id: &str) -> anyhow::Result<()> {
     if !is_provider_session_id(session_id) {
         bail!("Invalid Codex session ID.");
     }
-    let client = crate::usage::spawn_codex(&crate::providers_runtime::codex_binary(
-        &crate::git::runner_home(),
-    ))?;
+    let binary = crate::codex_install::executable(&crate::git::runner_home())
+        .context("Managed Codex is not installed.")?;
+    let client = crate::usage::spawn_codex(&binary)?;
     let confirmed = laravel::task::timeout(
         CODEX_DELETE_TIMEOUT_SECONDS.seconds(),
         confirm_codex_delete(&client, session_id),

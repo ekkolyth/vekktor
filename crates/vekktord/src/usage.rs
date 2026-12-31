@@ -361,13 +361,9 @@ pub async fn read(provider: protocol::Provider) -> laravel::Result<()> {
     .await
 }
 
-fn user_home() -> PathBuf {
-    platform::user_home().unwrap_or_default()
-}
-
 /// A bare session: no hooks, no MCP servers, no permission callback. It only reads usage.
-async fn read_claude() -> UsageRead {
-    let cwd = user_home();
+pub(crate) async fn claude_probe(models: bool) -> Option<Value> {
+    let cwd = crate::home::user_home();
     let cli_path = PathBuf::from("claude");
     let temp_dirs = Arc::new(Mutex::new(Vec::new()));
     let wrap_dirs = temp_dirs.clone();
@@ -377,13 +373,15 @@ async fn read_claude() -> UsageRead {
         cwd,
         model: None,
         resume: None,
+        fork: None,
         append_system_prompt: None,
         mcp_config: None,
         hooks: Vec::new(),
         can_use_tool: None,
-        env: Vec::new(),
+        env: provider_sandbox::claude_env().await,
         wrap: Some(Box::new(move |program, args| {
-            let wrapped = provider_sandbox::wrap(&program, &args, &wrap_cwd)?;
+            let wrapped =
+                provider_sandbox::wrap(protocol::Provider::Claude, &program, &args, &wrap_cwd)?;
             if let Some(dir) = wrapped.temp_dir {
                 wrap_dirs.lock().expect("temp dirs lock").push(dir);
             }
@@ -400,7 +398,11 @@ async fn read_claude() -> UsageRead {
     };
     let read = laravel::task::timeout(READ_TIMEOUT_SECONDS.seconds(), async {
         let query = Query::start(options).await?;
-        let response = query.control("get_usage", serde_json::Map::new()).await;
+        let response = if models {
+            Ok(serde_json::json!({"models":query.models(),"commands":query.commands()}))
+        } else {
+            query.control("get_usage", serde_json::Map::new()).await
+        };
         query.close().await;
         response
     })
@@ -410,16 +412,23 @@ async fn read_claude() -> UsageRead {
         tokio::fs::remove_dir_all(dir).await.ok();
     }
     match read {
-        Ok(Ok(response)) => claude_windows(&response),
+        Ok(Ok(response)) => Some(response),
         Ok(Err(error)) => {
-            tracing::warn!(error = %error, "failed to read claude usage");
-            UsageRead::ProbeFailed
+            tracing::warn!(error = %error, "failed to read claude probe");
+            None
         }
         Err(_) => {
-            tracing::warn!("claude usage read timed out");
-            UsageRead::ProbeFailed
+            tracing::warn!("claude probe read timed out");
+            None
         }
     }
+}
+
+async fn read_claude() -> UsageRead {
+    claude_probe(false)
+        .await
+        .as_ref()
+        .map_or(UsageRead::ProbeFailed, claude_windows)
 }
 
 async fn read_codex() -> UsageRead {
@@ -460,9 +469,18 @@ async fn read_codex() -> UsageRead {
 
 /// A sandboxed `codex app-server` in the user's home.
 pub fn spawn_codex(binary: &Path) -> anyhow::Result<CodexClient> {
-    let home = user_home();
-    let command = provider_sandbox::wrap(binary, &["app-server".into()], &home)?;
-    CodexClient::spawn(&command, &home, &[])
+    let home = crate::home::user_home();
+    let command = provider_sandbox::wrap(
+        protocol::Provider::Codex,
+        binary,
+        &["app-server".into()],
+        &home,
+    )?;
+    CodexClient::spawn(
+        &command,
+        &home,
+        &provider_sandbox::env(protocol::Provider::Codex),
+    )
 }
 
 pub async fn initialize_codex(client: &CodexClient) -> anyhow::Result<()> {

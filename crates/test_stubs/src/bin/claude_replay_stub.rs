@@ -61,6 +61,15 @@ fn main() {
         serde_json::from_str(&std::fs::read_to_string(&path).expect("read usage file"))
             .expect("parse usage file")
     });
+    if args.iter().any(|a| a == "--reject-bypass")
+        && args
+            .iter()
+            .any(|a| a == "--permission-mode=bypassPermissions")
+    {
+        eprintln!("bypassPermissions disabled by policy");
+        std::process::exit(1);
+    }
+    args.retain(|a| a != "--reject-bypass");
     let cli = test_stubs::parse_stub_args(args);
     let session_id = cli
         .cli_args

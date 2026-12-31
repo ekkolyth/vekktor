@@ -168,6 +168,7 @@ pub(crate) fn render(
     cx: &App,
 ) -> AnyElement {
     let id = question.id;
+    let dismiss_runner = view.runner.clone();
     let draft = view
         .question_draft
         .as_ref()
@@ -197,6 +198,20 @@ pub(crate) fn render(
                 .test_text(current.header.clone()),
         )
         .child(Label::new(counter).text_color(cx.theme().muted_foreground))
+        .child(
+            Button::new("dismiss-question")
+                .ghost()
+                .small()
+                .label("Dismiss")
+                .on_click(move |_, w, cx| {
+                    runner_client::send(
+                        &dismiss_runner,
+                        runner_client::commands::DismissQuestion::new(id),
+                        w,
+                        cx,
+                    )
+                }),
+        )
         .when(stopped, |header| {
             let resume_view = entity.clone();
             header.child(

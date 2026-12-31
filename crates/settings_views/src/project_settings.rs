@@ -140,6 +140,7 @@ struct ProjectSettings {
     name: Entity<InputState>,
     key: Entity<InputState>,
     path: Entity<InputState>,
+    clone_url: Entity<InputState>,
     setup: Entity<TextareaState>,
     env: Entity<TextareaState>,
     _subscriptions: Vec<Subscription>,
@@ -156,6 +157,7 @@ impl ProjectSettings {
         });
         let name = cx.new(|cx| InputState::new(window, cx));
         let key = cx.new(|cx| InputState::new(window, cx));
+        let clone_url = cx.new(|cx| InputState::new(window, cx).placeholder("HTTPS or SSH URL"));
         let path = cx.new(|cx| InputState::new(window, cx));
         let setup = cx.new(|cx| TextareaState::new(window, cx).auto_grow(3, 10));
         let env = cx.new(|cx| TextareaState::new(window, cx).auto_grow(3, 10));
@@ -183,6 +185,7 @@ impl ProjectSettings {
             name,
             key,
             path,
+            clone_url,
             setup,
             env,
             _subscriptions: subscriptions,
@@ -214,6 +217,8 @@ impl ProjectSettings {
             .update(cx, |input, cx| input.set_value(name, window, cx));
         self.key
             .update(cx, |input, cx| input.set_value(key, window, cx));
+        self.clone_url
+            .update(cx, |input, cx| input.set_value("", window, cx));
         self.path
             .update(cx, |input, cx| input.set_value(path, window, cx));
         self.setup
@@ -285,13 +290,15 @@ impl ProjectSettings {
                 self.send(command, window, cx, close);
             }
             None => {
-                let command = CreateProjectCmd::new(
+                let mut command = CreateProjectCmd::new(
                     self.key.read(cx).value().trim().to_string(),
                     name,
                     self.path.read(cx).value().trim().to_string(),
                     setup_commands,
                     env_globs,
                 );
+                let url = self.clone_url.read(cx).value();
+                command.body.clone_url = (!url.trim().is_empty()).then(|| url.trim().to_owned());
                 self.send(command, window, cx, close);
             }
         }
@@ -377,15 +384,17 @@ impl ProjectSettings {
                                 })),
                         )
                     })
-                    .child(
-                        Button::new(SharedString::from(format!("worktree-remove-{}", id.0)))
-                            .ghost()
-                            .small()
-                            .label("Remove")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.worktree_action(RemoveWorktree::new(id), window, cx)
-                            })),
-                    ),
+                    .when(!worktree.is_main, |row| {
+                        row.child(
+                            Button::new(SharedString::from(format!("worktree-remove-{}", id.0)))
+                                .ghost()
+                                .small()
+                                .label("Remove")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.worktree_action(RemoveWorktree::new(id), window, cx)
+                                })),
+                        )
+                    }),
             )
             .when_some(worktree.setup_error.clone(), |row, error| {
                 row.child(Label::new(error).text_color(cx.theme().muted_foreground))
@@ -450,6 +459,7 @@ impl Render for ProjectSettings {
                                     .disabled(existing.is_some()),
                             ),
                     )
+                    .when(existing.is_none(),|col|col.child(Field::new().label("Clone URL (optional)").description("Leave blank for an existing repository. To clone, enter a new destination folder below.").child(Input::new(&self.clone_url).id("project-clone-url"))))
                     .child(
                         Field::new().label("Folder").child(
                             h_flex()

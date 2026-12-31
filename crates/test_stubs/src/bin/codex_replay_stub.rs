@@ -220,6 +220,10 @@ fn main() {
         if !initialized && method != "initialize" {
             std::process::exit(2);
         }
+        if method == "thread/backgroundTerminals/list" && responses.get(method).is_none() {
+            println!("{}", json!({"id":request["id"],"result":{"data":[]}}));
+            continue;
+        }
         let Some(response) = responses.get(method) else {
             std::process::exit(2)
         };

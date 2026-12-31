@@ -254,6 +254,15 @@ fn message(entity: &Entity<ThreadView>, ix: usize, message_id: MessageId, cx: &A
     let thread = store.thread(view.thread_id);
     let id = message.id.0;
     match message.role {
+        Role::User if message.hidden => Label::new(
+            message
+                .content
+                .strip_prefix(protocol::BACKGROUND_NOTICE)
+                .unwrap_or_default()
+                .to_owned(),
+        )
+        .text_color(cx.theme().muted_foreground)
+        .into_any_element(),
         Role::User => {
             let skills = thread
                 .and_then(|thread| store.provider(thread.provider))
@@ -275,12 +284,20 @@ fn message(entity: &Entity<ThreadView>, ix: usize, message_id: MessageId, cx: &A
                 .id(SharedString::from(format!("message-{id}")))
                 .alignment(MessageAlignment::End)
                 .content(
-                    MessageContent::new().children(attachments).bubble(
-                        Bubble::new()
-                            .alignment(MessageAlignment::End)
-                            .with_variant(BubbleVariant::Muted)
-                            .child(user_text(id, &message.content, &names)),
-                    ),
+                    MessageContent::new()
+                        .children(attachments)
+                        .child(crate::checkpoint_panel::controls(
+                            view,
+                            message,
+                            store.prompt_turn(message.id),
+                            thread.is_some_and(|t| t.worktree_id.is_some()),
+                        ))
+                        .bubble(
+                            Bubble::new()
+                                .alignment(MessageAlignment::End)
+                                .with_variant(BubbleVariant::Muted)
+                                .child(user_text(id, &message.content, &names)),
+                        ),
                 )
                 .into_any_element()
         }
@@ -340,6 +357,23 @@ fn message(entity: &Entity<ThreadView>, ix: usize, message_id: MessageId, cx: &A
                 (turn.usage_limited && turn.assistant_message_id == Some(message.id))
                     .then(|| usage_limit_card::render(&view.runner, thread, turn))
             });
+            use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+            let copy = message.content.clone();
+            let fork_runner = view.runner.clone();
+            let message_id = message.id;
+            let can_fork = !message.streaming && message.error.is_none();
+            let share = format!(
+                "{}\n\n{}",
+                thread.map_or("Vekktor", |t| t.title.as_str()),
+                copy
+            );
+            let links = events
+                .iter()
+                .filter(|event| event.name.to_lowercase().contains("web"))
+                .flat_map(|event| event.preview.iter().chain(event.output.iter()))
+                .flat_map(|text| crate::link_preview::collect_links(text))
+                .filter(|url| !copy.contains(url))
+                .collect::<std::collections::BTreeSet<_>>();
             let column = v_flex()
                 .id(SharedString::from(format!("reply-{id}")))
                 .test_support()
@@ -366,7 +400,32 @@ fn message(entity: &Entity<ThreadView>, ix: usize, message_id: MessageId, cx: &A
                 .when_some(message.error.clone(), |column, error| {
                     column.child(Label::new(error).text_color(cx.theme().danger))
                 })
-                .children(usage_limit);
+                .children(turn.and_then(usage_label).map(|text|Label::new(text).text_color(cx.theme().muted_foreground)))
+                .children(usage_limit)
+                .context_menu(move |menu,_,_|{
+                    let copy=copy.clone();
+                    let share=share.clone();
+                    let runner = fork_runner.clone();
+                    let mut menu = menu.item(PopupMenuItem::new("Copy reply").on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(copy.clone()))
+                    })).item(PopupMenuItem::new("Share as Markdown…").on_click(move |_, window, cx| {
+                        share_reply(share.clone(), window, cx);
+                    }));
+                    if can_fork {
+                        menu = menu.item(PopupMenuItem::new("Fork from this reply").on_click(move |_, window, cx| {
+                            runner_client::send(&runner, runner_client::commands::ForkCmd(protocol::Fork {
+                                command_id: protocol::CommandId::new(),
+                                thread_id: protocol::ThreadId::new(),
+                                message_id,
+                            }), window, cx);
+                        }));
+                    }
+                    for url in &links {
+                        let url=url.clone();
+                        menu=menu.item(PopupMenuItem::new(format!("Source · {url}")).on_click(move |_,_,cx|open_external_link(&url,cx)));
+                    }
+                    menu
+                });
             let mut row = Message::new()
                 .id(SharedString::from(format!("message-{id}")))
                 .alignment(MessageAlignment::Start)
@@ -384,6 +443,35 @@ fn message(entity: &Entity<ThreadView>, ix: usize, message_id: MessageId, cx: &A
     }
 }
 
+fn share_reply(text: String, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) {
+    use gpui_kit::component::{WindowExt as _, notification::Notification};
+    let chosen = cx.prompt_for_new_path(
+        &crate::attachment_preview::download_directory(),
+        Some("reply.md"),
+    );
+    window
+        .spawn(cx, async move |cx| {
+            let Ok(Ok(Some(path))) = chosen.await else {
+                return;
+            };
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+            use std::io::Write as _;
+            let result = options
+                .open(&path)
+                .and_then(|mut file| file.write_all(text.as_bytes()));
+            cx.update(|window, cx| match result {
+                Ok(()) => cx.reveal_path(&path),
+                Err(e) => {
+                    window.push_notification(Notification::error(e.to_string()), cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -407,4 +495,33 @@ mod tests {
             ]
         );
     }
+}
+
+fn usage_label(turn: &protocol::Turn) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(c) = &turn.compaction {
+        parts.push(match (c.before, c.after) {
+            (Some(a), Some(b)) => format!("Context compacted from {a} to {b} tokens"),
+            _ => "Context compacted".to_owned(),
+        });
+    }
+    if let Some(u) = &turn.usage {
+        if let Some(used) = u.context_used {
+            parts.push(match u.context_limit {
+                Some(limit) => format!("Context {used} / {limit}"),
+                None => format!("Context {used}"),
+            });
+        }
+        for (name, count) in [
+            ("input", u.input),
+            ("cached", u.cached),
+            ("output", u.output),
+            ("reasoning", u.reasoning),
+        ] {
+            if let Some(n) = count {
+                parts.push(format!("{n} {name}"));
+            }
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
 }

@@ -12,6 +12,8 @@ path = "src/platform.rs"
 
 [dependencies]
 dunce.workspace = true
+tokio = { workspace = true, features = ["io-util"] }
+serde = { workspace = true, features = ["derive"] }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

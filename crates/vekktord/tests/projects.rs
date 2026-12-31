@@ -10,6 +10,7 @@ use protocol::{
 
 fn create_body(key: &str, path: &str) -> CreateProject {
     CreateProject {
+        clone_url: None,
         command_id: CommandId::new(),
         key: key.into(),
         name: "  EkkoOS  ".into(),
@@ -265,4 +266,48 @@ async fn project_routes_need_a_session(app: Application) {
         .json(create_body("EKK", "/tmp"))
         .await
         .assert_unauthorized();
+}
+
+#[laravel::test(app = support::in_temp_home)]
+async fn main_checkout_is_shared_and_protected_without_origin(
+    app: Application,
+) -> laravel::Result<()> {
+    let repository = support::git_repository().await;
+    support::fixture_git(&repository, &["remote", "remove", "origin"]).await;
+    let token = app::auth::issue_session("tests").await?;
+    app.post("/api/projects")
+        .token(&token)
+        .json(create_body("EKK", &repository.to_string_lossy()))
+        .await
+        .assert_no_content();
+    let project = Project::first_where(Project::key.eq("EKK")).await?.unwrap();
+    assert_eq!(project.default_branch.as_deref(), Some("trunk"));
+    let branches = app
+        .get(&format!("/api/projects/{}/branches", project.id))
+        .token(&token)
+        .await;
+    assert_eq!(branches.json(), serde_json::json!(["trunk"]));
+    let main = app::worktrees::main_checkout(&project).await?;
+    assert!(main.is_main);
+    assert_eq!(main.path.as_deref(), Some(project.path.as_str()));
+    assert_eq!(main.setup_status, app::models::SetupStatus::Ready);
+    assert_eq!(main.id, app::worktrees::main_checkout(&project).await?.id);
+    assert!(app::worktrees::remove(main).await.is_err());
+    assert!(repository.join("README.md").exists());
+    Ok(())
+}
+
+#[laravel::test(app = support::in_temp_home)]
+async fn a_clone_never_overwrites_a_folder(app: Application) -> laravel::Result<()> {
+    let folder = support::git_repository().await;
+    let mut input = create_body("EKK", &folder.to_string_lossy());
+    input.clone_url = Some("https://example.com/example.git".into());
+    let token = app::auth::issue_session("tests").await?;
+    app.post("/api/projects")
+        .token(&token)
+        .json(&input)
+        .await
+        .assert_unprocessable();
+    assert!(folder.join("README.md").exists());
+    Ok(())
 }

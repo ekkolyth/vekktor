@@ -6,6 +6,11 @@ pub fn describe(event: &ProviderEvent) -> String {
     let head = |s: &str| s.lines().next().unwrap_or("").to_string();
     match event {
         ProviderEvent::SessionId(id) => format!("session {id}"),
+        ProviderEvent::Usage(u) => format!(
+            "usage input={:?} output={:?} context={:?}",
+            u.input, u.output, u.context_used
+        ),
+        ProviderEvent::Plan(t) => format!("plan {}B", t.len()),
         ProviderEvent::Text(t) => format!("text {}B {}", t.len(), head(t)),
         ProviderEvent::Thinking(t) => format!("thinking {}B", t.len()),
         ProviderEvent::ToolStarted(s) => format!(
@@ -14,6 +19,14 @@ pub fn describe(event: &ProviderEvent) -> String {
             s.name,
             s.preview.as_deref().map_or("-".to_string(), head),
             s.task_native_id
+        ),
+        ProviderEvent::ToolResultDetails {
+            tool_id,
+            exit_code,
+            diff,
+        } => format!(
+            "result {tool_id} exit={exit_code:?} diff={:?}",
+            diff.as_deref().and_then(|s| s.lines().last())
         ),
         ProviderEvent::ToolCompleted { tool_id, output } => format!(
             "tool_completed {tool_id} {}B",

@@ -378,3 +378,149 @@ async fn a_change_frame_renders_as_the_recorded_stream(_app: Application) -> lar
     }
     Ok(())
 }
+
+#[laravel::test]
+async fn tool_previews_are_redacted_and_only_the_result_replays(
+    _app: Application,
+) -> laravel::Result<()> {
+    use providers::{ProviderEvent, ToolStart};
+    let seeded = support::seed().await?;
+    let mut writer = app::turn_writer::TurnWriter::new(
+        &seeded.turn,
+        &seeded.thread,
+        seeded.assistant_message,
+        vec!["private".into()],
+    );
+    let before = changes::latest_sequence().await?;
+    writer.apply(ProviderEvent::ToolStarted(ToolStart {
+        tool_id: "preview".into(),
+        name: "commandExecution".into(),
+        preview: None,
+        task_native_id: None,
+    }));
+    writer.apply(ProviderEvent::ToolOutput {
+        tool_id: "preview".into(),
+        output: "transient private".into(),
+    });
+    writer.flush().await?;
+    let frames = app::http::handlers::changes::frames(before);
+    tokio::pin!(frames);
+    let id = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(frame) = frames.next().await {
+            if let StreamFrame::ToolProgress { id, progress } = frame
+                && progress.starts_with("transient")
+            {
+                assert!(!progress.contains("private"));
+                return id;
+            }
+        }
+        panic!("stream ended");
+    })
+    .await
+    .unwrap();
+    writer.apply(ProviderEvent::ToolCompleted {
+        tool_id: "preview".into(),
+        output: Some("final".into()),
+    });
+    writer.apply(ProviderEvent::ToolResultDetails {
+        tool_id: "preview".into(),
+        exit_code: Some(7),
+        diff: Some("+private".into()),
+    });
+    writer.flush().await?;
+    let row = app::models::ToolEvent::find(id.0).await?.unwrap();
+    assert_eq!(row.exit_code, Some(7));
+    assert!(row.progress.is_none());
+    assert_eq!(row.output.as_deref(), Some("final"));
+    assert!(!row.diff.unwrap().contains("private"));
+    let history = serde_json::to_string(&changes::after(before, 500).await?)?;
+    assert!(!history.contains("transient"));
+    assert!(history.contains("final"));
+    Ok(())
+}
+
+#[laravel::test]
+async fn turn_usage_and_compaction_survive_separate_flushes(
+    _app: Application,
+) -> laravel::Result<()> {
+    let seeded = support::seed().await?;
+    let mut writer = app::turn_writer::TurnWriter::new(
+        &seeded.turn,
+        &seeded.thread,
+        seeded.assistant_message,
+        vec![],
+    );
+    writer.apply(providers::ProviderEvent::Compacted(protocol::Compaction {
+        before: Some(1200),
+        after: None,
+    }));
+    writer.flush().await?;
+    writer.apply(providers::ProviderEvent::Usage(protocol::TurnUsage {
+        input: Some(300),
+        cached: Some(100),
+        output: Some(20),
+        reasoning: None,
+        context_used: Some(320),
+        context_limit: Some(200000),
+    }));
+    writer.flush().await?;
+    let row = app::models::Turn::find_or_fail(seeded.turn.id).await?;
+    let turn = protocol::Turn::from(&row);
+    assert_eq!(turn.usage.unwrap().cached, Some(100));
+    assert_eq!(
+        turn.compaction,
+        Some(protocol::Compaction {
+            before: Some(1200),
+            after: Some(320)
+        })
+    );
+    Ok(())
+}
+
+#[laravel::test]
+async fn revocation_ends_an_open_stream(app: Application) -> laravel::Result<()> {
+    app::auth::issue_session("test").await?;
+    let id = app::models::RunnerSession::query()
+        .first()
+        .await?
+        .unwrap()
+        .id;
+    let mut stream = std::pin::pin!(app::http::handlers::changes::session_frames(0, id));
+    record_many(1).await?;
+    assert!(stream.next().await.is_some());
+    app.command("session:revoke --all").await;
+    assert!(
+        tokio::time::timeout(Duration::from_secs(8), stream.next())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    Ok(())
+}
+
+#[laravel::test(app = support::in_temp_home)]
+async fn background_work_survives_completion_but_fails_on_restart() -> laravel::Result<()> {
+    let seed = support::seed().await?;
+    let mut task = seed.task;
+    update!(task {
+        background: true,
+        status: app::models::TaskStatus::Running
+    })
+    .await?;
+    app::threads::finish_turn(seed.turn, app::threads::TurnEnd::Completed).await?;
+    let snapshot = app::http::handlers::snapshot::build().await?;
+    assert_eq!(snapshot.background_tasks.len(), 1);
+    assert_eq!(snapshot.background_tasks[0].id.0, task.id);
+    app::turns::recover().await?;
+    assert_eq!(
+        app::models::Task::find_or_fail(task.id).await?.status,
+        app::models::TaskStatus::Failed
+    );
+    assert!(
+        app::http::handlers::snapshot::build()
+            .await?
+            .background_tasks
+            .is_empty()
+    );
+    Ok(())
+}

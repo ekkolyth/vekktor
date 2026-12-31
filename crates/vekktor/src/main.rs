@@ -4,6 +4,7 @@
 
 mod assets;
 mod keymap;
+mod logging;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -16,6 +17,7 @@ use runner_client::runner_list::{RunnerList, client_file_path};
 use runner_client::{Connector, RunnerConfig, RunnerKind};
 
 fn main() {
+    logging::init();
     // The full Lucide catalog (the views use icons outside Kit's default bundle) plus the
     // harness logos.
     let app = gpui_kit::application().with_assets(assets::VekktorAssets);

@@ -12,6 +12,9 @@ async fn running_thread(app: &Application) -> laravel::Result<(Thread, String)> 
     let token = support::token().await;
     let id = ThreadId(laravel::str::Ulid::new());
     let body = protocol::CreateThread {
+        model_options: Default::default(),
+        interaction_mode: Default::default(),
+        permission_mode: Default::default(),
         command_id: support::command_id(),
         id,
         project_id: None,
@@ -460,5 +463,170 @@ async fn the_tools_describe_references_and_files(app: Application) -> laravel::R
         description("secret_file"),
         "Write a secret to a file only you can read, from a reference a request_secret follow-up gave. Returns {\"path\": ...}. Read the file inside the command that needs it and never print it; the file is deleted when your turn ends."
     );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[laravel::test(app = support::in_temp_home)]
+async fn gateway_checks_the_provider_and_runs_a_stdio_exchange(
+    app: Application,
+) -> laravel::Result<()> {
+    let _queue = queue::fake();
+    let token = support::token().await;
+    let (_, capability) = running_thread(&app).await?;
+    let path = "/api/mcp/up/demo";
+    let init = json!({"jsonrpc":"2.0","id":1,"method":"initialize"});
+    let save = |providers: Vec<Provider>| protocol::ChangeMcp {
+        command_id: support::command_id(),
+        action: protocol::McpAction::Save {
+            server: protocol::McpServer {
+                name: "demo".into(),
+                source: None,
+                secret_names: vec![],
+                providers,
+                transport: protocol::McpTransport::Stdio {
+                    command: "/bin/sh".into(),
+                    args: vec![
+                        "-c".into(),
+                        r#"read -r request; echo '{"jsonrpc":"2.0","id":1,"result":{}}'"#.into(),
+                    ],
+                },
+            },
+            secrets: None,
+        },
+    };
+    for (providers, status) in [
+        (vec![Provider::Codex], 401),
+        (vec![Provider::Claude], 200),
+        (vec![], 401),
+    ] {
+        app.post("/api/mcp-servers")
+            .client(&token)
+            .json(&save(providers))
+            .await
+            .assert_no_content();
+        app.post(path)
+            .header("authorization", &format!("Bearer {capability}"))
+            .json(&init)
+            .await
+            .assert_status(status);
+    }
+    app.post(path)
+        .header("authorization", "Bearer unknown")
+        .json(&init)
+        .await
+        .assert_status(401);
+    app.post("/api/mcp-servers")
+        .client(&token)
+        .json(&protocol::ChangeMcp {
+            command_id: support::command_id(),
+            action: protocol::McpAction::Remove {
+                name: "demo".into(),
+            },
+        })
+        .await
+        .assert_no_content();
+    Ok(())
+}
+
+#[laravel::test(app = support::in_temp_home)]
+async fn gateway_does_not_forward_the_thread_bearer_or_share_sessions(
+    app: Application,
+) -> laravel::Result<()> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let _queue = queue::fake();
+    let token = support::token().await;
+    let (_, first) = running_thread(&app).await?;
+    let (_, other) = running_thread(&app).await?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/mcp", listener.local_addr()?);
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buf = [0; 4096];
+        let n = stream.read(&mut buf).await.unwrap();
+        let request = String::from_utf8_lossy(&buf[..n]).to_lowercase();
+        assert!(!request.contains("authorization:"));
+        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: session-a\r\nContent-Length: 2\r\n\r\n{}").await.unwrap();
+    });
+    app.post("/api/mcp-servers")
+        .client(&token)
+        .json(&protocol::ChangeMcp {
+            command_id: support::command_id(),
+            action: protocol::McpAction::Save {
+                server: protocol::McpServer {
+                    name: "remote".into(),
+                    source: None,
+                    secret_names: vec![],
+                    providers: vec![Provider::Claude],
+                    transport: protocol::McpTransport::Http { url, oauth: false },
+                },
+                secrets: None,
+            },
+        })
+        .await
+        .assert_no_content();
+    let path = "/api/mcp/up/remote";
+    app.post(path)
+        .header("authorization", &format!("Bearer {first}"))
+        .json(&json!({"method":"initialize"}))
+        .await
+        .assert_status(200);
+    server.await.unwrap();
+    app.post(path)
+        .header("authorization", &format!("Bearer {other}"))
+        .header("mcp-session-id", "session-a")
+        .json(&json!({"method":"tools/list"}))
+        .await
+        .assert_status(404);
+    Ok(())
+}
+
+#[laravel::test(app = support::in_temp_home)]
+async fn missing_oauth_grant_opens_one_sign_in_card(app: Application) -> laravel::Result<()> {
+    let _queue = queue::fake();
+    let token = support::token().await;
+    let (_, capability) = running_thread(&app).await?;
+    app.post("/api/mcp-servers")
+        .client(&token)
+        .json(&support::sample("mcp-change.json"))
+        .await
+        .assert_no_content();
+    for _ in 0..2 {
+        app.post("/api/mcp/up/docs")
+            .header("authorization", &format!("Bearer {capability}"))
+            .json(&json!({"method":"initialize"}))
+            .await
+            .assert_status(401);
+    }
+    let rows = app::models::Approval::query().get().await?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].prompt, "Sign in to docs");
+    Ok(())
+}
+
+#[laravel::test(app = support::in_temp_home)]
+async fn canvas_accepts_one_choice_on_its_private_link(app: Application) -> laravel::Result<()> {
+    let _queue = queue::fake();
+    let (thread, bearer) = running_thread(&app).await?;
+    let session = connect(&app, &bearer).await;
+    let (_,reply)=rpc(&app,&bearer,Some(&session),json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"publish_canvas","arguments":{"title":"Layout","html":"<button data-choice='A'>A</button>","waiting":true}}})).await;
+    let page = Thread::find_or_fail(thread.id)
+        .await?
+        .canvas
+        .unwrap_or_else(|| panic!("{reply:?}"));
+    let path = format!("/api/canvas/{}/{}", thread.id, page.url);
+    let screen = app.get(&path).await;
+    screen.assert_ok();
+    assert!(screen.text().contains("sandbox=\"allow-scripts\""));
+    let choices = json!({"choices":["A"]});
+    app.post(&path).json(&choices).await.assert_status(404);
+    app.post(&path)
+        .header("X-Canvas", "1")
+        .json(&choices)
+        .await
+        .assert_no_content();
+    app.get(&path).await.assert_status(404);
+    let queued = app::models::QueuedMessage::query().first().await?.unwrap();
+    assert_eq!(queued.content, "On \"Layout\", I chose A.");
     Ok(())
 }

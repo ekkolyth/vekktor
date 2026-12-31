@@ -149,12 +149,13 @@ async fn the_probe_finds_the_branch_pr_from_outside_the_worktree(
     let seeded = support::seed().await?;
     seeded.pr_link.clone().delete().await?;
     let processes = process::fake()
+        .with("git * symbolic-ref --quiet --short HEAD", "renamed\n")
         .with(
             "git * remote get-url origin",
             "git@github.com:ekkolyth/ekko-os.git\n",
         )
         .with(
-            "gh pr list --repo ekkolyth/ekko-os --head EKK-T/01jf0000 *",
+            "gh pr list --repo ekkolyth/ekko-os --head renamed *",
             r#"[{"number":9,"url":"https://github.com/ekkolyth/ekko-os/pull/9","state":"MERGED"}]"#,
         );
     app::pr_links::probe_branch(ThreadId(seeded.thread.id)).await?;

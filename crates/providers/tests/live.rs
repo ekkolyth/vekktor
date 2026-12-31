@@ -55,13 +55,20 @@ async fn temp_repo() -> (tempfile::TempDir, PathBuf) {
 
 fn config(cwd: PathBuf, model: &str, mcp_url: String) -> SessionConfig {
     SessionConfig {
+        thread_id: "01JF0000000000000000000003".parse().unwrap(),
+        permission_revision: 0,
+        model_options: Default::default(),
+        interaction_mode: Default::default(),
+        permission_mode: Default::default(),
         cwd,
         sandbox: Arc::new(PassThrough),
         policy: sandbox::Policy::default(),
         model: model.into(),
         resume: None,
+        fork: None,
         instructions: String::new(),
         mcp: McpConfig {
+            servers: vec![],
             url: mcp_url,
             bearer: "live-test".into(),
         },
@@ -114,7 +121,7 @@ async fn codex_replies_pong_and_reaches_its_mcp_server() {
         listener.local_addr().unwrap().port()
     );
     let provider = CodexProvider::new(Arc::new(|| Some("codex".into())));
-    reply_with_pong(&provider, config(cwd, "gpt-5.5", url)).await;
+    reply_with_pong(&provider, config(cwd, "gpt-6-luna", url)).await;
     // proves Codex took the `mcp_servers.vekktor.*` settings from its command line
     assert!(
         listener.accept().is_ok(),

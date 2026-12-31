@@ -44,6 +44,7 @@ fn turn() {
             "text 59B I’ll list the current directory, then create `hello.txt`.",
             r#"tool_started exec-b5a87a75-279d-4ec4-a051-57bfb2244dd1 commandExecution /bin/bash -lc "ls -A1 task=None"#,
             "tool_completed exec-b5a87a75-279d-4ec4-a051-57bfb2244dd1 18B",
+            r#"result exec-b5a87a75-279d-4ec4-a051-57bfb2244dd1 exit=Some(0) diff=None"#,
             "text 124B The directory contained `.git/` and `README.md`.",
             "completed",
         ]
@@ -59,6 +60,7 @@ fn resume() {
             "text 65B I’ll list the directory, then ensure `hello.txt` contains `hi`.",
             r#"tool_started exec-9c9794f5-9438-4ff0-b75b-d3f83cf955b9 commandExecution /bin/bash -lc "ls -A1 && printf 'hi\\n' > hello.txt && cat hello.txt" task=None"#,
             "tool_completed exec-9c9794f5-9438-4ff0-b75b-d3f83cf955b9 28B",
+            r#"result exec-9c9794f5-9438-4ff0-b75b-d3f83cf955b9 exit=Some(0) diff=None"#,
             "text 167B The directory contained `.git/`, `README.md`, and `hello.txt`.",
             "completed",
         ]
@@ -105,9 +107,14 @@ fn child_transcripts_keep_file_search_and_dynamic_tools() {
     let mut child = CodexNormalizer::child();
     let mut root = CodexNormalizer::root();
     let mut child_events = Vec::new();
-    for frame in &frames[frames.len() - 3..] {
+    for (index, frame) in frames[frames.len() - 3..].iter().enumerate() {
         child_events.extend(child.apply(frame, false, NOW));
-        assert!(root.apply(frame, false, NOW).is_empty());
+        let events = root.apply(frame, false, NOW);
+        if index != 1 {
+            assert!(events.is_empty());
+            continue;
+        }
+        assert!(events.iter().any(|event| matches!(event,ProviderEvent::ToolResultDetails {tool_id,diff:Some(diff),..} if tool_id=="patch" && diff.ends_with("+Updated text"))));
     }
     let completed: Vec<_> = child_events
         .iter()
@@ -222,4 +229,30 @@ fn non_retry_error_fails_and_retry_does_not() {
         normalizer.apply(&error(false), false, NOW),
         [ProviderEvent::Failed("Child failed".into())]
     );
+}
+
+#[test]
+fn live_output_accumulates_until_command_completion() {
+    let mut root = CodexNormalizer::root();
+    let id = "exec-b5a87a75-279d-4ec4-a051-57bfb2244dd1";
+    for frame in notifications("turn.jsonl") {
+        if root
+            .apply(&frame, false, NOW)
+            .iter()
+            .any(|event| matches!(event,ProviderEvent::ToolStarted(s) if s.tool_id==id))
+        {
+            for (delta, expected) in [("one", "one"), (" two", "one two")] {
+                let frame=serde_json::from_value(serde_json::json!({"method":"item/commandExecution/outputDelta","params":{"threadId":"thread","turnId":"turn","itemId":id,"delta":delta}})).unwrap();
+                assert_eq!(
+                    root.apply(&frame, false, NOW),
+                    [ProviderEvent::ToolOutput {
+                        tool_id: id.into(),
+                        output: expected.into()
+                    }]
+                );
+            }
+            return;
+        }
+    }
+    panic!("missing command");
 }

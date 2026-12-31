@@ -52,6 +52,9 @@ fn invalid_ids_and_symlinked_projects_are_refused() {
 
 fn create_body(id: ThreadId) -> protocol::CreateThread {
     protocol::CreateThread {
+        model_options: Default::default(),
+        interaction_mode: Default::default(),
+        permission_mode: Default::default(),
         command_id: support::command_id(),
         id,
         project_id: None,
@@ -418,5 +421,25 @@ async fn a_failing_session_close_keeps_retrying(app: Application) -> laravel::Re
             .assert_step_tries("close session", tries);
     }
     assert!(Thread::find(thread.id).await?.is_some());
+    Ok(())
+}
+
+#[laravel::test]
+async fn only_archives_older_than_a_week_are_purged(app: Application) -> laravel::Result<()> {
+    use laravel::model::update;
+    let _queue = queue::fake();
+    let workflows = workflow::fake();
+    let token = support::token().await;
+    let id = archived_chat(&app, &token).await;
+    app::thread_lifecycle::purge().await?;
+    let mut thread = Thread::find_or_fail(id.0).await?;
+    assert!(thread.deleted_at.is_none());
+    let old = laravel::now().timestamp() - laravel::time::SignedDuration::from_hours(169);
+    update!(thread {
+        archived_at: Some(old)
+    })
+    .await?;
+    app::thread_lifecycle::purge().await?;
+    workflows.assert_started_where::<DeleteThread>(|run| run.thread_id == id);
     Ok(())
 }

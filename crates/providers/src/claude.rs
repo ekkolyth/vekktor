@@ -8,7 +8,6 @@ use crate::checklist::{
 use crate::{
     ChecklistTurn, ProcessIdentity, Prompt, Provider, ProviderEvent, Session, SessionConfig,
     messages::{AGENT_EXITED, AGENT_OVERSIZED_FRAME, AGENT_STOPPED_RESPONDING, FAILED_TO_RUN_TURN},
-    process,
     questions::{
         self, AskHandler, AskReply, AskRequest, DISMISSED_MESSAGE, QUESTION_INVALID,
         QUESTIONS_UNAVAILABLE, UNANSWERED_CAPABILITY,
@@ -40,11 +39,38 @@ use tokio::{sync::Notify, time::timeout};
 
 pub mod normalize;
 mod prompt;
+mod routes;
 
 const MAX_FRAME_BYTES: usize = 2 * 1024 * 1024;
 const STDERR_LINES: usize = 20;
 const STDERR_LINE_CHARS: usize = 16 * 1024;
 const STDERR_TAIL_CHARS: usize = 2_000;
+
+fn key_entry(root: &std::path::Path) -> keyring::Result<keyring::Entry> {
+    keyring::Entry::new("Vekktor Claude API key", &root.to_string_lossy())
+}
+
+pub async fn api_key(root: PathBuf) -> Option<String> {
+    tokio::task::spawn_blocking(move || key_entry(&root)?.get_password())
+        .await
+        .ok()?
+        .ok()
+}
+
+pub async fn change_key(root: PathBuf, key: Option<String>) -> anyhow::Result<()> {
+    tokio::task::spawn_blocking(move || {
+        let entry = key_entry(&root)?;
+        match key {
+            Some(value) => entry.set_password(&value),
+            None => match entry.delete_credential() {
+                Err(keyring::Error::NoEntry) => Ok(()),
+                other => other,
+            },
+        }
+    })
+    .await??;
+    Ok(())
+}
 
 pub struct ClaudeProvider {
     pub bin: PathBuf,
@@ -74,13 +100,34 @@ impl Provider for ClaudeProvider {
     fn open(&self, config: SessionConfig) -> BoxFuture<'static, anyhow::Result<Box<dyn Session>>> {
         let bin = self.bin.clone();
         let stall = self.stall;
+        let home = self.home.clone();
         let skills_root = self
             .home
             .clone()
             .or_else(platform::user_home)
             .map(|home| home.join(CLAUDE_ROOT));
         async move {
-            let session = ClaudeSession::open(bin, stall, skills_root, config).await?;
+            let mut session = ClaudeSession::open(
+                bin.clone(),
+                stall,
+                skills_root.clone(),
+                home.clone(),
+                config.clone(),
+            )
+            .await?;
+            if session.query.is_none()
+                && config.permission_mode == protocol::PermissionMode::FullAccess
+                && config.interaction_mode != protocol::InteractionMode::Plan
+                && bypass_refused(&stderr_tail_or(&session.stderr, ""))
+            {
+                Box::new(session).close().await;
+                tracing::warn!(
+                    "Claude refused full access at startup, retrying with supervised permissions"
+                );
+                let mut supervised = config;
+                supervised.permission_mode = protocol::PermissionMode::Supervised;
+                session = ClaudeSession::open(bin, stall, skills_root, home, supervised).await?;
+            }
             Ok(Box::new(session) as Box<dyn Session>)
         }
         .boxed()
@@ -105,6 +152,8 @@ const ASK_USER_QUESTION: &str = "AskUserQuestion";
 /// What `can_use_tool` reads of the turn that streams: the CLI calls it out of band.
 #[derive(Default)]
 struct Questions {
+    planning: bool,
+    plan: Mutex<Option<String>>,
     handler: Mutex<Option<Arc<dyn AskHandler>>>,
     /// questions the handler has not answered yet; the CLI is silent while it waits
     open: AtomicUsize,
@@ -115,6 +164,7 @@ struct Questions {
 impl Questions {
     fn clear_handler(&self) {
         *self.handler.lock().expect("questions lock") = None;
+        *self.plan.lock().expect("plan lock") = None;
     }
 }
 
@@ -139,7 +189,8 @@ struct ClaudeSession {
     questions: Arc<Questions>,
     /// `None` when the CLI exited before it answered `initialize`
     query: Option<Query>,
-    messages: Arc<tokio::sync::Mutex<Messages>>,
+    routes: Arc<Mutex<routes::Routes>>,
+    first: Mutex<Option<Messages>>,
     shared: Arc<Shared>,
     stderr: StderrTail,
     temp_dirs: Arc<Mutex<Vec<PathBuf>>>,
@@ -157,7 +208,7 @@ struct TurnControl {
     stop: Notify,
     has_tasks: AtomicBool,
     interrupted: AtomicBool,
-    group: Option<u32>,
+    group: Arc<platform::ProcessGroup>,
 }
 
 impl ClaudeSession {
@@ -165,6 +216,7 @@ impl ClaudeSession {
         bin: PathBuf,
         stall: Duration,
         skills_root: Option<PathBuf>,
+        home: Option<PathBuf>,
         config: SessionConfig,
     ) -> anyhow::Result<Self> {
         let stderr = StderrTail::default();
@@ -177,18 +229,36 @@ impl ClaudeSession {
         );
         let ring = Arc::clone(&stderr);
         let hook_turn = HookTurnSlot::default();
-        let questions = Arc::new(Questions::default());
-        let options = Options {
+        let planning = config.interaction_mode == protocol::InteractionMode::Plan;
+        let questions = Arc::new(Questions {
+            planning,
+            ..Default::default()
+        });
+        let selected = config.model_options;
+        let model = if selected.context_tokens == Some(1_000_000) && !config.model.ends_with("[1m]")
+        {
+            format!("{}[1m]", config.model)
+        } else {
+            config.model
+        };
+        let mut servers = serde_json::Map::new();
+        for (name, url) in std::iter::once(("vekktor", config.mcp.url.clone())).chain(
+            config
+                .mcp
+                .servers
+                .iter()
+                .map(|name| (name.as_str(), format!("{}/up/{name}", config.mcp.url))),
+        ) {
+            servers.insert(name.to_owned(),serde_json::json!({"type":"http","url":url,"headers":{"Authorization":"Bearer ${VKTR_MCP_BEARER}"}}));
+        }
+        let mut options = Options {
             cli_path: bin,
             cwd: config.cwd,
-            model: Some(config.model),
+            model: Some(model),
             resume: config.resume,
+            fork: config.fork,
             append_system_prompt: (!config.instructions.is_empty()).then_some(config.instructions),
-            mcp_config: Some(serde_json::json!({"mcpServers": {"vekktor": {
-                "type": "http",
-                "url": config.mcp.url,
-                "headers": {"Authorization": format!("Bearer {}", config.mcp.bearer)},
-            }}})),
+            mcp_config: Some(serde_json::json!({"mcpServers":servers})),
             hooks: checklist_hooks(&hook_turn),
             can_use_tool: Some(can_use_tool(&questions)),
             // without the first, the first request goes out before the MCP servers connect and
@@ -199,7 +269,24 @@ impl ClaudeSession {
             ]
             .map(|(name, value)| (name.into(), value.into()))
             .into(),
-            wrap: Some(Box::new(move |program, args| {
+            wrap: Some(Box::new(move |program, mut args| {
+                let mut settings = serde_json::Map::new();
+                if let Some(effort) = &selected.effort {
+                    args.push(format!("--effort={effort}").into());
+                }
+                if let Some(fast) = selected.fast {
+                    settings.insert("fastMode".into(), json!(fast));
+                }
+                if let Some(thinking) = selected.thinking {
+                    settings.insert("alwaysThinkingEnabled".into(), json!(thinking));
+                }
+                if selected.thinking != Some(false) {
+                    args.push("--thinking-display=summarized".into());
+                }
+                if !settings.is_empty() {
+                    args.push("--settings".into());
+                    args.push(Value::Object(settings).to_string().into());
+                }
                 let wrapped = sandbox.wrap(&program, &args, &cwd, &policy)?;
                 if let Some(dir) = wrapped.temp_dir {
                     wrap_dirs.lock().expect("temp dirs lock").push(dir);
@@ -210,7 +297,16 @@ impl ClaudeSession {
                     env_remove: wrapped.env_remove,
                 })
             })),
-            permission_mode: Some(PermissionMode::BypassPermissions),
+            permission_mode: Some(if planning {
+                PermissionMode::Plan
+            } else {
+                match config.permission_mode {
+                    protocol::PermissionMode::Supervised => PermissionMode::Default,
+                    protocol::PermissionMode::AutoAcceptEdits => PermissionMode::AcceptEdits,
+                    protocol::PermissionMode::Auto => PermissionMode::Auto,
+                    protocol::PermissionMode::FullAccess => PermissionMode::BypassPermissions,
+                }
+            }),
             forward_subagent_text: true,
             max_buffer_size: MAX_FRAME_BYTES,
             stderr: Some(Arc::new(move |line| {
@@ -222,6 +318,17 @@ impl ClaudeSession {
             })),
         };
 
+        options
+            .env
+            .push(("VKTR_MCP_BEARER".into(), config.mcp.bearer.into()));
+        if let Some(home) = home {
+            if let Some(key) = api_key(home.clone()).await {
+                options.env.push(("ANTHROPIC_API_KEY".into(), key.into()));
+            }
+            options
+                .env
+                .extend(crate::home_env(protocol::Provider::Claude, &home));
+        }
         let (query, messages) = match Query::start(options).await {
             Ok(query) => {
                 let messages = query.messages().boxed();
@@ -231,6 +338,8 @@ impl ClaudeSession {
             Err(Error::ProcessExited { .. }) => (None, stream::empty().boxed()),
             Err(error) => return Err(error.into()),
         };
+        let routes = routes::Routes::start(messages);
+        let first = Some(routes.lock().expect("Claude routes").subscribe());
         Ok(Self {
             hook_turn,
             questions,
@@ -239,7 +348,8 @@ impl ClaudeSession {
                 turn: Mutex::new(None),
             }),
             query,
-            messages: Arc::new(tokio::sync::Mutex::new(messages)),
+            routes,
+            first: Mutex::new(first),
             stderr,
             temp_dirs,
             stall,
@@ -289,7 +399,12 @@ impl Session for ClaudeSession {
                 Ok(message) => message,
                 Err(failure) => return Ok(self.failed_stream(failure.to_owned())),
             };
-            let messages = Arc::clone(&self.messages).lock_owned().await;
+            let messages = self
+                .first
+                .get_mut()
+                .expect("first Claude stream")
+                .take()
+                .unwrap_or_else(|| self.routes.lock().expect("Claude routes").subscribe());
             if let Err(error) = query.send(message).await {
                 self.shared.reusable.store(false, Ordering::SeqCst);
                 let failure = match error {
@@ -302,7 +417,7 @@ impl Session for ClaudeSession {
                 stop: Notify::new(),
                 has_tasks: AtomicBool::new(false),
                 interrupted: AtomicBool::new(false),
-                group: query.pid(),
+                group: query.process_group(),
             });
             *self.shared.turn.lock().expect("turn lock") = Some(Arc::clone(&control));
             let checklist = checklist_turn
@@ -310,6 +425,8 @@ impl Session for ClaudeSession {
             let turn = Turn {
                 checklist,
                 messages,
+                routes: self.routes.clone(),
+                detached: false,
                 normalizer: ClaudeNormalizer::new(),
                 pending: VecDeque::new(),
                 done: false,
@@ -335,6 +452,38 @@ impl Session for ClaudeSession {
         .boxed()
     }
 
+    fn task_control(&self) -> crate::StopTasks {
+        let stop = Arc::new(self.query.as_ref().map(Query::task_stopper));
+        Box::new(move |ids| {
+            let stop = stop.clone();
+            async move {
+                let stop = stop
+                    .as_ref()
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("Claude session ended"))?;
+                for id in ids {
+                    stop(id).await?;
+                }
+                Ok(())
+            }
+            .boxed()
+        })
+    }
+
+    fn stop_background(&mut self, ids: Vec<String>) -> BoxFuture<'_, anyhow::Result<()>> {
+        async move {
+            let query = self
+                .query
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("Claude session ended"))?;
+            for id in ids {
+                query.stop_task(&id).await?;
+            }
+            Ok(())
+        }
+        .boxed()
+    }
+
     fn interrupt(&mut self) -> BoxFuture<'_, anyhow::Result<()>> {
         async move {
             let turn = self.shared.turn.lock().expect("turn lock").clone();
@@ -347,7 +496,7 @@ impl Session for ClaudeSession {
                 // an interrupt request would stop only the foreground work, so subagents keep
                 // running; the lineage goes with its process group
                 self.shared.reusable.store(false, Ordering::SeqCst);
-                process::kill_group(turn.group);
+                turn.group.kill().ok();
                 turn.stop.notify_one();
                 return Ok(());
             }
@@ -403,8 +552,7 @@ impl Session for ClaudeSession {
     }
 
     fn process_group_id(&self) -> Option<ProcessIdentity> {
-        let pid = i32::try_from(self.query.as_ref()?.pid()?).ok()?;
-        process::identity(pid)
+        self.query.as_ref()?.process_group().identity()
     }
 }
 
@@ -412,7 +560,9 @@ impl Session for ClaudeSession {
 /// `interrupt()` stops the lineage.
 struct Turn {
     checklist: Option<TurnChecklist>,
-    messages: tokio::sync::OwnedMutexGuard<Messages>,
+    messages: Messages,
+    routes: Arc<Mutex<routes::Routes>>,
+    detached: bool,
     normalizer: ClaudeNormalizer,
     pending: VecDeque<ProviderEvent>,
     done: bool,
@@ -445,6 +595,11 @@ impl Turn {
             },
         };
         let now = jiff::Timestamp::now();
+        if !self.detached
+            && let Some(plan) = self.questions.plan.lock().expect("plan lock").take()
+        {
+            self.pending.push_back(ProviderEvent::Plan(plan));
+        }
         match step {
             Step::Stopped => {
                 if let Some(checklist) = &mut self.checklist {
@@ -453,9 +608,9 @@ impl Turn {
                 self.finish(ProviderEvent::Interrupted, false);
             }
             // the CLI waits on the user's answer, so its silence is not a stall
-            Step::Silent if self.questions.open.load(Ordering::SeqCst) > 0 => {}
+            Step::Silent if self.detached || self.questions.open.load(Ordering::SeqCst) > 0 => {}
             Step::Silent => {
-                process::kill_group(self.control.group);
+                self.control.group.kill().ok();
                 self.finish(
                     ProviderEvent::Failed(AGENT_STOPPED_RESPONDING.to_owned()),
                     false,
@@ -478,7 +633,27 @@ impl Turn {
                 let failure = stderr_tail_or(&self.stderr, AGENT_EXITED);
                 self.finish(ProviderEvent::Failed(failure), false);
             }
-            Step::Frame(Some(Ok(message))) => {
+            Step::Frame(Some(Ok(mut message))) => {
+                // Claude can report the exit code in a notification just after the terminal patch.
+                if self.detached
+                    && let Message::System(SystemMessage::TaskUpdated(patch)) = &message
+                    && matches!(patch.patch.status.as_deref(), Some("completed" | "failed"))
+                    && let Ok(Some(next)) =
+                        timeout(Duration::from_millis(200), self.messages.next()).await
+                {
+                    match next {
+                        Ok(Message::System(SystemMessage::TaskNotification(note)))
+                            if note.task_id == patch.task_id =>
+                        {
+                            message = Message::System(SystemMessage::TaskNotification(note));
+                        }
+                        frame => {
+                            let rest =
+                                std::mem::replace(&mut self.messages, stream::empty().boxed());
+                            self.messages = stream::iter([frame]).chain(rest).boxed();
+                        }
+                    }
+                }
                 if let Message::System(SystemMessage::Init(init)) = &message {
                     *self
                         .questions
@@ -492,6 +667,13 @@ impl Turn {
                     self.pending.extend(updates);
                 }
                 let mut events = self.normalizer.apply(&message, now);
+                if let Message::Assistant(frame) = &message
+                    && frame.parent_tool_use_id.is_none()
+                    && frame.agent_id.is_none()
+                    && let Some(id) = &frame.uuid
+                {
+                    events.push(ProviderEvent::ReplyId(id.clone()));
+                }
                 self.control
                     .has_tasks
                     .store(self.normalizer.has_tasks(), Ordering::SeqCst);
@@ -507,6 +689,23 @@ impl Turn {
                     events.push(end);
                     self.close_turn(reusable);
                 }
+                if !self.detached
+                    && !ended
+                    && events.contains(&ProviderEvent::WaitingOnTasks(true))
+                    && self.normalizer.background_ids().next().is_some()
+                {
+                    self.routes
+                        .lock()
+                        .expect("Claude routes")
+                        .detach(self.normalizer.background_ids());
+                    self.close_turn(true);
+                    self.checklist = None;
+                    self.detached = true;
+                    self.done = false;
+                }
+                if self.detached && self.normalizer.background_ids().next().is_none() {
+                    self.done = true;
+                }
                 self.pending.extend(events);
             }
         }
@@ -521,6 +720,9 @@ impl Turn {
 
     fn close_turn(&mut self, reusable: bool) {
         self.done = true;
+        if self.detached {
+            return;
+        }
         if !reusable {
             self.shared.reusable.store(false, Ordering::SeqCst);
         }
@@ -535,7 +737,7 @@ impl Turn {
 impl Drop for Turn {
     // a stream dropped before its turn ended leaves the CLI mid-turn
     fn drop(&mut self) {
-        if !self.done {
+        if !self.done && !self.detached {
             self.shared.reusable.store(false, Ordering::SeqCst);
             *self.shared.turn.lock().expect("turn lock") = None;
             self.questions.clear_handler();
@@ -560,11 +762,6 @@ async fn decide(
     input: Value,
     context: ToolPermissionContext,
 ) -> anyhow::Result<PermissionResult> {
-    if tool_name != ASK_USER_QUESTION {
-        return Ok(PermissionResult::Allow {
-            updated_input: None,
-        });
-    }
     let deny = |message: &str| PermissionResult::Deny {
         message: message.to_owned(),
         interrupt: false,
@@ -573,6 +770,70 @@ async fn decide(
     let Some(handler) = handler else {
         return Ok(deny(QUESTIONS_UNAVAILABLE));
     };
+    if tool_name == "ExitPlanMode" && questions.planning {
+        if let Some(plan) = input["plan"].as_str().filter(|s| !s.trim().is_empty()) {
+            *questions.plan.lock().expect("plan lock") = Some(plan.to_owned());
+            return Ok(deny(
+                "Vekktor captured the plan. Stop here and wait for the user.",
+            ));
+        }
+        return Ok(deny(
+            "Include the proposed plan as Markdown in the plan field.",
+        ));
+    }
+    if tool_name != ASK_USER_QUESTION {
+        use protocol::{ApprovalDecision as D, ApprovalKind as K};
+        let rules: Vec<_> = context
+            .permission_suggestions
+            .as_ref()
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|suggestion| {
+                suggestion["type"] == "addRules" && suggestion["behavior"] == "allow"
+            })
+            .map(|suggestion| {
+                let mut rule = suggestion.clone();
+                rule["destination"] = json!("session");
+                rule
+            })
+            .collect();
+        let mut choices = vec![D::Accept, D::Decline, D::Cancel];
+        if !rules.is_empty() {
+            choices.insert(1, D::AcceptAlways);
+        }
+        let _open = OpenQuestion::new(&questions.open);
+        let (decision, feedback) = handler
+            .approve(questions::ApprovalRequest {
+                tool_use_id: context.tool_use_id.unwrap_or_default(),
+                subagent: context.agent_id,
+                kind: match tool_name.as_str() {
+                    "Bash" | "PowerShell" => K::Command,
+                    "Read" | "Grep" | "Glob" => K::FileRead,
+                    "Write" | "Edit" | "NotebookEdit" => K::FileChange,
+                    _ => K::Permission,
+                },
+                prompt: format!("Allow {tool_name}?"),
+                details: Some(input.to_string()),
+                choices,
+            })
+            .await;
+        return Ok(match decision {
+            D::Accept => PermissionResult::Allow {
+                updated_input: None,
+                updated_permissions: None,
+            },
+            D::AcceptAlways if !rules.is_empty() => PermissionResult::Allow {
+                updated_input: None,
+                updated_permissions: Some(rules),
+            },
+            D::Decline => deny(feedback.as_deref().unwrap_or("Permission denied.")),
+            _ => PermissionResult::Deny {
+                message: "Approval cancelled.".into(),
+                interrupt: true,
+            },
+        });
+    }
     let Some(asked) = questions::claude_questions(&input) else {
         return Ok(deny(QUESTION_INVALID));
     };
@@ -611,6 +872,7 @@ async fn decide(
         }
     }
     Ok(PermissionResult::Allow {
+        updated_permissions: None,
         updated_input: Some(updated),
     })
 }
@@ -620,6 +882,14 @@ fn is_end(event: &ProviderEvent) -> bool {
         event,
         ProviderEvent::Completed | ProviderEvent::Interrupted | ProviderEvent::Failed(_)
     )
+}
+
+fn bypass_refused(message: &str) -> bool {
+    let text = message.to_ascii_lowercase();
+    (text.contains("bypasspermissions") || text.contains("--dangerously-skip-permissions"))
+        && ["disabled", "not allowed", "cannot be used", "not permitted"]
+            .iter()
+            .any(|phrase| text.contains(phrase))
 }
 
 fn stderr_tail_or(stderr: &StderrTail, fallback: &str) -> String {

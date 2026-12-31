@@ -6,6 +6,7 @@ pub struct Options {
     pub cwd: PathBuf,
     pub model: Option<String>,
     pub resume: Option<String>,
+    pub fork: Option<(String, String)>,
     pub append_system_prompt: Option<String>,
     pub mcp_config: Option<serde_json::Value>,
     pub hooks: Vec<HookMatcher>,

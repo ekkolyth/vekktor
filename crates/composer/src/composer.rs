@@ -26,7 +26,13 @@ use gpui_kit::{
     Pixels, Render, SharedString, Styled as _, Subscription, Window, anchored, deferred, div,
     prelude::FluentBuilder as _, px,
 };
-use protocol::{AttachmentId, Provider, ThreadId};
+use protocol::{AttachmentId, PermissionMode, Provider, ThreadId};
+const MODES: [(PermissionMode, &str); 4] = [
+    (PermissionMode::Supervised, "Supervised"),
+    (PermissionMode::AutoAcceptEdits, "Auto-accept edits"),
+    (PermissionMode::Auto, "Auto"),
+    (PermissionMode::FullAccess, "Full access"),
+];
 use runner_client::Runner;
 
 pub use crate::checklist_panel::ChecklistPanel;
@@ -39,6 +45,7 @@ use crate::provider_logo::provider_logo;
 use crate::skills::{SkillPicker, mention_start, picker_for, runner_skills, skill_content};
 
 gpui_kit::actions!(composer, [AddAttachments]);
+gpui_kit::actions!(shell, [NewThread]);
 
 pub fn init(_: &mut App) {}
 
@@ -76,13 +83,13 @@ pub struct Draft {
 
 #[derive(Clone)]
 struct ModelItem {
-    id: &'static str,
+    id: (Provider, String),
     label: SharedString,
     provider: Provider,
 }
 
 impl SearchableListItem for ModelItem {
-    type Value = &'static str;
+    type Value = (Provider, String);
 
     fn title(&self) -> SharedString {
         self.label.clone()
@@ -104,6 +111,63 @@ impl SearchableListItem for ModelItem {
     }
 }
 
+fn model_items(
+    store: &runner_client::RunnerStore,
+    provider_lock: Option<Provider>,
+    model: &str,
+) -> (
+    SearchableVec<SearchableGroup<ModelItem>>,
+    Option<IndexPath>,
+    Provider,
+) {
+    let providers: Vec<(Provider, &str)> = PROVIDER_NAMES
+        .into_iter()
+        .filter(|(provider, _)| provider_lock.is_none_or(|lock| lock == *provider))
+        .collect();
+    let mut selected = None;
+    let mut selected_provider = provider_lock.unwrap_or(Provider::Claude);
+    let groups = SearchableVec::new(
+        providers
+            .into_iter()
+            .enumerate()
+            .map(|(section, (provider, name))| {
+                let mut items: Vec<_> = models::models(provider)
+                    .iter()
+                    .map(|m| ModelItem {
+                        id: (provider, m.id.to_owned()),
+                        label: m.label.into(),
+                        provider,
+                    })
+                    .collect();
+                if let Some(status) = store.provider(provider) {
+                    for live in &status.models {
+                        let label = match &live.requires_version {
+                            Some(version) => format!("{} (requires {version})", live.label),
+                            None => live.label.clone(),
+                        };
+                        let item = ModelItem {
+                            id: (provider, live.id.clone()),
+                            label: label.into(),
+                            provider,
+                        };
+                        if let Some(index) = items.iter().position(|m| m.id == item.id) {
+                            items[index] = item;
+                        } else {
+                            items.push(item);
+                        }
+                    }
+                }
+                if let Some(row) = items.iter().position(|m| m.id.1 == model) {
+                    selected = Some(IndexPath::new(row).section(section));
+                    selected_provider = provider;
+                }
+                SearchableGroup::new(name).items(items)
+            })
+            .collect::<Vec<_>>(),
+    );
+    (groups, selected, selected_provider)
+}
+
 type ModelSelect = SelectState<SearchableVec<SearchableGroup<ModelItem>>>;
 
 /// The input is this tall empty (`min-h-16`) and grows to this height (`max-h-48`)
@@ -117,8 +181,13 @@ fn max_rows(line_height: Pixels) -> usize {
 }
 
 pub struct Composer {
+    draft_key: String,
+    history: Vec<String>,
+    history_index: Option<usize>,
     runner: Entity<Runner>,
     thread_id: ThreadId,
+    pub interaction_mode: protocol::InteractionMode,
+    permission_mode: PermissionMode,
     provider_lock: Option<Provider>,
     input: Entity<TextareaState>,
     /// The input's own line height is smaller than the window's, so its row cap follows
@@ -133,6 +202,8 @@ pub struct Composer {
     dismissed: Option<usize>,
     /// Where the input was last painted; the picker opens above its top left.
     field: Bounds<Pixels>,
+    pub model_options: protocol::ModelOptions,
+    pub selected_provider: Provider,
     model_select: Entity<ModelSelect>,
     model: String,
     attachments: Vec<PendingAttachment>,
@@ -160,6 +231,28 @@ impl Composer {
         window: &mut Window,
         cx: &mut Context<Composer>,
     ) -> Composer {
+        let runner_id = runner.read(cx).config().id;
+        let draft_key = format!(
+            "{runner_id}/{}",
+            if provider_lock.is_some() {
+                thread_id.0.to_string()
+            } else {
+                "new".into()
+            }
+        );
+        let list = runner_client::runner_list::RunnerList::available(cx);
+        let draft = list.as_ref().and_then(|l| l.read(cx).draft(&draft_key));
+        let thread_id = if provider_lock.is_none() {
+            draft
+                .as_ref()
+                .and_then(|d| d.attachments.first())
+                .map_or(thread_id, |a| a.thread_id)
+        } else {
+            thread_id
+        };
+        let history = list
+            .map(|l| l.read(cx).history(runner_id))
+            .unwrap_or_default();
         let line_height = window.line_height();
         let input = cx.new(|cx| {
             let mut state = TextareaState::new(window, cx)
@@ -168,42 +261,52 @@ impl Composer {
             state.set_submit_on_enter(true, cx);
             state
         });
-        let providers: Vec<(Provider, &str)> = PROVIDER_NAMES
-            .into_iter()
-            .filter(|(provider, _)| provider_lock.is_none_or(|lock| lock == *provider))
-            .collect();
-        let selected = providers
-            .iter()
-            .enumerate()
-            .find_map(|(section, (provider, _))| {
-                models::models(*provider)
-                    .iter()
-                    .position(|candidate| candidate.id == model)
-                    .map(|row| IndexPath::new(row).section(section))
-            });
-        let groups = SearchableVec::new(
-            providers
-                .into_iter()
-                .map(|(provider, name)| {
-                    SearchableGroup::new(name).items(models::models(provider).iter().map(|model| {
-                        ModelItem {
-                            id: model.id,
-                            label: model.label.into(),
-                            provider,
-                        }
-                    }))
-                })
-                .collect::<Vec<_>>(),
-        );
+        let store = runner.read(cx).store();
+        let store = store.read(cx);
+        let model_options = store
+            .thread(thread_id)
+            .map(|thread| thread.model_options.clone())
+            .unwrap_or_default();
+        let (groups, selected, selected_provider) = model_items(store, provider_lock, &model);
+        let mut revisions = PROVIDER_NAMES
+            .map(|(provider, _)| store.provider(provider).map(|status| status.checked_at));
         let model_select = cx.new(|cx| SelectState::new(groups, selected, window, cx));
         let subscriptions = vec![
+            cx.observe_in(
+                &runner.read(cx).store(),
+                window,
+                move |this, store, window, cx| {
+                    let store = store.read(cx);
+                    let next = PROVIDER_NAMES.map(|(provider, _)| {
+                        store.provider(provider).map(|status| status.checked_at)
+                    });
+                    if next == revisions {
+                        return;
+                    }
+                    revisions = next;
+                    let (items, _, _) = model_items(store, this.provider_lock, &this.model);
+                    this.model_select.update(cx, |select, cx| {
+                        select.set_items(items, window, cx);
+                        select.set_selected_value(
+                            &(this.selected_provider, this.model.clone()),
+                            window,
+                            cx,
+                        );
+                    });
+                    cx.notify();
+                },
+            ),
             cx.subscribe_in(
                 &input,
                 window,
                 |this, _, event: &InputEvent, window, cx| match event {
                     InputEvent::PressEnter { shift: false, .. } => this.submit(window, cx),
                     InputEvent::PressEnter { shift: true, .. } => this.continue_list(window, cx),
-                    InputEvent::Change => this.refresh_picker(cx),
+                    InputEvent::Change => {
+                        this.history_index = None;
+                        this.refresh_picker(cx);
+                        this.persist(None, cx)
+                    }
                     _ => {}
                 },
             ),
@@ -211,16 +314,25 @@ impl Composer {
                 &model_select,
                 |this, _, event: &SelectEvent<SearchableVec<SearchableGroup<ModelItem>>>, cx| {
                     if let SelectEvent::Confirm(Some(id)) = event {
-                        this.model = id.to_string();
+                        if this.model != id.1 || this.selected_provider != id.0 {
+                            this.model_options = Default::default();
+                            this.selected_provider = id.0;
+                            this.model = id.1.clone();
+                        }
                         cx.notify();
                     }
                 },
             ),
         ];
-        Composer {
+        let mut composer = Composer {
+            draft_key,
+            history,
+            history_index: None,
             runner,
             thread_id,
             provider_lock,
+            interaction_mode: Default::default(),
+            permission_mode: PermissionMode::default(),
             input,
             input_max_rows: max_rows(line_height),
             secret_input: None,
@@ -229,6 +341,8 @@ impl Composer {
             dismissed: None,
             field: Bounds::default(),
             model_select,
+            model_options,
+            selected_provider,
             model,
             attachments: Vec::new(),
             reserved: 0,
@@ -237,7 +351,55 @@ impl Composer {
             running: false,
             _subscriptions: subscriptions,
             _secret_subscription: None,
+        };
+        if let Some(draft) = draft {
+            composer
+                .input
+                .update(cx, |input, cx| input.set_value(draft.content, window, cx));
+            composer.load_files(draft.attachments);
         }
+        composer
+    }
+    fn persist(&self, sent: Option<String>, cx: &mut Context<Self>) {
+        if self.answering.is_some() {
+            return;
+        }
+        let Some(list) = runner_client::runner_list::RunnerList::available(cx) else {
+            return;
+        };
+        let runner = self.runner.read(cx).config().id;
+        let draft = protocol::SavedDraft {
+            content: self.input.read(cx).value().to_string(),
+            attachments: self
+                .attachments
+                .iter()
+                .filter_map(|a| a.saved.clone())
+                .collect(),
+        };
+        list.update(cx, |l, cx| {
+            l.save_draft(self.draft_key.clone(), draft, sent.map(|s| (runner, s)), cx)
+        });
+    }
+    fn recall(&mut self, up: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.answering.is_some()
+            || self.history.is_empty()
+            || self.history_index.is_none() && !self.input.read(cx).value().is_empty()
+        {
+            return;
+        }
+        let i = self.history_index.unwrap_or(self.history.len());
+        let i = if up {
+            i.saturating_sub(1)
+        } else {
+            (i + 1).min(self.history.len())
+        };
+        self.history_index = (i < self.history.len()).then_some(i);
+        self.input.update(cx, |input, cx| {
+            input.set_value(self.history.get(i).cloned().unwrap_or_default(), window, cx)
+        });
+        self.persist(None, cx);
+        cx.stop_propagation();
+        cx.notify();
     }
 
     fn placeholder(&self) -> &'static str {
@@ -306,12 +468,198 @@ impl Composer {
         self.show_placeholder(window, cx);
     }
 
+    pub fn permission_mode(&self) -> PermissionMode {
+        self.permission_mode
+    }
+
+    fn traits_menu(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        use gpui_kit::component::menu::PopupMenuItem;
+        let store = self.runner.read(cx).store();
+        let model = store
+            .read(cx)
+            .provider(self.selected_provider)?
+            .models
+            .iter()
+            .find(|m| m.id == self.model)?;
+        let current = &self.model_options;
+        let mut entries = Vec::new();
+        for effort in &model.efforts {
+            let mut next = current.clone();
+            next.effort = Some(effort.clone());
+            entries.push((format!("Effort · {effort}"), next));
+        }
+        for summary in &model.summaries {
+            let mut next = current.clone();
+            next.summary = Some(summary.clone());
+            entries.push((format!("Summary · {summary}"), next));
+        }
+        for tokens in &model.context_windows {
+            let mut next = current.clone();
+            next.context_tokens = Some(*tokens);
+            entries.push((format!("Context · {}k", tokens / 1000), next));
+        }
+        for enabled in [true, false] {
+            let label = if enabled { "On" } else { "Off" };
+            if model.thinking_toggle {
+                let mut next = current.clone();
+                next.thinking = Some(enabled);
+                entries.push((format!("Thinking · {label}"), next));
+            }
+            if model.fast {
+                let mut next = current.clone();
+                next.fast = Some(enabled);
+                entries.push((format!("Fast mode · {label}"), next));
+            }
+        }
+        if entries.is_empty() {
+            return None;
+        }
+        let entity = cx.entity();
+        entries.push(("Model defaults".to_owned(), Default::default()));
+        let current = current.clone();
+        Some(
+            Button::new("composer-options")
+                .ghost()
+                .label("Options")
+                .dropdown_menu(move |mut menu, _, _| {
+                    for (label, next) in &entries {
+                        let entity = entity.clone();
+                        let next = next.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(label.clone())
+                                .checked(next == current)
+                                .on_click(move |_, _, cx| {
+                                    entity.update(cx, |this, cx| {
+                                        this.model_options = next.clone();
+                                        cx.notify();
+                                    });
+                                }),
+                        );
+                    }
+                    menu
+                })
+                .into_any_element(),
+        )
+    }
+
+    fn plan_button(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        use protocol::InteractionMode::{Default, Plan};
+        let mode = self
+            .runner
+            .read(cx)
+            .store()
+            .read(cx)
+            .thread(self.thread_id)
+            .map_or(self.interaction_mode, |thread| thread.interaction_mode);
+        let next = if mode == Plan { Default } else { Plan };
+        Button::new("composer-plan")
+            .ghost()
+            .label(if mode == Plan { "Planning" } else { "Plan" })
+            .tooltip(if mode == Plan {
+                "Leave plan mode"
+            } else {
+                "Ask for a plan before making changes"
+            })
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if this.provider_lock.is_some() {
+                    runner_client::send(
+                        &this.runner,
+                        runner_client::commands::UpdateThreadCmd::new(
+                            this.thread_id,
+                            protocol::ThreadAction::SetInteractionMode(next),
+                        ),
+                        window,
+                        cx,
+                    );
+                } else {
+                    this.interaction_mode = next;
+                    cx.notify();
+                }
+            }))
+    }
+
+    fn permissions(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        use gpui_kit::component::menu::PopupMenuItem;
+        let entity = cx.entity();
+        let thread_id = self.thread_id;
+        let current = self
+            .runner
+            .read(cx)
+            .store()
+            .read(cx)
+            .thread(thread_id)
+            .map_or(self.permission_mode, |thread| thread.permission_mode);
+        let label = MODES
+            .iter()
+            .find(|(mode, _)| *mode == current)
+            .expect("every permission mode has a label")
+            .1;
+        Button::new("composer-permissions")
+            .ghost()
+            .label(label)
+            .tooltip("Permissions for the next turn")
+            .dropdown_menu(move |mut menu, _, _| {
+                for (mode, title) in MODES {
+                    let entity = entity.clone();
+                    menu = menu.item(PopupMenuItem::new(title).on_click(move |_, window, cx| {
+                        entity.update(cx, |this, cx| {
+                            if this.provider_lock.is_some() {
+                                runner_client::send(
+                                    &this.runner,
+                                    runner_client::commands::UpdateThreadCmd::new(
+                                        thread_id,
+                                        protocol::ThreadAction::SetPermissionMode(mode),
+                                    ),
+                                    window,
+                                    cx,
+                                );
+                            } else {
+                                this.permission_mode = mode;
+                                cx.notify();
+                            }
+                        });
+                    }));
+                }
+                menu
+            })
+    }
+
     pub fn model(&self) -> &str {
         &self.model
     }
 
     pub fn thread_id(&self) -> ThreadId {
         self.thread_id
+    }
+
+    pub fn append_terminal_selection(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self.input.read(cx).value();
+        let separator = if current.is_empty() { "" } else { "\n" };
+        self.input.update(cx, |input, cx| {
+            input.set_value(format!("{current}{separator}{text}"), window, cx);
+            input.focus_handle(cx).focus(window, cx);
+        });
+        self.persist(None, cx);
+        cx.notify();
+    }
+
+    pub fn can_restore_prompt(&self, cx: &gpui_kit::App) -> bool {
+        self.input.read(cx).value().is_empty() && self.attachments.is_empty()
+    }
+    pub fn restore_prompt(&mut self, content: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.restore(
+            Draft {
+                content,
+                attachments: vec![],
+            },
+            window,
+            cx,
+        )
     }
 
     /// Puts a draft back after a failed send, chips included. The text comes back only
@@ -323,7 +671,8 @@ impl Composer {
                 input.set_value(skill_content(&draft.content, &skills), window, cx)
             });
         }
-        self.attachments.splice(0..0, draft.attachments);
+        self.restore_attachments(draft.attachments, window, cx);
+        self.persist(None, cx);
         cx.notify();
     }
 
@@ -346,6 +695,109 @@ impl Composer {
         }
         let skills = runner_skills(&self.runner, self.provider_lock, cx);
         let selected = self.picker.as_ref().map_or(0, |picker| picker.selected);
+        let before = &value[..caret];
+        if let Some(start) = before.rfind('@').filter(|i| {
+            before[..*i]
+                .chars()
+                .next_back()
+                .is_none_or(char::is_whitespace)
+                && !before[*i..].contains(char::is_whitespace)
+        }) {
+            self.picker = None;
+            let query = before[start + 1..].to_owned();
+            let runner = self.runner.clone();
+            let thread_id = self.thread_id;
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(140))
+                    .await;
+                let valid = |v: &Self, cx: &App| {
+                    let input = v.input.read(cx);
+                    input.cursor() == caret
+                        && input
+                            .value()
+                            .get(start..caret)
+                            .is_some_and(|s| s.strip_prefix('@') == Some(&query))
+                };
+                let Ok(Some(task)) = this.update(cx, |v, cx| {
+                    valid(v, cx).then(|| {
+                        runner.update(cx, |r, cx| {
+                            r.send(
+                                runner_client::commands::FindFiles {
+                                    thread_id,
+                                    body: protocol::Search {
+                                        query: query.clone(),
+                                    },
+                                },
+                                cx,
+                            )
+                        })
+                    })
+                }) else {
+                    return;
+                };
+                let Ok(paths) = task.await else { return };
+                this.update(cx, |v, cx| {
+                    if !valid(v, cx) || paths.is_empty() {
+                        return;
+                    }
+                    v.picker = Some(SkillPicker {
+                        start,
+                        query: query.clone(),
+                        selected: 0,
+                        items: paths
+                            .into_iter()
+                            .map(|name| protocol::Skill {
+                                name,
+                                description: None,
+                            })
+                            .collect(),
+                    });
+                    cx.notify()
+                })
+                .ok();
+            })
+            .detach();
+            cx.notify();
+            return;
+        }
+        if let Some(query) = before
+            .strip_prefix('/')
+            .filter(|s| !s.contains(char::is_whitespace))
+        {
+            let mut items = skills;
+            if let Some(status) = self
+                .runner
+                .read(cx)
+                .store()
+                .read(cx)
+                .provider(self.selected_provider)
+            {
+                for name in status
+                    .commands
+                    .iter()
+                    .map(String::as_str)
+                    .chain(["compact", "model", "clear"])
+                    .chain(self.provider_lock.map(|_| "fork"))
+                {
+                    if !items.iter().any(|s| s.name == name) {
+                        items.push(protocol::Skill {
+                            name: name.to_owned(),
+                            description: None,
+                        });
+                    }
+                }
+            }
+            items.retain(|s| s.name.starts_with(query));
+            self.picker = (!items.is_empty()).then(|| SkillPicker {
+                start: 0,
+                query: query.to_owned(),
+                selected: 0,
+                items,
+            });
+            cx.notify();
+            return;
+        }
         self.picker = picker_for(&value, caret, &skills, self.dismissed).map(|mut picker| {
             picker.selected = selected.min(picker.items.len() - 1);
             picker
@@ -380,7 +832,16 @@ impl Composer {
         let Some(skill) = picker.items.get(ix) else {
             return;
         };
-        let token = InlineToken::new(skill.name.clone(), format!("${}", skill.name));
+        let marker = self.input.read(cx).value().as_bytes()[picker.start] as char;
+        let marker = if marker == '/'
+            && self.selected_provider == Provider::Codex
+            && !matches!(skill.name.as_str(), "compact" | "model" | "clear" | "fork")
+        {
+            '$'
+        } else {
+            marker
+        };
+        let token = InlineToken::new(skill.name.clone(), format!("{marker}{}", skill.name));
         self.input.update(cx, |input, cx| {
             let caret = input.cursor();
             if input
@@ -418,12 +879,106 @@ impl Composer {
         self.refresh_picker(cx);
     }
 
+    fn local_command(
+        &mut self,
+        content: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        use gpui_kit::component::{WindowExt as _, notification::Notification};
+        let (command, arg) = content
+            .split_once(char::is_whitespace)
+            .unwrap_or((content, ""));
+        if !matches!(command, "/clear" | "/model" | "/fork") {
+            return false;
+        }
+        if !self.attachments.is_empty() || (command != "/model" && !arg.is_empty()) {
+            window.push_notification(
+                Notification::error("Use this command on its own, without attachments."),
+                cx,
+            );
+            return true;
+        }
+        match command {
+            "/clear" => window.dispatch_action(Box::new(NewThread), cx),
+            "/fork" => {
+                let message_id = self
+                    .runner
+                    .read(cx)
+                    .store()
+                    .read(cx)
+                    .transcript(self.thread_id)
+                    .and_then(|t| {
+                        t.messages.iter().rev().find(|m| {
+                            m.role == protocol::Role::Assistant
+                                && !m.streaming
+                                && m.error.is_none()
+                                && !m.hidden
+                        })
+                    })
+                    .map(|m| m.id);
+                let Some(message_id) = message_id else {
+                    window.push_notification(
+                        Notification::error("Open a thread with a completed reply first."),
+                        cx,
+                    );
+                    return true;
+                };
+                runner_client::send(
+                    &self.runner,
+                    runner_client::commands::ForkCmd(protocol::Fork {
+                        command_id: protocol::CommandId::new(),
+                        thread_id: ThreadId::new(),
+                        message_id,
+                    }),
+                    window,
+                    cx,
+                );
+            }
+            _ => {
+                let model = arg.trim();
+                if !model.is_empty() {
+                    let (_, index, provider) = model_items(
+                        self.runner.read(cx).store().read(cx),
+                        self.provider_lock,
+                        model,
+                    );
+                    if index.is_none() {
+                        window.push_notification(
+                            Notification::error("Choose an available model."),
+                            cx,
+                        );
+                        return true;
+                    }
+                    self.model = model.to_owned();
+                    self.selected_provider = provider;
+                    self.model_options = Default::default();
+                    self.model_select.update(cx, |select, cx| {
+                        select.set_selected_value(&(provider, model.to_owned()), window, cx)
+                    });
+                } else {
+                    self.model_select
+                        .update(cx, |select, cx| select.focus(window, cx));
+                }
+            }
+        }
+        self.picker = None;
+        self.input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.persist(None, cx);
+        cx.notify();
+        true
+    }
+
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(answering) = self.answering {
             self.answer(answering, window, cx);
             return;
         }
         let content = self.input.read(cx).value().trim().to_string();
+        if self.local_command(&content, window, cx) {
+            return;
+        }
         // the daemon refuses a message without text, attachments or not
         if content.is_empty() {
             return;
@@ -445,6 +1000,9 @@ impl Composer {
             content: content.clone(),
             attachments: std::mem::take(&mut self.attachments),
         };
+        let sent = content.clone();
+        self.history_index = None;
+        self.history.push(sent.clone());
         cx.emit(ComposerEvent::Submit {
             content,
             model: self.model.clone(),
@@ -453,6 +1011,7 @@ impl Composer {
         });
         self.input
             .update(cx, |input, cx| input.set_value("", window, cx));
+        self.persist(Some(sent), cx);
         self.picker = None;
         cx.notify();
     }
@@ -555,13 +1114,21 @@ impl Render for Composer {
                     .on_prepaint(move |bounds, _, cx| {
                         measure.update(cx, |composer, _| composer.field = bounds)
                     })
-                    .capture_action(cx.listener(|this, _: &MoveDown, _, cx| {
+                    .capture_action(cx.listener(|this, _: &MoveDown, window, cx| {
+                        if this.picker.is_none() {
+                            this.recall(false, window, cx);
+                            return;
+                        }
                         if this.picker.is_some() {
                             this.move_selection(true, cx);
                             cx.stop_propagation();
                         }
                     }))
-                    .capture_action(cx.listener(|this, _: &MoveUp, _, cx| {
+                    .capture_action(cx.listener(|this, _: &MoveUp, window, cx| {
+                        if this.picker.is_none() {
+                            this.recall(true, window, cx);
+                            return;
+                        }
                         if this.picker.is_some() {
                             this.move_selection(false, cx);
                             cx.stop_propagation();
@@ -620,6 +1187,10 @@ impl Render for Composer {
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 this.add_files(paths.paths().to_vec(), window, cx)
             }))
+            .when(
+                self.attachments.iter().any(|a| a.status.is_failed()),
+                |col| col.child(Label::new("Remove failed attachments before sending.")),
+            )
             .when(!self.attachments.is_empty(), |column| {
                 column.child(attachments::render(self, &entity))
             })
@@ -637,6 +1208,9 @@ impl Render for Composer {
                                     .id("composer-model")
                                     .disabled(self.running),
                             )
+                            .children(self.traits_menu(cx))
+                            .child(self.plan_button(cx))
+                            .child(self.permissions(cx))
                             .child(attach),
                     )
                     .child(action),
@@ -799,6 +1373,21 @@ pub(crate) mod tests {
             fixture.composer.read_with(cx, |c, _| c.attachment_count()),
             1
         );
+    }
+
+    #[gpui_kit::test]
+    fn terminal_selection_appends_without_submitting_the_draft(cx: &mut TestAppContext) {
+        let fixture = open_composer(cx, Some(protocol::Provider::Claude));
+        cx.update_window(fixture.window, |_, window, cx| {
+            window.click(fixture.input.clone(), cx);
+            window.input("Explain", cx);
+            fixture.composer.update(cx, |c, cx| {
+                c.append_terminal_selection("line 1\nline 2", window, cx)
+            });
+        })
+        .unwrap();
+        assert_eq!(input_value(&fixture, cx), "Explain\nline 1\nline 2");
+        assert!(fixture.events.borrow().is_empty());
     }
 
     #[gpui_kit::test]
@@ -1047,7 +1636,7 @@ pub(crate) mod tests {
     fn the_model_button_shows_the_provider_logo(cx: &mut TestAppContext) {
         for provider in [protocol::Provider::Claude, protocol::Provider::Codex] {
             let item = ModelItem {
-                id: "m",
+                id: (provider, "m".into()),
                 label: "Model".into(),
                 provider,
             };

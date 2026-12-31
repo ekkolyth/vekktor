@@ -21,6 +21,13 @@ use crate::{ThreadView, toggle_listener};
 /// so will never complete.
 fn label_of(event: &ToolEvent, tracking_ended: bool) -> StepLabel {
     let mut label = step_label(&event.name, event.preview.as_deref());
+    if let Some((server, tool)) = event
+        .name
+        .strip_prefix("mcp__")
+        .and_then(|s| s.split_once("__"))
+    {
+        label.text = format!("{server} · {tool}");
+    }
     if event.status == ToolStatus::Running && tracking_ended {
         label.text = format!("Tracking ended · {}", label.text);
     }
@@ -78,14 +85,21 @@ pub(crate) fn render(
     };
     // Button and Tag paint their text as plain strings, which UI tests can't read, so
     // the text is also recorded for them; outside tests `test_text` changes nothing.
-    let header = h_flex().gap_2().items_center().child(status_icon).child(
-        Button::new(SharedString::from(key.clone()))
-            .ghost()
-            .xsmall()
-            .child(title(&label, cx))
-            .on_click(toggle_listener(entity, key.clone(), ix))
-            .test_text(label.text.clone()),
-    );
+    let header = h_flex()
+        .gap_2()
+        .items_center()
+        .child(status_icon)
+        .when(event.name.starts_with("mcp__"), |row| {
+            row.child(Icon::new(IconName::Server).small())
+        })
+        .child(
+            Button::new(SharedString::from(key.clone()))
+                .ghost()
+                .xsmall()
+                .child(title(&label, cx))
+                .on_click(toggle_listener(entity, key.clone(), ix))
+                .test_text(label.text.clone()),
+        );
     let detail = [event.preview.as_deref(), event.progress.as_deref()]
         .into_iter()
         .flatten()
@@ -132,15 +146,38 @@ pub(crate) fn render(
                     .text_color(cx.theme().muted_foreground),
             )
         })
-        .when_some(event.output.as_deref(), |content, output| {
-            content.child(
-                TextView::markdown(
-                    SharedString::from(format!("tool-output-{}", event.id.0)),
-                    fenced(output),
-                )
-                .selectable(true),
-            )
+        .when_some(event.exit_code, |content, code| {
+            content.child(Label::new(format!("Exit code {code}")))
         })
+        .when_some(event.diff.as_ref(), |content, diff| {
+            content.child(v_flex().children(diff.lines().map(|line| {
+                let color = if line.starts_with('+') {
+                    cx.theme().success
+                } else if line.starts_with('-') {
+                    cx.theme().danger
+                } else {
+                    cx.theme().muted_foreground
+                };
+                Label::new(line.to_owned())
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_color(color)
+            })))
+        })
+        .when_some(
+            event
+                .output
+                .as_deref()
+                .filter(|_| event.name != "fileChange" || event.diff.is_none()),
+            |content, output| {
+                content.child(
+                    TextView::markdown(
+                        SharedString::from(format!("tool-output-{}", event.id.0)),
+                        fenced(output),
+                    )
+                    .selectable(true),
+                )
+            },
+        )
         .when(event.output_truncated, |content| {
             content.child(Label::new("Output shortened to fit."))
         });

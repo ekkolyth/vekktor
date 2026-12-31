@@ -60,6 +60,9 @@ async fn chat(app: &Application, token: &str) -> ThreadId {
     app.post("/api/threads")
         .client(token)
         .json(&protocol::CreateThread {
+            model_options: Default::default(),
+            interaction_mode: Default::default(),
+            permission_mode: Default::default(),
             command_id: support::command_id(),
             id,
             project_id: None,
@@ -78,6 +81,7 @@ async fn send(app: &Application, token: &str, thread_id: ThreadId, content: &str
     app.post(&format!("/api/threads/{}/messages", thread_id.0))
         .client(token)
         .json(&protocol::SendMessage {
+            model_options: Default::default(),
             command_id: support::command_id(),
             content: content.into(),
             model: "claude-sonnet-5-5".into(),
@@ -846,11 +850,11 @@ async fn an_unknown_question_is_not_found(app: Application) -> laravel::Result<(
 
 #[laravel::test]
 async fn an_ask_with_no_receiver_or_no_reply_is_expired(_app: Application) {
-    let (asker, asks) = app::questions::asker();
+    let (asker, asks, _) = app::questions::asker();
     drop(asks);
     assert_eq!(asker.ask(framework()).await, AskReply::Expired);
 
-    let (asker, mut asks) = app::questions::asker();
+    let (asker, mut asks, _) = app::questions::asker();
     let asking = laravel::task::spawn(async move { asker.ask(framework()).await });
     let (_, parked) = futures::StreamExt::next(&mut asks).await.unwrap();
     drop(parked);
@@ -864,6 +868,9 @@ fn with_fake(app: &Application, fake: &Arc<FakeProvider>) {
 async fn pending_chat(content: &str) -> laravel::Result<(Thread, Turn)> {
     let thread_id = ThreadId(laravel::str::Ulid::new());
     app::threads::create(protocol::CreateThread {
+        model_options: Default::default(),
+        interaction_mode: Default::default(),
+        permission_mode: Default::default(),
         command_id: support::command_id(),
         id: thread_id,
         project_id: None,
@@ -1040,11 +1047,10 @@ async fn an_ask_after_the_interrupt_opens_a_row_and_expires_at_once(
     with_fake(&app, &fake);
     let (thread, turn) = pending_chat("go").await?;
     let turn_id = turn.id;
+    let provider = fake.clone();
     let side = laravel::task::spawn(async move {
-        until(
-            || async move { Ok(Turn::find(turn_id).await?.unwrap().status == TurnStatus::Running) },
-        )
-        .await?;
+        // a stop before the prompt is sent ends the turn without asking the provider
+        until(|| async { Ok(!provider.sends().is_empty()) }).await?;
         let mut turn = Turn::find(turn_id).await?.unwrap();
         laravel::model::update!(turn {
             interrupt_requested: true
@@ -1175,5 +1181,127 @@ async fn archiving_drops_an_owed_secret_answer_so_no_dead_reference_is_sent(
     finish(&next, TurnEnd::Completed).await?;
 
     assert_eq!(turns(id).await?.len(), 2, "no hidden late-answer turn");
+    Ok(())
+}
+
+#[laravel::test]
+async fn approvals_reject_unoffered_choices_and_expire_on_stop(
+    app: Application,
+) -> laravel::Result<()> {
+    use app::models::Approval;
+    use protocol::{AnswerApproval, ApprovalDecision as D, ApprovalKind};
+    let _queue = queue::fake();
+    let token = support::token().await;
+    let (id, turn, _) = asking(&app, &token, &framework()).await?;
+    let request = providers::questions::ApprovalRequest {
+        tool_use_id: "tool".into(),
+        subagent: Some("review".into()),
+        kind: ApprovalKind::Command,
+        prompt: "Run command?".into(),
+        details: Some("ls".into()),
+        choices: vec![D::Accept, D::Decline],
+    };
+    let first = app::approvals::open(id.0, turn.id, &request).await?;
+    let second = app::approvals::open(id.0, turn.id, &request).await?;
+    let path = format!("/api/approvals/{first}/answer");
+    let input = |decision| AnswerApproval {
+        command_id: support::command_id(),
+        decision,
+        feedback: None,
+    };
+    app.post(&path)
+        .client(&token)
+        .json(&input(D::AcceptAlways))
+        .await
+        .assert_unprocessable();
+    app.post(&path)
+        .client(&token)
+        .json(&input(D::Accept))
+        .await
+        .assert_no_content();
+    app.post(&path)
+        .client(&token)
+        .json(&input(D::Decline))
+        .await
+        .assert_unprocessable();
+    finish(&turn, TurnEnd::Interrupted).await?;
+    assert_eq!(
+        Approval::find_or_fail(first).await?.decision.unwrap().0,
+        D::Accept
+    );
+    assert_eq!(
+        Approval::find_or_fail(second).await?.decision.unwrap().0,
+        D::Cancel
+    );
+    Ok(())
+}
+
+#[laravel::test(app = support::in_temp_home)]
+async fn recovery_cancels_approvals_but_waits_for_the_answer(
+    app: Application,
+) -> laravel::Result<()> {
+    use protocol::ApprovalDecision as D;
+    let _queue = queue::fake();
+    let token = support::token().await;
+    let (id, turn, question) = asking(&app, &token, &framework()).await?;
+    let mut thread = app::models::Thread::find_or_fail(id.0).await?;
+    laravel::model::update!(thread {
+        provider_session_id: Some("session".to_owned())
+    })
+    .await?;
+    send(&app, &token, id, "later").await;
+    let approval = app::approvals::open(
+        id.0,
+        turn.id,
+        &providers::questions::ApprovalRequest {
+            tool_use_id: "cmd".into(),
+            subagent: None,
+            kind: protocol::ApprovalKind::Command,
+            prompt: "Run?".into(),
+            details: None,
+            choices: vec![D::Accept, D::Decline],
+        },
+    )
+    .await?;
+    app::turns::recover().await?;
+    assert_eq!(
+        app::models::Approval::find_or_fail(approval)
+            .await?
+            .decision
+            .unwrap()
+            .0,
+        D::Cancel
+    );
+    assert_eq!(turns(id).await?.len(), 1);
+    answer_with(
+        &app,
+        &token,
+        &question,
+        vec![reply("framework", &["React"])],
+    )
+    .await
+    .assert_no_content();
+    let all = turns(id).await?;
+    assert_eq!(all.len(), 2);
+    assert_eq!(
+        content_of(&all[1]).await?.content,
+        "Which framework?: React"
+    );
+    assert_eq!(QueuedMessage::query().count().await?, 1);
+    Ok(())
+}
+
+#[laravel::test(app = support::in_temp_home)]
+async fn changing_mode_back_still_revokes_the_old_session(app: Application) -> laravel::Result<()> {
+    let _queue = queue::fake();
+    let token = support::token().await;
+    let id = chat(&app, &token).await;
+    use protocol::PermissionMode::{FullAccess, Supervised};
+    for mode in [Supervised, Supervised, FullAccess] {
+        act(&app, &token, id, ThreadAction::SetPermissionMode(mode))
+            .await
+            .assert_no_content();
+    }
+    assert_eq!(Thread::find_or_fail(id.0).await?.permission_revision, 2);
     Ok(())
 }

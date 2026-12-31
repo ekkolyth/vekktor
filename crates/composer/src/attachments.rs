@@ -25,6 +25,7 @@ pub(crate) struct PendingAttachment {
     size_bytes: u64,
     pub(crate) status: AttachmentStatus,
     pub(crate) id: Option<AttachmentId>,
+    pub(super) saved: Option<protocol::Attachment>,
 }
 
 /// The MIME type the daemon and providers see, guessed from the file name.
@@ -36,6 +37,44 @@ fn mime_for(name: &str) -> String {
 }
 
 impl Composer {
+    pub(super) fn load_files(&mut self, rows: Vec<protocol::Attachment>) {
+        for file in rows
+            .into_iter()
+            .filter(|a| a.thread_id == self.thread_id)
+            .take(MAX_ATTACHMENTS)
+        {
+            self.next_key += 1;
+            let expired = file
+                .expires_at
+                .is_some_and(|t| t <= protocol::Timestamp::now());
+            self.attachments.push(PendingAttachment {
+                key: self.next_key,
+                name: file.name.clone(),
+                mime: file.mime.clone(),
+                size_bytes: file.size_bytes.max(0) as u64,
+                status: if expired {
+                    AttachmentStatus::Failed
+                } else {
+                    AttachmentStatus::Complete
+                },
+                id: Some(file.id),
+                saved: Some(file),
+            });
+        }
+    }
+    pub(super) fn restore_attachments(
+        &mut self,
+        mut chips: Vec<PendingAttachment>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let space = MAX_ATTACHMENTS.saturating_sub(self.attachments.len() + self.reserved);
+        if chips.len() > space {
+            chips.truncate(space);
+            window.push_notification(Notification::error(TOO_MANY_ATTACHMENTS), cx);
+        }
+        self.attachments.splice(0..0, chips);
+    }
     /// The first limit the staged attachments plus `incoming` break, if any.
     fn limit_error(&self, incoming: &[(String, String, u64)]) -> Option<&'static str> {
         let files: Vec<AttachmentFile<'_>> = self
@@ -94,9 +133,8 @@ impl Composer {
                             });
                             staged.push((path, name, size));
                         }
-                        Err(error) => {
-                            window.push_notification(Notification::error(error.to_string()), cx)
-                        }
+                        Err(_error) => window
+                            .push_notification(Notification::error("Couldn’t read this file."), cx),
                     }
                 }
                 let incoming: Vec<(String, String, u64)> = staged
@@ -129,9 +167,10 @@ impl Composer {
                 Ok(Ok(Some(paths))) => paths,
                 // cancelled, or the picker went away with the window
                 Ok(Ok(None)) | Err(_) => return,
-                Ok(Err(error)) => {
+                Ok(Err(_error)) => {
                     cx.update(|window, cx| {
-                        window.push_notification(Notification::error(error.to_string()), cx)
+                        window
+                            .push_notification(Notification::error("Couldn’t read this file."), cx)
                     })
                     .ok();
                     return;
@@ -198,6 +237,7 @@ impl Composer {
             mime: mime.clone(),
             size_bytes,
             status: AttachmentStatus::Uploading,
+            saved: None,
             id: None,
         });
         cx.notify();
@@ -214,7 +254,7 @@ impl Composer {
                     };
                     request.await.map_err(|error| error.user_message())
                 }
-                Err(error) => Err(error.to_string()),
+                Err(_) => Err("Couldn’t read this file.".to_owned()),
             };
             this.update_in(cx, |this, window, cx| {
                 // removed while it uploaded
@@ -225,6 +265,8 @@ impl Composer {
                     Ok(attachment) => {
                         pending.status = AttachmentStatus::Complete;
                         pending.id = Some(attachment.id);
+                        pending.saved = Some(attachment);
+                        this.persist(None, cx);
                     }
                     Err(message) => {
                         pending.status = AttachmentStatus::Failed;
@@ -240,6 +282,7 @@ impl Composer {
 
     fn remove_attachment(&mut self, key: u64, cx: &mut Context<Self>) {
         self.attachments.retain(|attachment| attachment.key != key);
+        self.persist(None, cx);
         cx.notify();
     }
 }
@@ -514,6 +557,35 @@ mod tests {
             .find(|r| r.0.starts_with("POST /api/attachments"))
             .unwrap();
         assert_eq!(body, b"# notes");
+    }
+
+    #[gpui_kit::test]
+    fn restoring_a_draft_cannot_exceed_ten_attachments(cx: &mut TestAppContext) {
+        let fixture = open_composer(cx, Some(protocol::Provider::Claude));
+        cx.update_window(fixture.window, |_, window, cx| {
+            fixture.composer.update(cx, |composer, cx| {
+                let chip = super::PendingAttachment {
+                    key: 1,
+                    name: "sample".into(),
+                    mime: "text/plain".into(),
+                    size_bytes: 1,
+                    status: super::AttachmentStatus::Complete,
+                    saved: None,
+                    id: Some(protocol::AttachmentId::new()),
+                };
+                composer.attachments.push(chip.clone());
+                composer.restore(
+                    crate::Draft {
+                        content: "prompt".into(),
+                        attachments: vec![chip; 10],
+                    },
+                    window,
+                    cx,
+                );
+                assert!(composer.attachment_count() <= 10);
+            })
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]

@@ -22,13 +22,20 @@ impl sandbox::Sandbox for Open {
 }
 fn config(model: &str) -> SessionConfig {
     SessionConfig {
+        thread_id: "01JF0000000000000000000003".parse().unwrap(),
+        permission_revision: 0,
+        model_options: Default::default(),
+        interaction_mode: Default::default(),
+        permission_mode: Default::default(),
         cwd: "/w".into(),
         sandbox: Arc::new(Open),
         policy: sandbox::Policy::default(),
         model: model.into(),
         resume: None,
+        fork: None,
         instructions: "i".into(),
         mcp: McpConfig {
+            servers: vec![],
             url: "http://127.0.0.1:1/mcp".into(),
             bearer: "b".into(),
         },
@@ -229,4 +236,22 @@ async fn fake_provider_scripts_interrupts_and_open_failures() {
         fake.open(config("a")).await.err().unwrap().to_string(),
         "sandbox refused"
     );
+}
+
+#[tokio::test]
+async fn permission_changes_reopen_the_session() {
+    let fake = FakeProvider::new(protocol::Provider::Claude);
+    let registry = SessionRegistry::default();
+    let thread = protocol::ThreadId::new();
+    drop(
+        registry
+            .session(thread, config("a"), fake.clone())
+            .await
+            .unwrap(),
+    );
+    let mut next = config("a");
+    next.permission_mode = protocol::PermissionMode::Supervised;
+    drop(registry.session(thread, next, fake.clone()).await.unwrap());
+    assert_eq!(fake.opened().len(), 2);
+    assert_eq!(fake.closed(), 1);
 }

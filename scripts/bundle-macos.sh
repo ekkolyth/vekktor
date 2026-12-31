@@ -7,9 +7,6 @@
 # bundle: the app runs the `vktr` and `vekktord` beside it, so a local runner
 # needs nothing else installed.
 #
-# The bundle is ad-hoc signed: enough for Apple Silicon to run it, not enough
-# for Gatekeeper on a Mac that downloaded it. Developer ID signing and
-# notarization are not done here.
 set -eu
 
 release=$1
@@ -59,13 +56,38 @@ cat >"$app/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-codesign --force --deep --sign - "$app"
+stage=$(mktemp -d)
+cleanup() {
+    if [ -e "$stage/build.keychain-db" ]; then security delete-keychain "$stage/build.keychain-db"; fi
+    rm -rf "$stage"
+}
+trap cleanup EXIT
+if [ -n "${APPLE_P12:-}" ]; then
+    keychain="$stage/build.keychain-db"
+    password=$(openssl rand -hex 32)
+    security create-keychain -p "$password" "$keychain"
+    security unlock-keychain -p "$password" "$keychain"
+    printf %s "$APPLE_P12" | base64 -D > "$stage/developer.p12"
+    security import "$stage/developer.p12" -k "$keychain" -P "$APPLE_P12_PASSWORD" -T /usr/bin/codesign
+    security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain"
+    for file in "$app"/Contents/MacOS/* "$app"; do
+        codesign --keychain "$keychain" --force --timestamp --options runtime --sign "$APPLE_IDENTITY" "$file"
+    done
+    codesign --verify --deep --strict "$app"
+else
+    codesign --force --deep --sign - "$app"
+fi
 
 # The dmg holds the app beside a link to /Applications, so installing is a drag.
-stage=$(mktemp -d)
-trap 'rm -rf "$stage"' EXIT
-cp -R "$app" "$stage/"
-ln -s /Applications "$stage/Applications"
-hdiutil create -quiet -volname "Vekktor" -srcfolder "$stage" -ov -format UDZO "$dmg"
+mkdir "$stage/image"
+cp -R "$app" "$stage/image/"
+ln -s /Applications "$stage/image/Applications"
+hdiutil create -quiet -volname "Vekktor" -srcfolder "$stage/image" -ov -format UDZO "$dmg"
 
+if [ -n "${APPLE_P12:-}" ]; then
+    codesign --keychain "$keychain" --timestamp --sign "$APPLE_IDENTITY" "$dmg"
+    xcrun notarytool submit "$dmg" --apple-id "$APPLE_ACCOUNT" --team-id "$APPLE_TEAM" --password "$APPLE_APP_PASSWORD" --wait
+    xcrun stapler staple "$dmg"
+    xcrun stapler validate "$dmg"
+fi
 echo "$dmg"

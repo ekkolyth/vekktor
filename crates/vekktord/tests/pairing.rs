@@ -226,3 +226,37 @@ async fn a_client_on_another_protocol_version_is_refused(app: Application) -> la
     app.get("/api/probe").token(&token).await.assert_ok();
     Ok(())
 }
+
+#[laravel::test(app = with_probe)]
+async fn clients_expire_and_can_be_revoked_individually_or_together(
+    app: Application,
+) -> laravel::Result<()> {
+    let first = app::auth::issue_session("first").await?;
+    let id = app::models::RunnerSession::query()
+        .first()
+        .await?
+        .unwrap()
+        .id;
+    let second = app::auth::issue_session("second").await?;
+    let list = app.command("session:list").await;
+    assert!(list.output().contains(&id.to_string()));
+    assert!(!list.output().contains(&first));
+    app.command(&format!("session:revoke --id {id}")).await;
+    app.get("/api/probe")
+        .token(&first)
+        .await
+        .assert_unauthorized();
+    app.get("/api/probe").token(&second).await.assert_ok();
+    app.travel(721.hours());
+    app.get("/api/probe")
+        .token(&second)
+        .await
+        .assert_unauthorized();
+    let third = app::auth::issue_session("third").await?;
+    app.command("session:revoke --all").await;
+    app.get("/api/probe")
+        .token(&third)
+        .await
+        .assert_unauthorized();
+    Ok(())
+}

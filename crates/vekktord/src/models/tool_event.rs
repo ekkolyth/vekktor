@@ -14,6 +14,8 @@ pub struct ToolEvent {
     pub preview: Option<String>,
     #[default]
     pub status: ToolStatus,
+    pub exit_code: Option<i32>,
+    pub diff: Option<String>,
     pub progress: Option<String>,
     pub output: Option<String>,
     #[default]
@@ -34,6 +36,8 @@ impl From<&ToolEvent> for protocol::ToolEvent {
             name: event.name.clone(),
             preview: event.preview.clone(),
             status: event.status.into(),
+            exit_code: event.exit_code,
+            diff: event.diff.clone(),
             progress: event.progress.clone(),
             output: event.output.clone(),
             output_truncated: event.output_truncated,

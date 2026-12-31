@@ -17,6 +17,8 @@ name = "vekktord"
 path = "src/main.rs"
 
 [dependencies]
+portable-pty = "0.9"
+tempfile.workspace = true
 anyhow.workspace = true
 axum.workspace = true
 claude_agent_sdk.workspace = true
@@ -30,7 +32,10 @@ providers.workspace = true
 protocol.workspace = true
 rand.workspace = true
 regex.workspace = true
-rmcp.workspace = true
+rmcp = { workspace = true, features = ["auth", "reqwest", "client"] }
+reqwest.workspace = true
+toml = "1.2"
+keyring = "3.6.3"
 sandbox.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -41,7 +46,7 @@ tower.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-tempfile.workspace = true
+runner_client.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]
 libc.workspace = true

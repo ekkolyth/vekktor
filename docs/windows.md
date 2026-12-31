@@ -41,17 +41,29 @@ Credential Manager.
   Keys must be in `ssh-agent` or `~/.ssh`; the app never prompts.
 - **A local runner** runs the `vktr.exe` and `vekktord.exe` beside `vekktor.exe` when both are
   there (the installer and `cargo build` put them there), else `vktr.exe` from `PATH`. `vktr`,
-  `vekktord`, launch, stop, update and pairing all work on Windows, but **agent turns don't**:
-  every turn runs inside an OS sandbox (bwrap on Linux, Seatbelt on macOS), and there is no
-  Windows backend yet, so turns and Claude sign-in fail with "This platform has no sandbox."
-  Until there is one, point the Windows app at an SSH runner (a WSL2 distro running `sshd` can serve as one).
+  `vekktord`, launch, stop, update and pairing work without provisioning the sandbox.
+
+### Local providers
+
+Choose **Providers → Install** to set up the first local provider. Windows asks for administrator
+approval to provision the sandbox accounts and firewall rules. To provision or retry from
+PowerShell, run `vktr sandbox-setup` in the installation directory. SSH runners skip this step.
+
+Vekktor uses the bundled Codex 0.172.0 Windows sandbox for both providers, including provider
+installations. The helper lives in `windows-sandbox` beside `vktr.exe`. Its configuration lives in
+`%LOCALAPPDATA%\Vekktor\sandbox`. A source build needs the helper folder from the Windows bundle
+beside the binaries. Without the helper and completed setup, local commands fail.
+
+Sign in once per provider in Vekktor. Each provider uses a separate home under the runner’s
+`providers` folder. A personal CLI login does not sign you in to Vekktor. Use **Sign in** to open
+the link and paste Claude’s code or Codex’s callback URL. You can also choose **API key**.
 
 ## Install
 
 Each release ships `Vekktor-<version>-x86_64-setup.exe`. It installs `vekktor.exe`, `vktr.exe` and
 `vekktord.exe` side by side in `%LOCALAPPDATA%\Programs\Vekktor` (per user, no administrator) and
 adds Vekktor to the Start menu. Opening the app is enough: on first run it adds this machine as a
-runner and starts the `vekktord` installed beside it, so nothing else is installed. Upgrading or
+runner and starts the `vekktord` installed beside it, so pairing happens automatically. Upgrading or
 uninstalling stops that daemon first.
 
 To build the installer locally (needs [Inno Setup 6](https://jrsoftware.org/isinfo.php)):

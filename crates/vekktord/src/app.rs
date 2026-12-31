@@ -21,6 +21,10 @@ pub fn configure() -> ApplicationBuilder {
         })
         .with_ticks(|ticks, _| {
             ticks
+                .every(60.minutes(), crate::thread_lifecycle::purge)
+                .name("purge-archives")
+                .when(|host| host.is_worker());
+            ticks
                 .every(10.minutes(), attachments_prune)
                 .name("prune-attachments")
                 .when(|host| host.is_worker());
@@ -33,6 +37,8 @@ pub fn configure() -> ApplicationBuilder {
 }
 
 async fn attachments_prune() -> laravel::Result<()> {
+    crate::terminal::sweep().await?;
+    crate::canvas::expire(false).await?;
     crate::attachments::prune_expired().await.map(|_| ())
 }
 

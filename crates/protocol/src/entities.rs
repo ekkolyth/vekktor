@@ -190,6 +190,8 @@ pub struct Project {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Worktree {
+    pub is_main: bool,
+    pub base_branch: Option<String>,
     pub id: WorktreeId,
     pub project_id: ProjectId,
     pub name: String,
@@ -205,12 +207,23 @@ pub struct Worktree {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Thread {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canvas: Option<crate::CanvasPage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forked_from: Option<crate::ForkOrigin>,
+    #[serde(default)]
+    pub interaction_mode: InteractionMode,
+    pub active_plan: Option<ProposedPlan>,
+    #[serde(default)]
+    pub permission_mode: PermissionMode,
     pub id: ThreadId,
     pub project_id: Option<ProjectId>,
     pub worktree_id: Option<WorktreeId>,
     pub title: String,
     pub provider: Provider,
     pub model: String,
+    #[serde(default)]
+    pub model_options: ModelOptions,
     pub provider_session_id: Option<String>,
     pub archived_at: Option<Timestamp>,
     pub snoozed_until: Option<Timestamp>,
@@ -223,13 +236,33 @@ pub struct Thread {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TurnUsage {
+    pub input: Option<u64>,
+    pub cached: Option<u64>,
+    pub output: Option<u64>,
+    pub reasoning: Option<u64>,
+    pub context_used: Option<u64>,
+    pub context_limit: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Compaction {
+    pub before: Option<u64>,
+    pub after: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Turn {
+    pub usage: Option<TurnUsage>,
+    pub compaction: Option<Compaction>,
+    pub plan: Option<ProposedPlan>,
     pub id: TurnId,
     pub thread_id: ThreadId,
     pub status: TurnStatus,
     pub model: String,
+    #[serde(default)]
+    pub model_options: ModelOptions,
     pub interrupt_requested: bool,
-    pub waiting_on_tasks: bool,
     pub user_message_id: MessageId,
     pub assistant_message_id: Option<MessageId>,
     pub secret_capability_hash: Option<String>,
@@ -259,6 +292,8 @@ pub struct Message {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ToolEvent {
+    pub exit_code: Option<i32>,
+    pub diff: Option<String>,
     pub id: ToolEventId,
     pub message_id: MessageId,
     pub task_id: Option<TaskId>,
@@ -276,6 +311,8 @@ pub struct ToolEvent {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Task {
+    pub kind: TaskKind,
+    pub thread_id: ThreadId,
     pub id: TaskId,
     pub message_id: MessageId,
     pub native_task_id: String,
@@ -299,6 +336,8 @@ pub struct QueuedMessage {
     pub thread_id: ThreadId,
     pub content: String,
     pub model: String,
+    #[serde(default)]
+    pub model_options: ModelOptions,
     pub send_now_requested: bool,
     /// Set once the message was steered into the running turn.
     pub turn_id: Option<TurnId>,
@@ -425,6 +464,8 @@ pub struct ProviderUsage {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ProviderStatus {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commands: Vec<String>,
     pub provider: Provider,
     pub signed_in: bool,
     pub account: Option<String>,
@@ -432,6 +473,8 @@ pub struct ProviderStatus {
     pub latest_version: Option<String>,
     pub pinned_version: Option<String>,
     pub skills: Vec<Skill>,
+    #[serde(default)]
+    pub models: Vec<AvailableModel>,
     pub usage: Option<ProviderUsage>,
     pub checked_at: Timestamp,
 }
@@ -483,4 +526,103 @@ pub struct ChecklistAgentRun {
     pub parent_agent_id: Option<String>,
     pub assigned_task_id: Option<String>,
     pub execution_state: ExecutionState,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionMode {
+    Supervised,
+    AutoAcceptEdits,
+    Auto,
+    #[default]
+    FullAccess,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalKind {
+    Command,
+    FileRead,
+    FileChange,
+    McpElicitation,
+    Permission,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalDecision {
+    Accept,
+    AcceptForSession,
+    AcceptAlways,
+    Decline,
+    Cancel,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Approval {
+    pub id: crate::ApprovalId,
+    pub thread_id: ThreadId,
+    pub turn_id: TurnId,
+    pub tool_use_id: String,
+    pub subagent: Option<String>,
+    pub kind: ApprovalKind,
+    pub prompt: String,
+    pub details: Option<String>,
+    pub choices: Vec<ApprovalDecision>,
+    pub decision: Option<ApprovalDecision>,
+    pub created_at: Timestamp,
+    pub answered_at: Option<Timestamp>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelOptions {
+    pub effort: Option<String>,
+    pub thinking: Option<bool>,
+    pub summary: Option<String>,
+    pub fast: Option<bool>,
+    pub context_tokens: Option<u32>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AvailableModel {
+    pub id: String,
+    pub label: String,
+    pub efforts: Vec<String>,
+    pub summaries: Vec<String>,
+    pub adaptive_thinking: bool,
+    pub thinking_toggle: bool,
+    pub fast: bool,
+    pub context_windows: Vec<u32>,
+    pub requires_version: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InteractionMode {
+    #[default]
+    Default,
+    Plan,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanStatus {
+    Draft,
+    Active,
+    Completed,
+    Superseded,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProposedPlan {
+    pub turn_id: crate::TurnId,
+    pub markdown: String,
+    pub status: PlanStatus,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskKind {
+    #[default]
+    Subagent,
+    Command,
+    Monitor,
 }

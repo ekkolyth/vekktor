@@ -1,10 +1,7 @@
-//! The `claude` child process: its command line, its environment and its bounded stdout reader.
+//! The `claude` child process: its command line and environment.
 use crate::{Error, Options, WrappedCli};
 use std::{ffi::OsString, process::Stdio};
-use tokio::{
-    io::{AsyncBufRead, AsyncBufReadExt as _},
-    process::{Child, ChildStderr, ChildStdin, ChildStdout, Command},
-};
+use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 
 pub(crate) fn build_args(options: &Options) -> Vec<OsString> {
     let mut args: Vec<OsString> = ["--output-format", "stream-json", "--verbose"]
@@ -22,7 +19,11 @@ pub(crate) fn build_args(options: &Options) -> Vec<OsString> {
     if let Some(mode) = options.permission_mode {
         args.push(format!("--permission-mode={}", mode.as_arg()).into());
     }
-    if let Some(session) = &options.resume {
+    if let Some((session, reply)) = &options.fork {
+        args.push(format!("--resume={session}").into());
+        args.push("--fork-session".into());
+        args.push(format!("--resume-session-at={reply}").into());
+    } else if let Some(session) = &options.resume {
         args.push(format!("--resume={session}").into());
     }
     if let Some(config) = &options.mcp_config {
@@ -68,6 +69,7 @@ pub(crate) fn spawn(options: &Options) -> Result<Spawned, Error> {
         .stdout(Stdio::piped())
         .kill_on_drop(true);
     platform::own_group(command.as_std_mut());
+    platform::isolate_provider(command.as_std_mut()).map_err(Error::Spawn)?;
     for name in env_remove {
         command.env_remove(name);
     }
@@ -91,73 +93,18 @@ pub(crate) fn spawn(options: &Options) -> Result<Spawned, Error> {
     })
 }
 
-pub(crate) enum Line {
-    Complete,
-    TooLong,
-    EndOfStream,
-}
-
-/// Reads up to the next `\n` into `line` (without the `\n` or a trailing `\r`), never holding more
-/// than `limit` bytes. A last line with no `\n` counts as complete.
-pub(crate) async fn read_line(
-    reader: &mut (impl AsyncBufRead + Unpin),
-    line: &mut Vec<u8>,
-    limit: usize,
-) -> std::io::Result<Line> {
-    loop {
-        let available = reader.fill_buf().await?;
-        if available.is_empty() {
-            return Ok(if line.is_empty() {
-                Line::EndOfStream
-            } else {
-                Line::Complete
-            });
-        }
-        let newline = available.iter().position(|byte| *byte == b'\n');
-        let chunk = newline.unwrap_or(available.len());
-        if line.len() + chunk > limit {
-            return Ok(Line::TooLong);
-        }
-        line.extend_from_slice(&available[..chunk]);
-        reader.consume(chunk + usize::from(newline.is_some()));
-        if newline.is_some() {
-            if line.last() == Some(&b'\r') {
-                line.pop();
-            }
-            return Ok(Line::Complete);
-        }
-    }
-}
-
-/// Discards the rest of a line that [`read_line`] found too long, up to and including its `\n`.
-pub(crate) async fn skip_rest_of_line(
-    reader: &mut (impl AsyncBufRead + Unpin),
-) -> std::io::Result<()> {
-    loop {
-        let available = reader.fill_buf().await?;
-        if available.is_empty() {
-            return Ok(());
-        }
-        let newline = available.iter().position(|byte| *byte == b'\n');
-        let consumed = newline.map_or(available.len(), |position| position + 1);
-        reader.consume(consumed);
-        if newline.is_some() {
-            return Ok(());
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn resume_and_mcp_config_reach_the_command_line() {
-        let options = Options {
+        let mut options = Options {
             cli_path: "claude".into(),
             cwd: "/".into(),
             model: None,
             resume: Some("session-1".into()),
+            fork: None,
             append_system_prompt: None,
             mcp_config: Some(serde_json::json!({"mcpServers": {}})),
             hooks: Vec::new(),
@@ -186,5 +133,11 @@ mod tests {
                 "stream-json",
             ]
         );
+        options.fork = Some(("original".into(), "reply".into()));
+        let fork = build_args(&options);
+        assert!(fork.iter().any(|arg| arg == "--fork-session"));
+        assert!(fork.iter().any(|arg| arg == "--resume=original"));
+        assert!(fork.iter().any(|arg| arg == "--resume-session-at=reply"));
+        assert!(!fork.iter().any(|arg| arg == "--resume=session-1"));
     }
 }

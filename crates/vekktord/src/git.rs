@@ -44,7 +44,7 @@ pub fn resolved(path: &Path) -> PathBuf {
 
 /// Package-manager caches under the user's home that setup commands and git may write to.
 pub fn user_cache_dirs() -> Vec<PathBuf> {
-    let user_home = resolved(&platform::user_home().unwrap_or_default());
+    let user_home = crate::home::user_home();
     [
         user_home.join(".cache"),
         user_home.join(".bun/install/cache"),
@@ -76,15 +76,16 @@ async fn run(
     cwd: &Path,
     args: &[&str],
     timeout_seconds: i64,
-    writable: Option<&[PathBuf]>,
+    policy: Option<sandbox::Policy>,
+    index: Option<&Path>,
 ) -> Result<Finished, GitError> {
     let arguments: Vec<OsString> = SAFE_CONFIG.iter().chain(args).map(OsString::from).collect();
     let mut temp_dir = None;
-    let mut process = match writable {
+    let mut process = match policy {
         None => Process::new(std::iter::once(OsString::from("git")).chain(arguments)),
-        Some(writable) => {
+        Some(policy) => {
             let wrapped = sandbox::native()
-                .wrap(Path::new("git"), &arguments, cwd, &git_policy(writable))
+                .wrap(Path::new("git"), &arguments, cwd, &policy)
                 .map_err(|error| GitError {
                     message: error.to_string(),
                 })?;
@@ -104,6 +105,9 @@ async fn run(
     // enclosing repository (a dotfiles repo at `~`, or the checkout a test runs in).
     if let Some(parent) = cwd.parent() {
         process = process.env(CEILING, parent);
+    }
+    if let Some(index) = index {
+        process = process.env("GIT_INDEX_FILE", index);
     }
     let outcome = process.run().await;
     if let Some(dir) = temp_dir {
@@ -133,7 +137,7 @@ pub async fn git_with_timeout(
     args: &[&str],
     timeout_seconds: i64,
 ) -> Result<String, GitError> {
-    succeeded(run(cwd, args, timeout_seconds, None).await?)
+    succeeded(run(cwd, args, timeout_seconds, None, None).await?)
 }
 
 /// The repository's git folder, symlinks resolved. `<repository>/.git` can be a file pointing
@@ -162,7 +166,27 @@ pub async fn git_sandboxed(
     timeout_seconds: i64,
     writable: &[PathBuf],
 ) -> Result<String, GitError> {
-    succeeded(run(cwd, args, timeout_seconds, Some(writable)).await?)
+    let mut policy = git_policy(writable);
+    if writable.is_empty() {
+        let checkout = resolved(cwd);
+        let home = runner_home();
+        // Managed checkouts live under the hidden runner home. Linux also gives Git a private /tmp.
+        let managed = checkout
+            .strip_prefix(home.join("worktrees"))
+            .is_ok_and(|relative| relative.components().count() == 2);
+        if managed {
+            let common = common_dir(cwd).await?;
+            if common.starts_with("/tmp")
+                && !common.starts_with(&home)
+                && !home.starts_with(&common)
+                && common.ends_with(".git")
+            {
+                policy.readable.push(common);
+            }
+            policy.readable.push(checkout);
+        }
+    }
+    succeeded(run(cwd, args, timeout_seconds, Some(policy), None).await?)
 }
 
 fn succeeded(finished: Finished) -> Result<String, GitError> {
@@ -178,7 +202,7 @@ fn succeeded(finished: Finished) -> Result<String, GitError> {
 /// The exit code and stderr, for commands whose non-zero codes carry meaning
 /// (`show-ref --quiet`). A signal-killed git has no code and is an error.
 pub async fn exit_code(cwd: &Path, args: &[&str]) -> Result<(i32, String), GitError> {
-    let finished = run(cwd, args, DEFAULT_TIMEOUT_SECONDS, None).await?;
+    let finished = run(cwd, args, DEFAULT_TIMEOUT_SECONDS, None, None).await?;
     match finished.code {
         Some(code) => Ok((code, finished.stderr)),
         None => Err(GitError {
@@ -200,4 +224,22 @@ pub fn tail(stderr: &str, fallback: &str) -> String {
     } else {
         text
     }
+}
+
+pub async fn indexed(
+    cwd: &Path,
+    args: &[&str],
+    common: &Path,
+    index: &Path,
+) -> Result<String, GitError> {
+    succeeded(
+        run(
+            cwd,
+            args,
+            DEFAULT_TIMEOUT_SECONDS,
+            Some(git_policy(&[cwd.to_owned(), common.to_owned()])),
+            Some(index),
+        )
+        .await?,
+    )
 }

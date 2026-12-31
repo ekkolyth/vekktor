@@ -143,6 +143,16 @@ pub enum ClientError {
 }
 
 impl ClientError {
+    // transport and API messages may contain URLs or response bodies
+    pub fn log_kind(&self) -> &'static str {
+        match self {
+            Self::Offline => "offline",
+            Self::Api(_) => "api",
+            Self::Incompatible { .. } => "incompatible",
+            Self::Transport(_) => "transport",
+        }
+    }
+
     /// The text a view shows when a command fails.
     pub fn user_message(&self) -> String {
         match self {
@@ -184,6 +194,17 @@ impl Runner {
             keychain_read: false,
             _connection: None,
         }
+    }
+
+    pub fn canvas_url(&self, id: protocol::ThreadId, key: &str) -> Option<String> {
+        if key.len() != 48 || !key.bytes().all(|c| c.is_ascii_alphanumeric()) {
+            return None;
+        }
+        Some(format!(
+            "{}/canvas/{}/{key}",
+            self.endpoint.as_ref()?.base_url(),
+            id.0
+        ))
     }
 
     pub fn config(&self) -> &RunnerConfig {
@@ -458,10 +479,10 @@ enum Ended {
 async fn run_connection(this: WeakEntity<Runner>, cx: &mut AsyncApp) {
     let mut attempt = 0u32;
     loop {
-        let error = match connect_once(&this, cx).await {
+        let (error, kind) = match connect_once(&this, cx).await {
             Ok(Ended::StreamDropped) => {
                 attempt = 0;
-                "the change stream stopped".to_string()
+                ("the change stream stopped".to_string(), "stream stopped")
             }
             Err(error) => match error.downcast_ref::<ClientError>() {
                 // Any request may meet the mismatch first: `POST /pair` on a fresh runner,
@@ -476,14 +497,16 @@ async fn run_connection(this: WeakEntity<Runner>, cx: &mut AsyncApp) {
                     if forget_token(&this, cx).await.is_err() {
                         return;
                     }
-                    format!("{error:#}")
+                    (format!("{error:#}"), "unauthorized")
                 }
-                _ => format!("{error:#}"),
+                other => (
+                    format!("{error:#}"),
+                    other.map_or("connection", ClientError::log_kind),
+                ),
             },
         };
         log::warn!(
-            "lost runner connection attempt={} error={error}",
-            attempt + 1
+            attempt = attempt + 1, error = kind; "lost runner connection"
         );
         attempt += 1;
         let state = if attempt > MAX_RECONNECT_ATTEMPTS {
@@ -559,6 +582,12 @@ async fn connect_once(this: &WeakEntity<Runner>, cx: &mut AsyncApp) -> anyhow::R
             match futures::future::select(next, timeout).await {
                 Either::Right(_) | Either::Left((None, _)) => return Ok(Ended::StreamDropped),
                 Either::Left((Some(Err(error)), _)) => return Err(error),
+                Either::Left((
+                    Some(Ok(SseItem::Frame(StreamFrame::ToolProgress { id, progress }))),
+                    _,
+                )) => {
+                    store.update(cx, |store, cx| store.tool_progress(id, progress, cx));
+                }
                 Either::Left((Some(Ok(SseItem::Frame(StreamFrame::Change(change)))), _)) => {
                     store.update(cx, |store, cx| store.apply_change(change, cx));
                 }
@@ -615,7 +644,7 @@ async fn ensure_token(
         .update(|cx| cx.write_credentials(&url, "session", session.as_bytes()))
         .await
     {
-        log::warn!("failed to store session token error={error:#}");
+        log::warn!(error:? = error.downcast_ref::<std::io::Error>().map(std::io::Error::kind); "failed to store session token");
     }
     Ok(session)
 }
@@ -625,7 +654,7 @@ async fn stored_token(url: &str, cx: &mut AsyncApp) -> Option<String> {
         Ok(Some((_, bytes))) => String::from_utf8(bytes).ok(),
         Ok(None) => None,
         Err(error) => {
-            log::warn!("failed to read session token error={error:#}");
+            log::warn!(error:? = error.downcast_ref::<std::io::Error>().map(std::io::Error::kind); "failed to read session token");
             None
         }
     }
@@ -639,7 +668,7 @@ async fn forget_token(this: &WeakEntity<Runner>, cx: &mut AsyncApp) -> anyhow::R
         launcher::credential_url(runner.config.id)
     })?;
     if let Err(error) = cx.update(|cx| cx.delete_credentials(&url)).await {
-        log::warn!("failed to delete session token error={error:#}");
+        log::warn!(error:? = error.downcast_ref::<std::io::Error>().map(std::io::Error::kind); "failed to delete session token");
     }
     Ok(())
 }

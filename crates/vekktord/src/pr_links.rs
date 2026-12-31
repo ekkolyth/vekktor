@@ -157,12 +157,20 @@ pub async fn probe_branch(thread_id: ThreadId) -> laravel::Result<()> {
     let Some(worktree_id) = thread.worktree_id else {
         return Ok(());
     };
-    let Some(worktree) = Worktree::find(worktree_id).await? else {
+    let Some(mut worktree) = Worktree::find(worktree_id).await? else {
         return Ok(());
     };
     let Some(path) = worktree.path.as_deref() else {
         return Ok(());
     };
+    let path = path.to_owned();
+    if let Some(branch) = crate::worktrees::current_branch(Path::new(&path)).await
+        && branch != worktree.branch
+    {
+        update!(worktree { branch }).await?;
+        changes::record(Entity::Worktree((&worktree).into())).await?;
+    }
+    let path = path.as_str();
     // decision 16a: resolve the repo with hardened git, then run gh outside the worktree
     let Some(repo) = git::git(Path::new(path), &["remote", "get-url", "origin"])
         .await

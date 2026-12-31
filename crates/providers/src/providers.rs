@@ -2,6 +2,27 @@ use futures::{future::BoxFuture, stream::BoxStream};
 use std::{path::PathBuf, sync::Arc};
 
 pub mod checklist;
+
+/// The same CLI overrides apply to probes, interactive sign-in and turns.
+pub fn home_env(
+    provider: protocol::Provider,
+    root: &std::path::Path,
+) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    match provider {
+        protocol::Provider::Claude => vec![(
+            "CLAUDE_CONFIG_DIR".into(),
+            root.join(".claude").into_os_string(),
+        )],
+        protocol::Provider::Codex => {
+            let path = root.join(".codex").into_os_string();
+            vec![
+                ("CODEX_HOME".into(), path.clone()),
+                ("CODEX_SQLITE_HOME".into(), path),
+            ]
+        }
+    }
+}
+
 pub mod claude;
 pub mod codex;
 pub mod fake;
@@ -14,23 +35,30 @@ pub mod skills;
 mod snapshot;
 
 pub use checklist::ChecklistTurn;
+pub use platform::ProcessIdentity;
 pub use protocol::checklist::ChecklistUpdate;
-pub use protocol::process::ProcessIdentity;
-pub use registry::{SessionKey, SessionLease, SessionRegistry};
+pub use registry::{BackgroundLease, SessionKey, SessionLease, SessionRegistry};
 
 #[derive(Clone)]
 pub struct SessionConfig {
+    pub model_options: protocol::ModelOptions,
+    pub interaction_mode: protocol::InteractionMode,
+    pub thread_id: protocol::ThreadId,
+    pub permission_revision: i64,
+    pub permission_mode: protocol::PermissionMode,
     pub cwd: PathBuf,
     pub sandbox: Arc<dyn sandbox::Sandbox>,
     pub policy: sandbox::Policy,
     pub model: String,
     pub resume: Option<String>,
+    pub fork: Option<(String, String)>,
     pub instructions: String,
     pub mcp: McpConfig,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct McpConfig {
+    pub servers: Vec<String>,
     pub url: String,
     pub bearer: String,
 }
@@ -51,12 +79,20 @@ pub struct Prompt {
 #[derive(Clone, Debug, PartialEq)]
 pub enum ProviderEvent {
     SessionId(String),
+    ReplyId(String),
     /// the assistant message's full current content; the stored content is replaced, never appended to
     Text(String),
+    Plan(String),
+    Usage(protocol::TurnUsage),
+    Compacted(protocol::Compaction),
     /// the full current thinking; replaces
     Thinking(String),
     ToolStarted(ToolStart),
-    /// reserved: neither provider streams tool output
+    ToolResultDetails {
+        tool_id: String,
+        exit_code: Option<i32>,
+        diff: Option<String>,
+    },
     ToolOutput {
         tool_id: String,
         output: String,
@@ -88,6 +124,9 @@ pub struct ToolStart {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct TaskUpdate {
+    pub exit_code: Option<i32>,
+    pub kind: protocol::TaskKind,
+    pub process_id: Option<String>,
     pub native_task_id: String,
     pub tool_id: Option<String>,
     pub parent_native_task_id: Option<String>,
@@ -108,11 +147,21 @@ pub trait Provider: Send + Sync {
     fn open(&self, config: SessionConfig) -> BoxFuture<'static, anyhow::Result<Box<dyn Session>>>;
 }
 
+pub type StopTasks =
+    Box<dyn Fn(Vec<String>) -> BoxFuture<'static, anyhow::Result<()>> + Send + Sync>;
+
 pub trait Session: Send {
+    fn task_control(&self) -> StopTasks {
+        Box::new(|_| Box::pin(async { anyhow::bail!("background tasks unavailable") }))
+    }
     fn send(
         &mut self,
         prompt: Prompt,
     ) -> BoxFuture<'_, anyhow::Result<BoxStream<'static, ProviderEvent>>>;
+    fn stop_background(&mut self, _ids: Vec<String>) -> BoxFuture<'_, anyhow::Result<()>> {
+        self.interrupt()
+    }
+
     fn interrupt(&mut self) -> BoxFuture<'_, anyhow::Result<()>>;
     /// writes `prompt` into the running turn as another user message
     fn steer(&mut self, prompt: Prompt) -> BoxFuture<'_, anyhow::Result<()>>;

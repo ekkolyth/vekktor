@@ -122,6 +122,9 @@ async fn a_dead_worker_fails_the_replies_it_was_running(_app: Application) -> la
     let _queue = queue::fake();
     let thread_id = ThreadId(laravel::str::Ulid::new());
     app::threads::create(protocol::CreateThread {
+        model_options: Default::default(),
+        interaction_mode: Default::default(),
+        permission_mode: Default::default(),
         command_id: support::command_id(),
         id: thread_id,
         project_id: None,
@@ -183,7 +186,27 @@ fn the_recorded_port_is_reused_while_free() {
 
 #[cfg(unix)]
 #[laravel::test]
-async fn a_live_pid_file_refuses_a_second_runner(_app: Application) -> laravel::Result<()> {
+async fn a_matching_executable_refuses_a_second_runner(_app: Application) -> laravel::Result<()> {
+    let home = tempfile::tempdir()?;
+    std::fs::write(
+        app::daemon::pid_file(home.path()),
+        std::os::unix::process::parent_id().to_string(),
+    )?;
+    let _processes = process::fake();
+    let _queue = queue::fake();
+    let parent = platform::executable(std::os::unix::process::parent_id()).unwrap();
+    assert_eq!(
+        app::daemon::run(home.path(), &parent, std::future::ready(())).await?,
+        1
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[laravel::test]
+async fn an_unrelated_live_process_does_not_block_startup(
+    _app: Application,
+) -> laravel::Result<()> {
     let home = tempfile::tempdir()?;
     std::fs::write(
         app::daemon::pid_file(home.path()),
@@ -192,8 +215,13 @@ async fn a_live_pid_file_refuses_a_second_runner(_app: Application) -> laravel::
     let _processes = process::fake();
     let _queue = queue::fake();
     assert_eq!(
-        app::daemon::run(home.path(), Path::new(EXE), std::future::pending()).await?,
-        1
+        app::daemon::run(
+            home.path(),
+            Path::new(EXE),
+            laravel::task::sleep(1.seconds())
+        )
+        .await?,
+        0
     );
     Ok(())
 }
@@ -217,5 +245,27 @@ async fn a_pid_file_naming_this_process_is_stale(_app: Application) -> laravel::
         .await?,
         0
     );
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_second_runner_cannot_start_before_the_first_writes_its_pid(
+    _app: Application,
+) -> laravel::Result<()> {
+    let home = tempfile::tempdir()?;
+    let dir = home.path().join("run");
+    platform::private_dir(&dir)?;
+    let held = platform::private_file()
+        .write(true)
+        .create_new(true)
+        .open(dir.join("vekktord.lock"))?;
+    held.try_lock().unwrap();
+    let processes = process::fake();
+    let _queue = queue::fake();
+    assert_eq!(
+        app::daemon::run(home.path(), Path::new(EXE), std::future::ready(())).await?,
+        1
+    );
+    assert!(processes.ran().is_empty());
     Ok(())
 }

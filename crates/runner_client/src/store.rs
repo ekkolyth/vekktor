@@ -2,11 +2,11 @@ use std::collections::{HashMap, HashSet};
 
 use gpui_kit::{Context, EventEmitter};
 use protocol::{
-    Attachment, Change, ChangeOp, Checklist, ChecklistAgentRun, ChecklistTask, Entity, EntityKind,
-    Message, MessageId, MessagePage, PrLink, PrLinkId, Project, ProjectId, ProviderStatus,
-    ProviderTask, ProviderTaskId, Question, QuestionId, QuestionStatus, QueuedMessage,
-    QueuedMessageId, Secret, SecretId, SecretStatus, Snapshot, Thread, ThreadId, ToolEvent, Turn,
-    TurnId, Worktree, WorktreeId,
+    Approval, ApprovalId, Attachment, Change, ChangeOp, Checklist, ChecklistAgentRun,
+    ChecklistTask, Entity, EntityKind, Message, MessageId, MessagePage, PrLink, PrLinkId, Project,
+    ProjectId, ProviderStatus, ProviderTask, ProviderTaskId, Question, QuestionId, QuestionStatus,
+    QueuedMessage, QueuedMessageId, Secret, SecretId, SecretStatus, Snapshot, Thread, ThreadId,
+    ToolEvent, Turn, TurnId, Worktree, WorktreeId,
 };
 
 use crate::ConnectionState;
@@ -15,6 +15,7 @@ use crate::ConnectionState;
 /// log, plus the transcripts of threads whose message pages have been loaded.
 #[derive(Default)]
 pub struct RunnerStore {
+    background: HashMap<protocol::TaskId, protocol::Task>,
     sequence: i64,
     /// Mirrored from `Runner` so views read connection state from the store.
     connection: ConnectionState,
@@ -24,7 +25,8 @@ pub struct RunnerStore {
     turns: HashMap<TurnId, Turn>,
     queued: HashMap<QueuedMessageId, QueuedMessage>,
     secrets: HashMap<SecretId, Secret>,
-    /// Open questions come from the snapshot, settled ones from message pages.
+    /// Open approvals and questions come from the snapshot, settled ones from message pages.
+    approvals: HashMap<ApprovalId, Approval>,
     questions: HashMap<QuestionId, Question>,
     pr_links: HashMap<PrLinkId, PrLink>,
     /// Attachments staged for a queued message, which has no transcript entry yet.
@@ -78,7 +80,9 @@ impl Transcript {
     /// A row already here came from a change applied while the page was in flight, so it
     /// is newer than the page's copy and wins.
     fn merge_page(&mut self, page: MessagePage) {
-        for message in page.messages.into_iter().filter(|message| !message.hidden) {
+        for message in page.messages.into_iter().filter(|message| {
+            !message.hidden || message.content.starts_with(protocol::BACKGROUND_NOTICE)
+        }) {
             if let Err(ix) = self
                 .messages
                 .binary_search_by_key(&message.id, |row| row.id)
@@ -152,6 +156,11 @@ impl RunnerStore {
             self.checklist_tasks.clear();
             self.checklist_runs.clear();
         }
+        self.background = snapshot
+            .background_tasks
+            .into_iter()
+            .map(|t| (t.id, t))
+            .collect();
         self.sequence = snapshot.sequence;
         self.projects = snapshot
             .projects
@@ -180,6 +189,11 @@ impl RunnerStore {
             .collect();
         self.secrets = snapshot
             .pending_secrets
+            .into_iter()
+            .map(|row| (row.id, row))
+            .collect();
+        self.approvals = snapshot
+            .open_approvals
             .into_iter()
             .map(|row| (row.id, row))
             .collect();
@@ -238,6 +252,9 @@ impl RunnerStore {
                 .entry(checklist.id.clone())
                 .or_insert(checklist);
         }
+        for row in page.approvals.drain(..) {
+            self.approvals.entry(row.id).or_insert(row);
+        }
         for row in page.questions.drain(..) {
             self.questions.entry(row.id).or_insert(row);
         }
@@ -259,6 +276,33 @@ impl RunnerStore {
         cx.notify();
     }
 
+    pub(crate) fn tool_progress(
+        &mut self,
+        id: protocol::ToolEventId,
+        progress: String,
+        cx: &mut Context<Self>,
+    ) {
+        for (thread, transcript) in &mut self.transcripts {
+            if let Some(row) = transcript
+                .tool_events
+                .values_mut()
+                .flatten()
+                .find(|row| row.id == id && row.status == protocol::ToolStatus::Running)
+            {
+                row.progress = Some(progress);
+                let message = row.message_id;
+                if let Some(ix) = transcript.index_of(message) {
+                    cx.emit(StoreEvent::EntryUpdated {
+                        thread: *thread,
+                        ix,
+                    });
+                    cx.notify();
+                }
+                break;
+            }
+        }
+    }
+
     /// Changes at or below the current sequence are replays after a resume and are
     /// ignored.
     pub fn apply_change(&mut self, change: Change, cx: &mut Context<Self>) {
@@ -270,9 +314,7 @@ impl RunnerStore {
             (ChangeOp::Upsert, Some(row)) => self.upsert(row, cx),
             (ChangeOp::Upsert, None) => {
                 log::warn!(
-                    "ignored upsert without row sequence={} entity={}",
-                    change.sequence,
-                    change.entity.as_str()
+                    sequence = change.sequence, entity = change.entity.as_str(); "ignored upsert without row"
                 );
             }
             (ChangeOp::Delete, _) => self.delete(change.entity, &change.entity_id, cx),
@@ -280,7 +322,20 @@ impl RunnerStore {
         cx.notify();
     }
 
+    pub fn background_tasks(&self, id: ThreadId) -> impl Iterator<Item = &protocol::Task> {
+        self.background
+            .values()
+            .filter(move |task| task.thread_id == id)
+    }
     fn upsert(&mut self, row: Entity, cx: &mut Context<Self>) {
+        if let Entity::Task(t) = &row {
+            if t.background && t.status == protocol::TaskStatus::Running {
+                self.background.insert(t.id, t.clone());
+            } else {
+                self.background.remove(&t.id);
+            }
+            cx.emit(StoreEvent::ThreadUpdated(t.thread_id));
+        }
         match row {
             Entity::Thread(thread) => {
                 let id = thread.id;
@@ -304,6 +359,11 @@ impl RunnerStore {
             Entity::Secret(secret) => {
                 let thread = secret.thread_id;
                 self.secrets.insert(secret.id, secret);
+                cx.emit(StoreEvent::ThreadUpdated(thread));
+            }
+            Entity::Approval(approval) => {
+                let thread = approval.thread_id;
+                self.approvals.insert(approval.id, approval);
                 cx.emit(StoreEvent::ThreadUpdated(thread));
             }
             Entity::Question(question) => {
@@ -407,7 +467,7 @@ impl RunnerStore {
     }
 
     fn upsert_message(&mut self, message: Message, hold: bool, cx: &mut Context<Self>) {
-        if message.hidden {
+        if message.hidden && !message.content.starts_with(protocol::BACKGROUND_NOTICE) {
             return;
         }
         let thread = message.thread_id;
@@ -500,6 +560,9 @@ impl RunnerStore {
                     self.queued.remove(&id)
                 })
                 .map(|row| row.thread_id),
+            EntityKind::Approval => parse(id)
+                .and_then(|id| self.approvals.remove(&id))
+                .map(|row| row.thread_id),
             EntityKind::Question => parse(id)
                 .and_then(|id| self.questions.remove(&id))
                 .map(|row| row.thread_id),
@@ -565,6 +628,9 @@ impl RunnerStore {
             }
             EntityKind::Task => {
                 let id = parse(id);
+                if let Some(row) = id.and_then(|key| self.background.remove(&key)) {
+                    cx.emit(StoreEvent::ThreadUpdated(row.thread_id));
+                }
                 self.delete_entry(cx, |transcript| {
                     remove_by(&mut transcript.tasks, |row| Some(row.id) == id)
                 });
@@ -614,10 +680,12 @@ impl RunnerStore {
     /// The daemon writes no change rows for a deleted thread's children, so everything
     /// the store holds for it goes here.
     fn remove_thread(&mut self, thread: ThreadId) {
+        self.background.retain(|_, task| task.thread_id != thread);
         self.threads.remove(&thread);
         self.turns.retain(|_, row| row.thread_id != thread);
         self.queued.retain(|_, row| row.thread_id != thread);
         self.secrets.retain(|_, row| row.thread_id != thread);
+        self.approvals.retain(|_, row| row.thread_id != thread);
         self.questions.retain(|_, row| row.thread_id != thread);
         self.pr_links.retain(|_, row| row.thread_id != thread);
         for rows in self.queued_attachments.values_mut() {
@@ -679,6 +747,10 @@ impl RunnerStore {
                 .and_then(|id| self.secrets.get(&id))
                 .cloned()
                 .map(Entity::Secret),
+            EntityKind::Approval => parse(id)
+                .and_then(|id| self.approvals.get(&id))
+                .cloned()
+                .map(Entity::Approval),
             EntityKind::Question => parse(id)
                 .and_then(|id| self.questions.get(&id))
                 .cloned()
@@ -814,6 +886,23 @@ impl RunnerStore {
         secrets
     }
 
+    pub fn open_approval(&self, thread_id: ThreadId) -> Option<&Approval> {
+        self.approvals
+            .values()
+            .filter(|row| row.thread_id == thread_id && row.decision.is_none())
+            .min_by_key(|row| (row.created_at, row.id))
+    }
+
+    /// Oldest first.
+    pub fn settled_approvals(&self, thread_id: ThreadId) -> Vec<&Approval> {
+        let mut approvals: Vec<&Approval> = self
+            .approvals
+            .values()
+            .filter(|row| row.thread_id == thread_id && row.decision.is_some())
+            .collect();
+        approvals.sort_by_key(|row| (row.created_at, row.id));
+        approvals
+    }
     /// A thread has at most one open question in practice; the oldest is the pick.
     pub fn open_question(&self, thread_id: ThreadId) -> Option<&Question> {
         self.questions
@@ -850,6 +939,13 @@ impl RunnerStore {
             .get(&queued_id)
             .map(|rows| rows.iter().collect())
             .unwrap_or_default()
+    }
+
+    pub fn prompt_turn(&self, id: MessageId) -> Option<TurnId> {
+        self.turns
+            .values()
+            .find(|turn| turn.user_message_id == id)
+            .map(|t| t.id)
     }
 
     pub fn turn(&self, turn_id: TurnId) -> Option<&Turn> {

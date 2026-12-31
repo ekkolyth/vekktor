@@ -6,6 +6,7 @@ use super::Role;
 
 #[model]
 pub struct Message {
+    pub fork_point: Option<laravel::db::Json<(String, String)>>,
     pub id: Ulid,
     pub thread_id: Ulid,
     pub turn_id: Option<Ulid>,

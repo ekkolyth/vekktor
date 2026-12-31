@@ -50,6 +50,7 @@ ids!(
     AttachmentId,
     SecretId,
     QuestionId,
+    ApprovalId,
     PrLinkId,
     ProviderTaskId,
     CommandId,

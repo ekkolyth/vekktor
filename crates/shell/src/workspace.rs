@@ -1,6 +1,7 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::empty::{Empty, EmptyContent, EmptyHeader, EmptyTitle};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::sidebar::{
     Sidebar, SidebarCollapsible, SidebarGroup, SidebarHeader, SidebarToggleButton,
@@ -33,6 +34,12 @@ pub enum Center {
 }
 
 pub struct Workspace {
+    badge: usize,
+    notices: Option<std::collections::HashSet<(Ulid, &'static str)>>,
+    search: Entity<InputState>,
+    search_task: Option<gpui_kit::Task<()>>,
+    message_hits: std::collections::HashSet<protocol::ThreadId>,
+    search_failed: bool,
     runners: Entity<RunnerList>,
     thread_list: Entity<ThreadList>,
     center: Center,
@@ -48,7 +55,14 @@ impl Workspace {
         let runners = RunnerList::global(cx);
         let thread_list = cx.new(ThreadList::new);
         Theme::sync_system_appearance(Some(window), cx);
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search threads"));
         let subscriptions = vec![
+            cx.subscribe(&search, |this, _, event, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.search_messages(cx);
+                    cx.notify()
+                }
+            }),
             cx.observe(&thread_list, |_, _, cx| cx.notify()),
             cx.observe(&runners, |this, _, cx| {
                 this.watch_active_runner(cx);
@@ -60,7 +74,16 @@ impl Workspace {
         ];
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
+        if !cfg!(debug_assertions) {
+            crate::updates::check(window, cx);
+        }
         let mut workspace = Workspace {
+            badge: 0,
+            notices: None,
+            search,
+            search_task: None,
+            message_hits: Default::default(),
+            search_failed: false,
             runners,
             thread_list,
             center: Center::Empty,
@@ -83,6 +106,8 @@ impl Workspace {
             return;
         }
         self.watched_runner = id;
+        self.search_messages(cx);
+        self.notices = None;
         self.center = Center::Empty;
         self.thread_list
             .update(cx, |list, cx| list.set_runner(active.clone(), cx));
@@ -91,6 +116,36 @@ impl Workspace {
             // the banner follows the connection, the header the providers' sign-in state
             cx.observe(&store, |_, _, cx| cx.notify())
         });
+    }
+
+    fn search_messages(&mut self, cx: &mut Context<Self>) {
+        self.search_task = None;
+        self.message_hits.clear();
+        self.search_failed = false;
+        let query = self.search.read(cx).value().trim().to_owned();
+        let Some(runner) = self.runners.read(cx).active().filter(|_| !query.is_empty()) else {
+            return;
+        };
+        self.search_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(180))
+                .await;
+            let task = runner.update(cx, |r, cx| {
+                r.send(
+                    runner_client::commands::SearchMessages(protocol::Search { query }),
+                    cx,
+                )
+            });
+            let hits = task.await;
+            this.update(cx, |v, cx| {
+                match hits {
+                    Ok(ids) => v.message_hits.extend(ids),
+                    Err(_) => v.search_failed = true,
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
     }
 
     fn switch_runner(&mut self, action: &SwitchRunner, _: &mut Window, cx: &mut Context<Self>) {
@@ -134,6 +189,94 @@ impl Workspace {
     fn open_providers(&mut self, _: &OpenProviders, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(runner) = self.runners.read(cx).active() {
             providers_settings::open(runner, window, cx);
+        }
+    }
+
+    fn notify_changes(
+        &mut self,
+        runner: &Entity<Runner>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use protocol::{Notify, TurnStatus};
+        let store = runner.read(cx).store();
+        let store = store.read(cx);
+        if *store.connection() != ConnectionState::Connected {
+            self.notices = None;
+            self.update_badge(window, 0);
+            return;
+        }
+        let prefs = self.runners.read(cx).alerts();
+        let mut seen = std::collections::HashSet::new();
+        let mut count = 0;
+        for thread in store
+            .threads()
+            .filter(|thread| thread.archived_at.is_none())
+        {
+            let id = thread.id;
+            let mut record = |key: Ulid, label: &'static str, input: bool| {
+                if input {
+                    count += 1;
+                }
+                seen.insert((key, label));
+                if !self
+                    .notices
+                    .as_ref()
+                    .is_some_and(|old| !old.contains(&(key, label)))
+                    || (!input && prefs.only_needs_input)
+                {
+                    return;
+                }
+                if matches!(prefs.mode, Notify::Both | Notify::Sound) {
+                    window.play_system_bell();
+                }
+                if matches!(prefs.mode, Notify::Both | Notify::System) {
+                    let title = thread.title.clone();
+                    cx.background_executor()
+                        .spawn(async move {
+                            if let Err(error) = notify_rust::Notification::new()
+                                .appname("Vekktor")
+                                .summary(label)
+                                .body(&title)
+                                .show()
+                            {
+                                tracing::warn!(%error,"could not show thread notification");
+                            }
+                        })
+                        .detach();
+                }
+            };
+            if let Some(turn) = store.latest_turn(id) {
+                match turn.status {
+                    TurnStatus::Completed => record(turn.id.0, "Turn finished", false),
+                    TurnStatus::Failed => record(turn.id.0, "Turn failed", false),
+                    _ => {}
+                }
+            }
+            if let Some(q) = store.open_question(id) {
+                record(q.id.0, "Question waiting", true);
+            }
+            if let Some(a) = store.open_approval(id) {
+                record(a.id.0, "Approval waiting", true);
+            }
+            for s in store.pending_secrets(id) {
+                record(s.id.0, "Secret requested", true);
+            }
+        }
+        self.notices = Some(seen);
+        self.update_badge(window, if prefs.mode == Notify::Off { 0 } else { count });
+    }
+
+    fn update_badge(&mut self, window: &mut Window, count: usize) {
+        if count == self.badge {
+            return;
+        }
+        self.badge = count;
+        crate::badge::set(window, count);
+        if count > 0 {
+            window.set_window_title(&format!("({count}) Vekktor"));
+        } else {
+            window.set_window_title("Vekktor");
         }
     }
 
@@ -215,6 +358,11 @@ fn providers_button(runner: &Entity<Runner>, workspace: FocusHandle, cx: &App) -
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let active = self.runners.read(cx).active();
+        if let Some(runner) = &active {
+            self.notify_changes(runner, window, cx);
+        } else {
+            self.update_badge(window, 0);
+        }
         let has_runners = !self.runners.read(cx).runners().is_empty();
         let banner = active
             .as_ref()
@@ -228,14 +376,16 @@ impl Render for Workspace {
                 .accessibility_label("New thread")
                 .on_click(move |_, window, cx| workspace.dispatch_action(&NewThread, window, cx))
         };
-        let header = SidebarHeader::new().when_some(active.as_ref(), |header, runner| {
-            header.child(runner_switcher::render(
-                runner,
-                self.focus_handle.clone(),
-                self.sidebar_collapsed,
-                cx,
-            ))
-        });
+        let header = SidebarHeader::new()
+            .when(!self.sidebar_collapsed, |h| h.flex_col().items_start())
+            .when_some(active.as_ref(), |header, runner| {
+                header.child(runner_switcher::render(
+                    runner,
+                    self.focus_handle.clone(),
+                    self.sidebar_collapsed,
+                    cx,
+                ))
+            });
         let main_header = h_flex()
             .justify_between()
             .px_2()
@@ -260,11 +410,86 @@ impl Render for Workspace {
                     .child(new_thread),
             );
 
-        let sections_block = self.thread_list.read(cx).sections_block(cx);
+        let query = self.search.read(cx).value();
+        let header = header.when(!self.sidebar_collapsed && has_runners, |h| {
+            use protocol::Notify;
+            let prefs = self.runners.read(cx).alerts();
+            h.child(Input::new(&self.search))
+                .when(self.search_failed, |h| {
+                    h.child(Label::new("Message search unavailable"))
+                })
+                .child(
+                    h_flex()
+                        .w_full()
+                        .flex_wrap()
+                        .gap_1()
+                        .child(
+                            Button::new("alerts")
+                                .small()
+                                .ghost()
+                                .label(format!("Alerts · {:?}", prefs.mode))
+                                .on_click(cx.listener(|v, _, _, cx| {
+                                    v.runners.update(cx, |list, cx| {
+                                        let mut prefs = list.alerts();
+                                        prefs.mode = match prefs.mode {
+                                            Notify::Off => Notify::System,
+                                            Notify::System => Notify::Sound,
+                                            Notify::Sound => Notify::Both,
+                                            Notify::Both => Notify::Off,
+                                        };
+                                        list.set_alerts(prefs, cx);
+                                    })
+                                })),
+                        )
+                        .when(prefs.mode != Notify::Off, |row| {
+                            row.child(
+                                Button::new("alerts-input")
+                                    .small()
+                                    .ghost()
+                                    .label(if prefs.only_needs_input {
+                                        "Input only"
+                                    } else {
+                                        "All events"
+                                    })
+                                    .on_click(cx.listener(|v, _, _, cx| {
+                                        v.runners.update(cx, |list, cx| {
+                                            let mut prefs = list.alerts();
+                                            prefs.only_needs_input = !prefs.only_needs_input;
+                                            list.set_alerts(prefs, cx);
+                                        })
+                                    })),
+                            )
+                        }),
+                )
+        });
+        let sections_block = self
+            .thread_list
+            .read(cx)
+            .sections_block(cx)
+            .filter(|_| query.trim().is_empty());
 
         h_flex()
             .size_full()
             .track_focus(&self.focus_handle)
+            .capture_key_down(
+                cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
+                    let key = &event.keystroke;
+                    if matches!(key.key.as_str(), "f" | "j")
+                        && (key.modifiers.platform || key.modifiers.control)
+                        && let Center::Thread(view) = &this.center
+                        && let Ok(thread) = view.clone().downcast::<ThreadView>()
+                    {
+                        thread.update(cx, |view, cx| {
+                            if key.key == "j" {
+                                view.toggle_terminal(window, cx)
+                            } else {
+                                view.open_find(window, cx)
+                            }
+                        });
+                        cx.stop_propagation();
+                    }
+                }),
+            )
             .on_action(cx.listener(Self::switch_runner))
             .on_action(cx.listener(Self::new_thread))
             .on_action(cx.listener(Self::open_runners))
@@ -277,7 +502,11 @@ impl Render for Workspace {
                     .collapsible(SidebarCollapsible::Icon)
                     .collapsed(self.sidebar_collapsed)
                     .header(header)
-                    .children(self.thread_list.read(cx).groups(cx))
+                    .children(self.thread_list.read(cx).filtered_groups(
+                        query.trim(),
+                        &self.message_hits,
+                        cx,
+                    ))
                     .when_some(
                         sections_block.filter(|_| !self.sidebar_collapsed),
                         |sidebar, block| {

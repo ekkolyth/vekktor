@@ -102,6 +102,9 @@ pub enum Message {
 #[serde(tag = "subtype", rename_all = "snake_case")]
 pub enum SystemMessage {
     Init(SystemInit),
+    CompactBoundary {
+        compact_metadata: Option<Value>,
+    },
     TaskStarted(TaskStarted),
     TaskProgress(TaskProgress),
     TaskNotification(TaskNotification),
@@ -169,6 +172,9 @@ pub struct TaskUsage {
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct TaskNotification {
+    #[serde(alias = "exitCode")]
+    pub exit_code: Option<i32>,
+    pub output: Option<String>,
     pub task_id: String,
     pub session_id: Option<String>,
     pub run_id: Option<String>,
@@ -191,6 +197,9 @@ pub struct TaskUpdated {
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct TaskPatch {
+    #[serde(alias = "exitCode")]
+    pub exit_code: Option<i32>,
+    pub output: Option<String>,
     pub is_backgrounded: Option<bool>,
     pub description: Option<String>,
     pub status: Option<String>,
@@ -228,6 +237,7 @@ pub struct AssistantMessage {
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct AssistantBody {
+    pub usage: Option<Value>,
     pub id: Option<String>,
     pub model: Option<String>,
     pub content: Vec<AssistantBlock>,
@@ -309,6 +319,9 @@ pub enum ToolResultContent {
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct ResultMessage {
+    pub usage: Option<Value>,
+    #[serde(rename = "modelUsage")]
+    pub model_usage: Option<Value>,
     pub subtype: String,
     pub is_error: bool,
     pub result: Option<String>,

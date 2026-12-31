@@ -41,6 +41,9 @@ struct Child {
 impl Child {
     fn update(&self) -> TaskUpdate {
         TaskUpdate {
+            exit_code: None,
+            kind: protocol::TaskKind::Subagent,
+            process_id: None,
             native_task_id: self.task_id.clone(),
             tool_id: self.tool_id.clone(),
             parent_native_task_id: self.parent_task_id.clone(),
@@ -602,7 +605,9 @@ impl CodexTasks {
                     start.task_native_id = Some(task_id.clone());
                     self.tool_events.push(ProviderEvent::ToolStarted(start));
                 }
-                completed @ ProviderEvent::ToolCompleted { .. } => self.tool_events.push(completed),
+                completed @ (ProviderEvent::ToolCompleted { .. }
+                | ProviderEvent::ToolResultDetails { .. }
+                | ProviderEvent::ToolOutput { .. }) => self.tool_events.push(completed),
                 _ => {}
             }
         }

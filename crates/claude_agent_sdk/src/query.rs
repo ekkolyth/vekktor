@@ -3,9 +3,10 @@ use crate::{
     Error, Message, Options, Result, UserMessage,
     control::{CONTROL_TIMEOUT, Callbacks, Reply, request_frame, request_id, response_frame},
     message::{Frame, parse_line},
-    transport::{self, Line},
+    transport,
 };
 use futures::{Stream, channel::mpsc};
+use platform::lines::{self, Line};
 use serde_json::{Map, Value, json};
 use std::{
     collections::HashMap,
@@ -38,9 +39,7 @@ struct Inner {
     callbacks: Callbacks,
     next_request: AtomicU64,
     pid: AtomicU32,
-    /// The child's process group id. Set at spawn and kept after the leader exits, so the group
-    /// can be killed when the leader has left descendants behind. Cleared by the first kill.
-    process_group: AtomicU32,
+    process_group: Arc<platform::ProcessGroup>,
     kill: Notify,
     /// `Some(code)` once the child has been reaped; the code is `None` when a signal ended it.
     exit: watch::Receiver<Option<Option<i32>>>,
@@ -49,18 +48,8 @@ struct Inner {
 }
 
 impl Inner {
-    /// Kills the group once. Later calls do nothing, because after the first kill
-    /// every member dies and the number is free for the kernel to reuse.
     fn kill_process_group(&self) {
-        let process_group = self.process_group.swap(0, Ordering::SeqCst);
-        if process_group == 0 {
-            return;
-        }
-        // The group id is the child's pid (see `platform::own_group`). On Unix the kernel keeps that
-        // number reserved while any member is alive; once every member is gone it can be reused, so a
-        // kill after the whole group exited on its own can reach an unrelated group until pid
-        // wraparound. A group that is already gone is not an error.
-        platform::kill_group(process_group).ok();
+        self.process_group.kill().ok();
     }
 
     fn terminate(&self) {
@@ -221,6 +210,8 @@ impl Inner {
 }
 
 pub struct Query {
+    commands: Value,
+    models: Value,
     inner: Arc<Inner>,
     messages: Mutex<Option<mpsc::UnboundedReceiver<Result<Message>>>>,
 }
@@ -245,13 +236,15 @@ impl Query {
             callbacks,
             next_request: AtomicU64::new(0),
             pid: AtomicU32::new(process_group),
-            process_group: AtomicU32::new(process_group),
+            process_group: Arc::new(platform::ProcessGroup::new(process_group)),
             kill: Notify::new(),
             exit,
             stderr_task: tokio::sync::Mutex::new(None),
             max_buffer_size: options.max_buffer_size,
         });
-        let query = Query {
+        let mut query = Query {
+            commands: Value::Null,
+            models: Value::Null,
             inner: Arc::clone(&inner),
             messages: Mutex::new(Some(message_receiver)),
         };
@@ -278,8 +271,20 @@ impl Query {
         if options.forward_subagent_text {
             request["forwardSubagentText"] = Value::Bool(true);
         }
-        inner.control_request("initialize", request).await?;
+        let mut init = inner.control_request("initialize", request).await?;
+        query.commands = init
+            .get_mut("commands")
+            .map(Value::take)
+            .unwrap_or_default();
+        query.models = init.get_mut("models").map(Value::take).unwrap_or_default();
         Ok(query)
+    }
+
+    pub fn commands(&self) -> &Value {
+        &self.commands
+    }
+    pub fn models(&self) -> &Value {
+        &self.models
     }
 
     pub async fn send(&self, message: UserMessage) -> Result<()> {
@@ -293,6 +298,33 @@ impl Query {
             .expect("messages lock")
             .take()
             .unwrap_or_else(|| mpsc::unbounded().1)
+    }
+
+    pub async fn stop_task(&self, task_id: &str) -> Result<()> {
+        self.task_stopper()(task_id.to_owned()).await
+    }
+
+    pub fn task_stopper(
+        &self,
+    ) -> impl Fn(String) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>
+    + Send
+    + Sync
+    + use<> {
+        let inner = Arc::downgrade(&self.inner);
+        move |task_id| {
+            let inner = inner.clone();
+            Box::pin(async move {
+                inner
+                    .upgrade()
+                    .ok_or(Error::ProcessExited { code: None })?
+                    .control_request(
+                        "stop_task",
+                        json!({"subtype":"stop_task","task_id":task_id}),
+                    )
+                    .await
+                    .map(|_| ())
+            })
+        }
     }
 
     pub async fn interrupt(&self) -> Result<()> {
@@ -310,6 +342,10 @@ impl Query {
         self.inner
             .control_request(subtype, Value::Object(request))
             .await
+    }
+
+    pub fn process_group(&self) -> Arc<platform::ProcessGroup> {
+        Arc::clone(&self.inner.process_group)
     }
 
     /// The child's pid, which is also its process group id. `None` once it has been reaped.
@@ -358,10 +394,10 @@ async fn read_stderr(stderr: impl AsyncRead + Unpin, callback: Arc<dyn Fn(&str) 
     let mut line = Vec::new();
     loop {
         line.clear();
-        match transport::read_line(&mut reader, &mut line, MAX_STDERR_LINE_BYTES).await {
+        match lines::read_line(&mut reader, &mut line, MAX_STDERR_LINE_BYTES).await {
             Ok(Line::Complete) => {}
             Ok(Line::TooLong) => {
-                if transport::skip_rest_of_line(&mut reader).await.is_err() {
+                if lines::skip_rest_of_line(&mut reader).await.is_err() {
                     break;
                 }
             }
@@ -377,7 +413,7 @@ async fn read_frames(stdout: ChildStdout, inner: Arc<Inner>, messages: Messages)
     let mut line = Vec::new();
     loop {
         line.clear();
-        match transport::read_line(&mut reader, &mut line, limit).await {
+        match lines::read_line(&mut reader, &mut line, limit).await {
             Ok(Line::Complete) => inner.handle_frame(&String::from_utf8_lossy(&line), &messages),
             Ok(Line::TooLong) => {
                 let _ = messages.unbounded_send(Err(Error::OversizedFrame { limit }));
@@ -441,6 +477,7 @@ mod tests {
             cwd: std::env::temp_dir(),
             model: None,
             resume: None,
+            fork: None,
             append_system_prompt: None,
             mcp_config: None,
             hooks: vec![],
@@ -460,9 +497,9 @@ mod tests {
         };
         let query = Query::start(options).await.unwrap();
         let inner = Arc::clone(&query.inner);
-        assert_ne!(inner.process_group.load(Ordering::SeqCst), 0);
+        assert!(inner.process_group.identity().is_some());
         query.close().await;
         // Drop has run by now; a group number still held here would be signalled by any later kill
-        assert_eq!(inner.process_group.load(Ordering::SeqCst), 0);
+        assert!(inner.process_group.identity().is_none());
     }
 }

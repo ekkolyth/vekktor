@@ -37,13 +37,20 @@ const DIR: &str = concat!(
 
 fn config(prefix: Vec<OsString>) -> SessionConfig {
     SessionConfig {
+        thread_id: "01JF0000000000000000000003".parse().unwrap(),
+        permission_revision: 0,
+        model_options: Default::default(),
+        interaction_mode: Default::default(),
+        permission_mode: Default::default(),
         cwd: std::env::temp_dir(),
         sandbox: Arc::new(Prefix(prefix)),
         policy: sandbox::Policy::default(),
         model: "claude-sonnet-5-5".into(),
         resume: None,
+        fork: None,
         instructions: "thread rules".into(),
         mcp: McpConfig {
+            servers: vec![],
             url: "http://127.0.0.1:4000/mcp".into(),
             bearer: "cap".into(),
         },
@@ -77,13 +84,20 @@ fn prompt(text: &str) -> Prompt {
 #[tokio::test]
 async fn a_turn_streams_events_and_passes_launch_settings() {
     let report = tempfile::NamedTempFile::new().unwrap();
+    let mut options = config(files(
+        &format!("{DIR}/turn.jsonl"),
+        &format!("{DIR}/interrupt.jsonl"),
+        report.path(),
+        &[],
+    ));
+    options.model_options = protocol::ModelOptions {
+        effort: Some("high".into()),
+        fast: Some(true),
+        context_tokens: Some(1_000_000),
+        ..Default::default()
+    };
     let mut session = provider(Duration::from_secs(900))
-        .open(config(files(
-            &format!("{DIR}/turn.jsonl"),
-            &format!("{DIR}/interrupt.jsonl"),
-            report.path(),
-            &[],
-        )))
+        .open(options)
         .await
         .unwrap();
     let identity = session.process_group_id().expect("the CLI runs from open");
@@ -125,10 +139,17 @@ async fn a_turn_streams_events_and_passes_launch_settings() {
     let args: Vec<String> = serde_json::from_value(first["args"].clone()).unwrap();
     assert!(args.contains(&"--append-system-prompt=thread rules".into()));
     assert!(args.contains(&"--permission-mode=bypassPermissions".into()));
+    assert!(args.contains(&"--effort=high".into()));
+    assert!(
+        args.iter()
+            .any(|arg| arg.starts_with("--model=") && arg.ends_with("[1m]"))
+    );
+    assert!(args.contains(&r#"{"fastMode":true}"#.into()));
+    assert!(!args.iter().any(|arg| arg.contains("Bearer cap")));
     let mcp = &args[args.iter().position(|a| a == "--mcp-config").unwrap() + 1];
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(mcp).unwrap(),
-        serde_json::json!({"mcpServers": {"vekktor": {"type": "http", "url": "http://127.0.0.1:4000/mcp", "headers": {"Authorization": "Bearer cap"}}}})
+        serde_json::json!({"mcpServers": {"vekktor": {"type": "http", "url": "http://127.0.0.1:4000/mcp", "headers": {"Authorization": "Bearer ${VKTR_MCP_BEARER}"}}}})
     );
     assert_eq!(first["env"]["mcpNonblocking"], "0");
 }
@@ -714,15 +735,87 @@ async fn an_open_question_pauses_the_stall() {
 }
 
 #[tokio::test]
-async fn other_tools_are_allowed_unchanged() {
+async fn tools_are_denied_without_an_approval_handler() {
     let (turn, prompt) = asking("can-use-tool.jsonl", None);
     let (end, replies) = ask_turn(Duration::from_secs(900), &turn, prompt).await;
     assert_eq!(end, ProviderEvent::Completed);
     assert_eq!(
         replies,
         [
-            serde_json::json!({"behavior": "allow", "updatedInput": {"command": "ls"}}),
-            serde_json::json!({"behavior": "allow", "updatedInput": {"command": "rm -rf /"}}),
+            serde_json::json!({"behavior": "deny", "message":"Questions are not available."}),
+            serde_json::json!({"behavior": "deny", "message":"Questions are not available."}),
         ]
     );
+}
+
+#[tokio::test]
+async fn a_policy_refusal_retries_supervised_before_sending_the_prompt() {
+    let report = tempfile::NamedTempFile::new().unwrap();
+    let options = config(files(
+        &format!("{DIR}/turn.jsonl"),
+        &format!("{DIR}/interrupt.jsonl"),
+        report.path(),
+        &["--reject-bypass"],
+    ));
+    let mut session = provider(Duration::from_secs(30))
+        .open(options)
+        .await
+        .unwrap();
+    let events: Vec<_> = session.send(prompt("go")).await.unwrap().collect().await;
+    assert_eq!(events.last(), Some(&ProviderEvent::Completed));
+    session.close().await;
+    assert!(
+        std::fs::read_to_string(report.path())
+            .unwrap()
+            .contains("--permission-mode=default")
+    );
+}
+
+#[tokio::test]
+async fn background_frames_remain_on_the_original_stream_during_a_second_prompt() {
+    use protocol::{TaskKind, TaskStatus};
+    for (fixture, kind) in [
+        ("task_after_root", TaskKind::Command),
+        ("subagent_after_root", TaskKind::Subagent),
+        ("monitor_wake", TaskKind::Monitor),
+    ] {
+        let report = tempfile::NamedTempFile::new().unwrap();
+        let mut session = provider(Duration::from_secs(3))
+            .open(config(files(
+                &format!("{DIR}/background-{fixture}.jsonl"),
+                &format!("{DIR}/interrupt.jsonl"),
+                report.path(),
+                &["--next-turn", &format!("{DIR}/turn.jsonl")],
+            )))
+            .await
+            .unwrap();
+        let mut first = session.send(prompt("start")).await.unwrap();
+        let mut started = false;
+        while let Some(event) = first.next().await {
+            if let ProviderEvent::TaskUpdated(task) = &event
+                && task.kind == kind
+                && task.background
+                && task.status == TaskStatus::Running
+            {
+                started = true;
+            }
+            if event == ProviderEvent::WaitingOnTasks(true) {
+                break;
+            }
+        }
+        assert!(started, "{fixture}");
+        assert!(session.is_reusable());
+        let second = session
+            .send(prompt("continue"))
+            .await
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await;
+        assert_eq!(second.last(), Some(&ProviderEvent::Completed), "{fixture}");
+        let remaining = tokio::time::timeout(Duration::from_secs(2), first.collect::<Vec<_>>())
+            .await
+            .unwrap();
+        assert!(remaining.iter().any(|e| matches!(e,ProviderEvent::TaskUpdated(t) if t.status==TaskStatus::Completed && t.kind==kind && (kind!=TaskKind::Command || t.exit_code==Some(0)))),"{fixture}: {remaining:?}");
+        session.close().await;
+    }
 }

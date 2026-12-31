@@ -5,6 +5,7 @@ use laravel::time::{SignedDuration, Timestamp};
 use protocol::Entity;
 use protocol::checklist::{ChecklistChange, ChecklistTaskRecord};
 use providers::limits::{EventsBudget, cap_output};
+use providers::messages::INVALID_SESSION;
 use providers::{ChecklistUpdate, ProviderEvent, TaskUpdate, ToolStart};
 
 use crate::changes;
@@ -15,8 +16,6 @@ use crate::models::{Message, Task, TaskStatus, Thread, ToolEvent, ToolStatus, Tu
 use crate::secrets;
 use crate::threads::TurnEnd;
 use crate::worktrees::stored_precision;
-
-const INVALID_SESSION: &str = "The agent sent an invalid session identifier.";
 
 /// Trailing-edge write window: the first change starts the timer and later changes ride the
 /// same write.
@@ -55,6 +54,8 @@ struct ToolSlot {
     id: Ulid,
     start: ToolStart,
     status: ToolStatus,
+    exit_code: Option<i32>,
+    diff: Option<String>,
     progress: Option<String>,
     output: Option<String>,
     output_truncated: bool,
@@ -73,16 +74,19 @@ struct TaskSlot {
 
 /// The in-memory state of one claimed turn's reply, written by `flush`.
 pub struct TurnWriter {
+    usage: Option<protocol::TurnUsage>,
+    compaction: Option<protocol::Compaction>,
+    plan: Option<String>,
     turn_id: Ulid,
     thread_id: Ulid,
     message_id: Ulid,
     stored_session_id: Option<String>,
+    reply_id: Option<String>,
     session_id: Option<String>,
     content: String,
     thinking: Option<String>,
     events_truncated: bool,
     message_dirty: bool,
-    waiting_on_tasks: Option<bool>,
     tools: Vec<ToolSlot>,
     tasks: Vec<TaskSlot>,
     budget: EventsBudget,
@@ -97,16 +101,19 @@ pub struct TurnWriter {
 impl TurnWriter {
     pub fn new(turn: &Turn, thread: &Thread, message: Message, redactions: Vec<String>) -> Self {
         Self {
+            usage: None,
+            compaction: None,
+            plan: None,
             turn_id: turn.id,
             thread_id: thread.id,
             stored_session_id: thread.provider_session_id.clone(),
+            reply_id: None,
             session_id: None,
             content: message.content.clone(),
             thinking: message.thinking.clone(),
             events_truncated: message.events_truncated,
             message_id: message.id,
             message_dirty: false,
-            waiting_on_tasks: None,
             tools: Vec::new(),
             tasks: Vec::new(),
             budget: EventsBudget::new(),
@@ -124,9 +131,11 @@ impl TurnWriter {
 
     /// Whether `flush` has anything to write.
     pub fn is_dirty(&self) -> bool {
-        self.message_dirty
+        self.usage.is_some()
+            || self.compaction.is_some()
+            || self.plan.is_some()
+            || self.message_dirty
             || self.session_id.is_some()
-            || self.waiting_on_tasks.is_some()
             || !self.checklist.is_empty()
             || self.tools.iter().any(|tool| tool.dirty)
             || self.tasks.iter().any(|task| task.dirty)
@@ -142,6 +151,13 @@ impl TurnWriter {
                 Some(stored) if *stored == id => {}
                 Some(_) => return Some(failed(INVALID_SESSION, false, None)),
             },
+            ProviderEvent::ReplyId(id) => {
+                self.reply_id = Some(id);
+                self.message_dirty = true;
+            }
+            ProviderEvent::Usage(usage) => self.usage = Some(usage),
+            ProviderEvent::Compacted(data) => self.compaction = Some(data),
+            ProviderEvent::Plan(full) => self.plan = Some(full),
             ProviderEvent::Text(full) => {
                 self.content = full;
                 self.message_dirty = true;
@@ -150,11 +166,13 @@ impl TurnWriter {
                 self.thinking = Some(full);
                 self.message_dirty = true;
             }
-            ProviderEvent::WaitingOnTasks(waiting) => self.waiting_on_tasks = Some(waiting),
+            ProviderEvent::WaitingOnTasks(_) => {}
             ProviderEvent::ToolStarted(start) => self.tools.push(ToolSlot {
                 id: laravel::str::ulid(),
                 start,
                 status: ToolStatus::Running,
+                exit_code: None,
+                diff: None,
                 progress: None,
                 output: None,
                 output_truncated: false,
@@ -163,6 +181,29 @@ impl TurnWriter {
                 persisted: false,
                 dirty: true,
             }),
+            ProviderEvent::ToolResultDetails {
+                tool_id,
+                exit_code,
+                diff,
+            } => {
+                let mut truncated = false;
+                let diff = diff.map(|text| {
+                    let (capped, cut) = cap_output(&self.redact(&text));
+                    let (kept, over) = self.budget.take(&capped);
+                    truncated = cut || over;
+                    if over {
+                        self.events_truncated = true;
+                        self.message_dirty = true;
+                    }
+                    kept
+                });
+                if let Some(tool) = self.tool(&tool_id) {
+                    tool.exit_code = exit_code;
+                    tool.diff = diff;
+                    tool.output_truncated |= truncated;
+                    tool.dirty = true;
+                }
+            }
             ProviderEvent::ToolOutput { tool_id, output } => {
                 let progress = cap_output(&self.redact(&output)).0;
                 if let Some(tool) = self.tool(&tool_id) {
@@ -192,6 +233,7 @@ impl TurnWriter {
                     None => (None, false),
                 };
                 let tool = &mut self.tools[index];
+                tool.progress = None;
                 tool.status = ToolStatus::Complete;
                 tool.completed_at = Some(now());
                 tool.output = output;
@@ -237,6 +279,16 @@ impl TurnWriter {
             .find(|tool| tool.start.tool_id == tool_id)
     }
 
+    pub fn running_background(&self) -> Vec<Ulid> {
+        self.tasks
+            .iter()
+            .filter(|slot| {
+                slot.update.background && slot.update.status == protocol::TaskStatus::Running
+            })
+            .map(|slot| slot.id)
+            .collect()
+    }
+
     fn task_id(&self, native_task_id: Option<&str>) -> Option<Ulid> {
         let native_task_id = native_task_id?;
         self.tasks
@@ -267,9 +319,11 @@ impl TurnWriter {
         }
         let writer = Redacted { writer: self };
         db::transaction_with_attempts(WRITE_ATTEMPTS, async |_tx| writer.write().await).await?;
+        self.usage = None;
+        self.compaction = None;
+        self.plan = None;
         self.message_dirty = false;
         self.session_id = None;
-        self.waiting_on_tasks = None;
         self.checklist.clear();
         for tool in self.tools.iter_mut().filter(|tool| tool.dirty) {
             tool.dirty = false;
@@ -302,16 +356,74 @@ impl Redacted<'_> {
             let mut thread = Thread::find_or_fail(self.writer.thread_id).await?;
             if thread.provider_session_id.is_none() {
                 update!(thread {
-                    provider_session_id: Some(session_id)
+                    provider_session_id: Some(session_id),
+                    pending_fork: None,
                 })
                 .await?;
                 changes::record(Entity::Thread((&thread).into())).await?;
             }
         }
+        if self.writer.usage.is_some() || self.writer.compaction.is_some() {
+            let mut turn = Turn::find_or_fail(self.writer.turn_id).await?;
+            let usage = self
+                .writer
+                .usage
+                .clone()
+                .map(db::Json)
+                .or_else(|| turn.usage.clone());
+            let mut compaction = self
+                .writer
+                .compaction
+                .clone()
+                .map(db::Json)
+                .or_else(|| turn.compaction.clone());
+            if let Some(c) = &mut compaction {
+                if c.0.before.is_none() {
+                    c.0.before = Turn::query()
+                        .filter(
+                            Turn::thread_id.eq(turn.thread_id)
+                                & Turn::created_at.lt(turn.created_at)
+                                & Turn::usage.is_not_null(),
+                        )
+                        .order_by(Turn::created_at.desc())
+                        .first()
+                        .await?
+                        .and_then(|t| t.usage?.0.context_used);
+                }
+                if c.0.after.is_none() {
+                    c.0.after = self.writer.usage.as_ref().and_then(|u| u.context_used);
+                }
+            }
+            update!(turn {
+                usage: usage,
+                compaction: compaction
+            })
+            .await?;
+            changes::record(Entity::Turn((&turn).into())).await?;
+        }
+        if let Some(markdown) = &self.writer.plan {
+            let mut turn = Turn::find_or_fail(self.writer.turn_id).await?;
+            let plan = protocol::ProposedPlan {
+                turn_id: protocol::TurnId(turn.id),
+                status: protocol::PlanStatus::Draft,
+                markdown: self.text(markdown),
+            };
+            update!(turn {
+                plan: Some(db::Json(plan))
+            })
+            .await?;
+            changes::record(Entity::Turn((&turn).into())).await?;
+        }
         if self.writer.message_dirty {
             let mut message = Message::find_or_fail(self.writer.message_id).await?;
             update!(message {
                 content: self.text(&self.writer.content),
+                fork_point: self
+                    .writer
+                    .stored_session_id
+                    .clone()
+                    .zip(self.writer.reply_id.clone())
+                    .map(db::Json),
                 thinking: self.optional(self.writer.thinking.as_deref()),
                 events_truncated: self.writer.events_truncated,
             })
@@ -330,15 +442,8 @@ impl Redacted<'_> {
         for tool in self.writer.tools.iter().filter(|tool| tool.dirty) {
             self.write_tool(tool).await?;
         }
-        if self.writer.waiting_on_tasks.is_some() || !self.writer.checklist.is_empty() {
-            let mut turn = Turn::find_or_fail(self.writer.turn_id).await?;
-            if let Some(waiting) = self.writer.waiting_on_tasks {
-                update!(turn {
-                    waiting_on_tasks: waiting
-                })
-                .await?;
-                changes::record(Entity::Turn((&turn).into())).await?;
-            }
+        if !self.writer.checklist.is_empty() {
+            let turn = Turn::find_or_fail(self.writer.turn_id).await?;
             for update in &self.writer.checklist {
                 // apply numbers the update and logs a refusal itself; boxed because its future
                 // is too large for a test thread's stack nested this deep
@@ -405,6 +510,9 @@ impl Redacted<'_> {
             task
         } else {
             create!(Task {
+                thread_id: self.writer.thread_id,
+                kind: laravel::db::Json(update.kind),
+                process_id: update.process_id,
                 id: slot.id,
                 message_id: self.writer.message_id,
                 native_task_id: update.native_task_id,
@@ -435,6 +543,8 @@ impl Redacted<'_> {
             update!(tool {
                 task_id,
                 status: slot.status,
+                exit_code: slot.exit_code,
+                diff: self.optional(slot.diff.as_deref()),
                 progress: self.optional(slot.progress.as_deref()),
                 output: self.optional(slot.output.as_deref()),
                 output_truncated: slot.output_truncated,
@@ -451,16 +561,35 @@ impl Redacted<'_> {
                 name: slot.start.name.clone(),
                 preview: self.optional(slot.start.preview.as_deref()),
                 status: slot.status,
+                exit_code: slot.exit_code,
+                diff: self.optional(slot.diff.as_deref()),
                 progress: self.optional(slot.progress.as_deref()),
                 output: self.optional(slot.output.as_deref()),
                 output_truncated: slot.output_truncated,
-                risk_flagged: false,
+                risk_flagged: slot.start.preview.as_deref().is_some_and(|preview| {
+                    let lower = preview.to_ascii_lowercase();
+                    [
+                        "rm -rf ",
+                        "git reset --hard",
+                        "git clean -f",
+                        "git push --force",
+                        "drop database ",
+                        "drop table ",
+                        "remove-item -recurse",
+                    ]
+                    .iter()
+                    .any(|pattern| lower.contains(pattern))
+                }),
                 started_at: slot.started_at,
                 completed_at: slot.completed_at,
             })
             .await?
         };
-        changes::record(Entity::ToolEvent((&tool).into())).await?;
+        if !slot.persisted || slot.status == ToolStatus::Complete {
+            let mut row = protocol::ToolEvent::from(&tool);
+            row.progress = None;
+            changes::record(Entity::ToolEvent(row)).await?;
+        }
         Ok(())
     }
 }

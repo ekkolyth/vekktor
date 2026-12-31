@@ -14,6 +14,9 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Command {
+    /// Provision local Windows sandbox accounts and firewall rules.
+    #[cfg(windows)]
+    SandboxSetup,
     Install,
     Update {
         /// Swaps in the staged daemon; run by the new `vktr` that `update` just placed.

@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use laravel::cache;
 use laravel::db::{self, Json};
@@ -37,7 +37,7 @@ struct Probe {
 
 /// Probes both providers and stores what it found. Usage is left as it was.
 pub async fn refresh() -> laravel::Result<()> {
-    let (user_home, runner_home) = (user_home(), git::runner_home());
+    let (user_home, runner_home) = (crate::home::user_home(), git::runner_home());
     let (claude, codex) = futures::join!(
         probe_claude(&user_home),
         probe_codex(&user_home, &runner_home)
@@ -46,32 +46,42 @@ pub async fn refresh() -> laravel::Result<()> {
     store(Provider::Codex, codex).await
 }
 
-fn user_home() -> PathBuf {
-    platform::user_home().unwrap_or_default()
-}
-
 async fn probe_claude(user_home: &Path) -> Probe {
+    let provider_home = git::runner_home().join("providers");
     let (version, auth, latest) = futures::join!(
-        run(user_home, ["claude", "--version"]),
-        run(user_home, ["claude", "auth", "status", "--json"]),
-        latest_claude(user_home),
+        run(Provider::Claude, user_home, ["claude", "--version"]),
+        run(
+            Provider::Claude,
+            user_home,
+            ["claude", "auth", "status", "--json"]
+        ),
+        latest_claude(&provider_home),
     );
     let auth = auth
         .and_then(|output| serde_json::from_str::<ClaudeAuth>(&output).ok())
         .unwrap_or_default();
-    let signed_in = auth.logged_in;
+    let has_key = providers::claude::api_key(provider_home).await.is_some();
+    let signed_in = auth.logged_in || has_key;
     Probe {
         signed_in,
-        account: auth.email.filter(|_| signed_in),
+        account: if has_key {
+            Some("API key".to_owned())
+        } else {
+            auth.email.filter(|_| signed_in)
+        },
         version: version.as_deref().and_then(parse_claude_version),
         latest_version: latest,
         pinned_version: None,
-        skills: scan_skills(&user_home.join(skills::CLAUDE_ROOT)),
+        skills: scan_skills(
+            &git::runner_home()
+                .join("providers")
+                .join(skills::CLAUDE_ROOT),
+        ),
     }
 }
 
 async fn probe_codex(user_home: &Path, runner_home: &Path) -> Probe {
-    let skills = scan_skills(&user_home.join(skills::CODEX_ROOT));
+    let skills = scan_skills(&runner_home.join("providers").join(skills::CODEX_ROOT));
     let pinned_version = Some(codex_app_server::CODEX_VERSION.to_owned());
     let Some(binary) = codex_install::executable(runner_home) else {
         return Probe {
@@ -85,8 +95,13 @@ async fn probe_codex(user_home: &Path, runner_home: &Path) -> Probe {
     };
     let binary = binary.into_os_string();
     let (version, login, latest) = futures::join!(
-        run(user_home, [binary.clone(), "--version".into()]),
+        run(
+            Provider::Codex,
+            user_home,
+            [binary.clone(), "--version".into()]
+        ),
         provider_sandbox::run(
+            Provider::Codex,
             [binary.clone(), "login".into(), "status".into()],
             user_home,
             COMMAND_TIMEOUT_SECONDS,
@@ -126,10 +141,11 @@ struct ClaudeAuth {
 
 /// Stdout of a successful sandboxed run; a missing program, a timeout, or a failure is `None`.
 async fn run<S: Into<std::ffi::OsString>>(
+    provider: Provider,
     cwd: &Path,
     command: impl IntoIterator<Item = S>,
 ) -> Option<String> {
-    let result = provider_sandbox::run(command, cwd, COMMAND_TIMEOUT_SECONDS)
+    let result = provider_sandbox::run(provider, command, cwd, COMMAND_TIMEOUT_SECONDS)
         .await
         .ok()?;
     result.successful().then(|| result.output().into_owned())
@@ -213,6 +229,9 @@ fn claude_channel(user_home: &Path, managed: &Path) -> &'static str {
         .iter()
         .rev()
         .find_map(|file| {
+            if !file.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                return None;
+            }
             let setting: ChannelSetting =
                 serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
             match setting.channel.as_str() {
@@ -226,6 +245,12 @@ fn claude_channel(user_home: &Path, managed: &Path) -> &'static str {
 
 async fn store(provider: Provider, probe: Probe) -> laravel::Result<()> {
     let key = provider.as_str();
+    let (models, mut commands) = if probe.signed_in {
+        crate::model_catalog::discover(provider, probe.version.as_deref()).await
+    } else {
+        (vec![], vec![])
+    };
+    commands.retain(|name| !probe.skills.iter().any(|s| &s.name == name));
     let account = probe.account.filter(|_| probe.signed_in);
     db::transaction_with_attempts(WRITE_ATTEMPTS, async |_tx| {
         let checked_at = stored_precision(laravel::now().timestamp());
@@ -237,6 +262,8 @@ async fn store(provider: Provider, probe: Probe) -> laravel::Result<()> {
                     version: probe.version.clone(),
                     latest_version: probe.latest_version.clone(),
                     pinned_version: probe.pinned_version.clone(),
+                    commands: Json(commands.clone()),
+                    models: Json(models.clone()),
                     skills: Json(probe.skills.clone()),
                     checked_at,
                 })
@@ -251,6 +278,8 @@ async fn store(provider: Provider, probe: Probe) -> laravel::Result<()> {
                     version: probe.version.clone(),
                     latest_version: probe.latest_version.clone(),
                     pinned_version: probe.pinned_version.clone(),
+                    commands: Json(commands.clone()),
+                    models: Json(models.clone()),
                     skills: Json(probe.skills.clone()),
                     checked_at,
                 })

@@ -1,6 +1,7 @@
 use crate::generated::servernotification::ServerNotification;
 use anyhow::Context as _;
 use futures::{Stream, channel::mpsc};
+use platform::lines::{Line, read_line, skip_rest_of_line};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
@@ -14,7 +15,7 @@ use std::{
     },
 };
 use tokio::{
-    io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncWriteExt, BufReader},
     process::{ChildStderr, ChildStdout},
     sync::{Notify, oneshot, watch},
 };
@@ -81,9 +82,7 @@ struct Shared {
     pending: Pending,
     oversized_frame: AtomicBool,
     pid: AtomicU32,
-    /// The child's process group id. Set at spawn and kept after the leader exits, so the group
-    /// can be killed when the leader has left descendants behind. Cleared by the first kill.
-    process_group: AtomicU32,
+    process_group: Arc<platform::ProcessGroup>,
     kill: Notify,
     stderr_lines: Mutex<VecDeque<String>>,
     /// The writer's queue; `None` once stdin is closed. Replies to Codex's own requests use it too.
@@ -101,18 +100,8 @@ impl Shared {
             .map_err(|_| anyhow::anyhow!("Codex stdin is closed."))
     }
 
-    /// Kills the group once. Later calls do nothing, because after the first kill
-    /// every member dies and the number is free for the kernel to reuse.
     fn kill_process_group(&self) {
-        let process_group = self.process_group.swap(0, Ordering::SeqCst);
-        if process_group == 0 {
-            return;
-        }
-        // The group id is the child's pid (see `platform::own_group`). On Unix the kernel keeps that
-        // number reserved while any member is alive; once every member is gone it can be reused, so a
-        // kill after the whole group exited on its own can reach an unrelated group until pid
-        // wraparound. A group that is already gone is not an error.
-        platform::kill_group(process_group).ok();
+        self.process_group.kill().ok();
     }
 }
 
@@ -140,6 +129,7 @@ impl CodexClient {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
         platform::own_group(process.as_std_mut());
+        platform::isolate_provider(process.as_std_mut())?;
         for name in &command.env_remove {
             process.env_remove(name);
         }
@@ -164,7 +154,7 @@ impl CodexClient {
             pending: Mutex::new(Some(HashMap::new())),
             oversized_frame: AtomicBool::new(false),
             pid: AtomicU32::new(child.id().unwrap_or(0)),
-            process_group: AtomicU32::new(child.id().unwrap_or(0)),
+            process_group: Arc::new(platform::ProcessGroup::new(child.id().unwrap_or(0))),
             kill: Notify::new(),
             stderr_lines: Mutex::new(VecDeque::new()),
             lines: Mutex::new(Some(lines_sender)),
@@ -284,6 +274,10 @@ impl CodexClient {
         protocol::text::last_chars(joined.trim_end(), STDERR_TAIL_CHARS)
     }
 
+    pub fn process_group(&self) -> Arc<platform::ProcessGroup> {
+        Arc::clone(&self.shared.process_group)
+    }
+
     /// The child's pid, which is also its process group id. `None` once it has been reaped.
     pub fn pid(&self) -> Option<u32> {
         match self.shared.pid.load(Ordering::SeqCst) {
@@ -386,7 +380,6 @@ fn handle_frame(
     shared: &Shared,
     notifications: &mpsc::UnboundedSender<ServerNotification>,
 ) {
-    let line = line.strip_suffix(b"\r").unwrap_or(line);
     if line.is_empty() {
         return;
     }
@@ -397,7 +390,14 @@ fn handle_frame(
     let method = frame.get("method").and_then(Value::as_str);
     match (frame.get("id"), method) {
         (Some(id), Some(method)) => {
-            if method == REQUEST_USER_INPUT {
+            if matches!(
+                method,
+                REQUEST_USER_INPUT
+                    | "item/commandExecution/requestApproval"
+                    | "item/fileChange/requestApproval"
+                    | "item/permissions/requestApproval"
+                    | "mcpServer/elicitation/request"
+            ) {
                 let request = ServerRequest {
                     id: id.clone(),
                     method: method.to_owned(),
@@ -466,9 +466,7 @@ async fn read_stderr(stderr: ChildStderr, shared: Arc<Shared>) {
     loop {
         line.clear();
         let text = match read_line(&mut reader, &mut line, MAX_STDERR_LINE_BYTES).await {
-            Ok(Line::Complete) => {
-                String::from_utf8_lossy(line.strip_suffix(b"\r").unwrap_or(&line)).into_owned()
-            }
+            Ok(Line::Complete) => String::from_utf8_lossy(&line).into_owned(),
             Ok(Line::TooLong) => {
                 if let Err(error) = skip_rest_of_line(&mut reader).await {
                     tracing::warn!(%error, "failed to read codex stderr");
@@ -490,56 +488,6 @@ async fn read_stderr(stderr: ChildStderr, shared: Arc<Shared>) {
     }
 }
 
-enum Line {
-    Complete,
-    TooLong,
-    EndOfStream,
-}
-
-/// Reads up to the next newline into `line`, without the newline. Stops as soon as the line passes
-/// `limit` bytes, so a runaway line is never held in memory.
-async fn read_line(
-    reader: &mut (impl AsyncBufRead + Unpin),
-    line: &mut Vec<u8>,
-    limit: usize,
-) -> std::io::Result<Line> {
-    loop {
-        let available = reader.fill_buf().await?;
-        if available.is_empty() {
-            return Ok(if line.is_empty() {
-                Line::EndOfStream
-            } else {
-                Line::Complete
-            });
-        }
-        let newline = available.iter().position(|byte| *byte == b'\n');
-        let taken = newline.unwrap_or(available.len());
-        if line.len() + taken > limit {
-            return Ok(Line::TooLong);
-        }
-        line.extend_from_slice(&available[..taken]);
-        reader.consume(taken + usize::from(newline.is_some()));
-        if newline.is_some() {
-            return Ok(Line::Complete);
-        }
-    }
-}
-
-async fn skip_rest_of_line(reader: &mut (impl AsyncBufRead + Unpin)) -> std::io::Result<()> {
-    loop {
-        let available = reader.fill_buf().await?;
-        if available.is_empty() {
-            return Ok(());
-        }
-        let newline = available.iter().position(|byte| *byte == b'\n');
-        let consumed = newline.map_or(available.len(), |position| position + 1);
-        reader.consume(consumed);
-        if newline.is_some() {
-            return Ok(());
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -553,9 +501,9 @@ mod tests {
         };
         let client = CodexClient::spawn(&command, Path::new("."), &[]).unwrap();
         let shared = Arc::clone(&client.shared);
-        assert_ne!(shared.process_group.load(Ordering::SeqCst), 0);
+        assert!(shared.process_group.identity().is_some());
         client.shutdown().await;
         // Drop has run by now; a group number still held here would be signalled by any later kill
-        assert_eq!(shared.process_group.load(Ordering::SeqCst), 0);
+        assert!(shared.process_group.identity().is_none());
     }
 }

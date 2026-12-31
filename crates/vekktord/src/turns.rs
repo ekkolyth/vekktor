@@ -1,3 +1,4 @@
+mod background;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -67,13 +68,18 @@ pub async fn run(turn_id: TurnId, factory: &ProviderFactory) -> laravel::Result<
             return threads::finish_turn(turn, failed(PROVIDER_FAILED)).await;
         }
     };
-    let redactions = match secrets::redactions(thread.id).await {
+    let mut redactions = match secrets::redactions(thread.id).await {
         Ok(redactions) => redactions,
         Err(error) => {
             tracing::error!(turn_id = %turn.id, error = %error, "failed to load redactions");
             return threads::finish_turn(turn, failed(PROVIDER_FAILED)).await;
         }
     };
+    if thread.provider == Provider::Claude
+        && let Some(key) = providers::claude::api_key(git::runner_home().join("providers")).await
+    {
+        redactions.push(key);
+    }
     let mut writer = TurnWriter::new(&turn, &thread, assistant_message, redactions);
     let writer_id = laravel::str::ulid().to_string();
     let (thread_key, turn_key) = (ThreadId(thread.id), TurnId(turn.id));
@@ -90,7 +96,30 @@ pub async fn run(turn_id: TurnId, factory: &ProviderFactory) -> laravel::Result<
     };
 
     let prompt = Prompt {
-        text: user_message.content.clone(),
+        text: if thread.provider_session_id.is_none()
+            && thread.pending_fork.is_none()
+            && thread.permission_revision > 0
+        {
+            let rows = Message::query()
+                .filter(Message::thread_id.eq(thread.id))
+                .filter(Message::created_at.lt(user_message.created_at))
+                .order_by(Message::created_at.desc())
+                .limit(40)
+                .get()
+                .await?;
+            let mut text = String::new();
+            for row in rows.iter().rev().filter(|row| !row.hidden) {
+                text.push_str(&format!(
+                    "{:?}: {}\n",
+                    row.role,
+                    &row.content[..row.content.floor_char_boundary(4096)]
+                ));
+            }
+            text.push_str(&user_message.content);
+            text
+        } else {
+            user_message.content.clone()
+        },
         attachment_text,
         images,
         files,
@@ -104,6 +133,13 @@ pub async fn run(turn_id: TurnId, factory: &ProviderFactory) -> laravel::Result<
         }),
         questions: None,
     };
+    if let Some(path) = worktree.as_ref().and_then(|w| w.path.as_deref())
+        && crate::checkpoints::capture(Path::new(path), thread.id, turn.id, "before")
+            .await
+            .is_err()
+    {
+        tracing::warn!(turn_id=%turn.id,"could not capture before checkpoint");
+    }
     let end = match drive(
         &turn,
         &thread,
@@ -121,6 +157,13 @@ pub async fn run(turn_id: TurnId, factory: &ProviderFactory) -> laravel::Result<
             failed(PROVIDER_FAILED)
         }
     };
+    if let Some(path) = worktree.as_ref().and_then(|w| w.path.as_deref())
+        && crate::checkpoints::capture(Path::new(path), thread.id, turn.id, "after")
+            .await
+            .is_err()
+    {
+        tracing::warn!(turn_id=%turn.id,"could not capture after checkpoint");
+    }
     // a reply whose last write failed is incomplete, whatever the provider reported
     let end = match writer.flush().await {
         Ok(()) => end,
@@ -245,7 +288,11 @@ async fn drive(
     writer: &mut TurnWriter,
     factory: &ProviderFactory,
 ) -> laravel::Result<TurnEnd> {
-    let (asker, mut asks) = questions::asker();
+    #[cfg(target_os = "linux")]
+    if let Err(error) = platform::check_provider_isolation() {
+        return Ok(failed(&error.to_string()));
+    }
+    let (asker, mut asks, mut approvals) = questions::asker();
     prompt.questions = Some(Arc::new(asker));
     let config = session_config(turn, thread, worktree, capability).await?;
     let provider = factory.provider(thread.provider.into());
@@ -277,12 +324,30 @@ async fn drive(
     // open questions the provider is waiting on; dropping a sender answers it `Expired`
     let mut waiting: Vec<(Ulid, oneshot::Sender<AskReply>)> = Vec::new();
     let mut asks_open = true;
+    let mut approvals_open = true;
+    let mut pending: Vec<(Ulid, oneshot::Sender<questions::ApprovalReply>)> = Vec::new();
     let end = loop {
         laravel::task::select! {
             event = events.next() => {
                 let Some(event) = event else {
                     break failed(PROVIDER_FAILED);
                 };
+                if matches!(event,providers::ProviderEvent::WaitingOnTasks(true)) && !interrupted {
+                    let ids=writer.running_background();
+                    if !ids.is_empty(){
+                        writer.flush().await?;
+                        let lease = lease.park();
+                        laravel::task::spawn(async move {
+                            if let Err(error)=background::listen(&ids,lease,events).await{
+                                tracing::warn!(%error,"background session ended unexpectedly");
+                            }
+                            if let Err(error)=background::fail_remaining(&ids).await{
+                                tracing::error!(%error,"failed to settle background tasks");
+                            }
+                        });
+                        return Ok(TurnEnd::Completed)
+                    }
+                }
                 if let Some(end) = writer.apply(event) {
                     break end;
                 }
@@ -290,6 +355,14 @@ async fn drive(
                     coalescer.mark(laravel::now().timestamp());
                 }
             }
+            approval = approvals.next(), if approvals_open => match approval {
+                Some((request, reply)) if !interrupted => {
+                    let id = crate::approvals::open(thread.id, turn.id, &request).await?;
+                    pending.push((id, reply));
+                }
+                Some(_) => {},
+                None => approvals_open = false,
+            },
             asked = asks.next(), if asks_open => match asked {
                 Some((request, reply)) => {
                     let question_id = questions::open(thread.id, turn.id, &request).await?;
@@ -307,6 +380,7 @@ async fn drive(
             _ = interrupt_checks.tick() => {
                 if !interrupted && Turn::find_or_fail(turn.id).await?.interrupt_requested {
                     interrupted = true;
+                    pending.clear();
                     // unblocks a provider parked in its ask callback; the rows stay Open
                     for (_, reply) in waiting.drain(..) {
                         let _ = reply.send(AskReply::Expired);
@@ -319,6 +393,7 @@ async fn drive(
                 if !interrupted {
                     deliver_steers(turn, thread, &mut **lease, &mut delivered).await?;
                     settle_questions(&mut waiting).await?;
+                    settle_approvals(&mut pending).await?;
                     // a value handed over now must be known before the reply's next event
                     writer.reload_redactions().await?;
                 }
@@ -332,6 +407,22 @@ async fn drive(
     drop(events);
     drop(lease);
     Ok(end)
+}
+
+async fn settle_approvals(
+    pending: &mut Vec<(Ulid, oneshot::Sender<questions::ApprovalReply>)>,
+) -> laravel::Result<()> {
+    for index in (0..pending.len()).rev() {
+        let Some(row) = crate::models::Approval::find(pending[index].0).await? else {
+            pending.swap_remove(index);
+            continue;
+        };
+        if let Some(Json(decision)) = row.decision {
+            let (_, reply) = pending.swap_remove(index);
+            let _ = reply.send((decision, row.feedback));
+        }
+    }
+    Ok(())
 }
 
 /// Hands each settled question's reply to the provider waiting on it. An answer the provider no
@@ -480,14 +571,26 @@ async fn session_config(
         checklist_instructions(thread.provider.into()),
     ]
     .join("\n\n");
+    let mut policy = policy(&home, &cwd, git_dirs.as_ref(), thread.id);
+    policy.writable.push(crate::provider_sandbox::prepare(
+        &home,
+        thread.provider.into(),
+    )?);
     Ok(SessionConfig {
-        policy: policy(&home, &cwd, git_dirs.as_ref(), thread.id),
+        thread_id: ThreadId(thread.id),
+        permission_revision: thread.permission_revision,
+        model_options: turn.model_options.0.clone(),
+        interaction_mode: thread.interaction_mode.0,
+        permission_mode: thread.permission_mode.0,
+        policy,
         cwd,
         sandbox: Arc::from(sandbox::native()),
         model: turn.model.clone(),
         resume: thread.provider_session_id.clone(),
+        fork: thread.pending_fork.as_ref().map(|v| v.0.clone()),
         instructions,
         mcp: McpConfig {
+            servers: crate::mcp_servers::enabled(thread.provider.into())?,
             url: format!("http://127.0.0.1:{}/api/mcp", laravel::config().server.port),
             bearer: capability.to_owned(),
         },
@@ -509,10 +612,8 @@ pub fn policy(
     git_dirs: Option<&GitDirs>,
     thread_id: Ulid,
 ) -> sandbox::Policy {
-    let user_home = git::resolved(&platform::user_home().unwrap_or_default());
     let mut writable = vec![cwd.to_path_buf()];
     writable.extend(git_dirs.map(|dirs| dirs.common.clone()));
-    writable.extend(crate::provider_sandbox::config_paths(&user_home));
     let thread = thread_id.to_string();
     let mut readable = vec![
         home.join("attachments").join(&thread),
@@ -523,7 +624,7 @@ pub fn policy(
     sandbox::Policy {
         writable,
         readable,
-        hidden: vec![home.to_path_buf()],
+        hidden: crate::provider_sandbox::hidden(home),
         memory_max_bytes: Some(MEMORY_MAX_BYTES),
         allow_network: true,
     }
@@ -561,7 +662,7 @@ fn git_read_only(dirs: &GitDirs) -> Vec<PathBuf> {
 
 pub fn thread_instructions(thread_id: Ulid) -> String {
     format!(
-        "This thread's id is {thread_id}. To get a credential from the user, call the vekktor request_secret tool; never ask for one in chat."
+        "This thread's id is {thread_id}. To get a credential from the user, call the vekktor request_secret tool; never ask for one in chat. Use the vekktor publish_canvas tool for self-contained HTML screens. Set waiting for a decision, put data-choice on each option and use a data-multiselect container for multiple choices. The viewer handles clicks and Submit. End your turn after publishing a decision."
     )
 }
 
@@ -604,6 +705,24 @@ pub async fn fail(turn_id: TurnId, message: &str) -> laravel::Result<()> {
 /// groups), provider sign-ins and updates (re-dispatching the turns an update held), and the
 /// checklist writers. Only safe while no worker runs. Returns how many turns it failed.
 pub async fn recover() -> laravel::Result<usize> {
+    crate::canvas::expire(true).await?;
+    use crate::models::{Task, TaskStatus};
+    for mut task in Task::query()
+        .filter(Task::background.eq(true) & Task::status.eq(TaskStatus::Running))
+        .get()
+        .await?
+    {
+        db::transaction(async move |_| {
+            update!(task {
+                status: TaskStatus::Failed,
+                completed_at: Some(laravel::now().timestamp())
+            })
+            .await?;
+            changes::record(Entity::Task((&task).into())).await?;
+            Ok(())
+        })
+        .await?;
+    }
     let running = Turn::query()
         .filter(Turn::status.eq(TurnStatus::Running))
         .get()
@@ -614,7 +733,7 @@ pub async fn recover() -> laravel::Result<usize> {
             kill_process_group(turn.id, identity);
         }
         set_process_identity(turn.id, None).await?;
-        threads::finish_turn(turn, failed(RUNNER_RESTARTED)).await?;
+        threads::recover_turn(turn, failed(RUNNER_RESTARTED)).await?;
     }
 
     let tasks = ProviderTask::query()
@@ -666,40 +785,33 @@ pub async fn recover() -> laravel::Result<usize> {
 /// reused by another process (after a reboot, say) is left alone.
 fn kill_process_group(turn_id: Ulid, identity: &ProcessIdentity) {
     let pgid = identity.pgid;
-    // 0 is the daemon's own group and -1 every process it may signal
-    if pgid <= 1 {
-        return;
-    }
-    let same_process = providers::process::identity(pgid)
-        .is_some_and(|current| current.started == identity.started);
-    if !same_process {
-        return;
-    }
-    // pgid > 1, so the target is that one process group; one already gone is not an error
-    if let Err(error) = platform::kill_group(pgid as u32) {
+    if let Err(error) = identity.kill_if_current() {
         tracing::warn!(turn_id = %turn_id, pgid, error = %error, "failed to kill provider process group");
     }
 }
 
 /// Dispatches the open turn of each live thread in the worktree; called when its setup ends.
-pub async fn dispatch_pending(worktree_id: Ulid) -> laravel::Result<()> {
+pub async fn dispatch_pending(worktree_id: Ulid, setup: SetupStatus) -> laravel::Result<()> {
     let threads = Thread::query()
         .filter(Thread::worktree_id.eq(worktree_id) & Thread::deleted_at.is_null())
         .get()
         .await?;
     for thread in threads {
-        let latest = Turn::query()
-            .filter(Turn::thread_id.eq(thread.id))
-            .order_by(Turn::created_at.desc())
-            .order_by(Turn::id.desc())
-            .first()
-            .await?;
-        if let Some(turn) = latest.filter(|turn| turn.status == TurnStatus::Pending) {
+        let Some(turn) = threads::latest_turn(thread.id).await? else {
+            continue;
+        };
+        if turn.status == TurnStatus::Pending {
             RunTurn {
                 turn_id: TurnId(turn.id),
             }
             .dispatch()
             .await?;
+        } else if setup == SetupStatus::Ready
+            && turn.status == TurnStatus::Failed
+            && turn.started_at.is_none()
+            && turn.error.as_deref() == Some(SETUP_FAILED)
+        {
+            threads::promote_unless_archived(&thread, false).await?;
         }
     }
     Ok(())

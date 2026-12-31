@@ -27,12 +27,22 @@ const REMOVED_ENV: [&str; 3] = [
     "ANTHROPIC_API_KEY",
     "OPENAI_API_KEY",
 ];
+const WINDOWS_FILES: [&str; 6] = [
+    "bin/codex.exe",
+    "bin/codex-code-mode-host.exe",
+    "bin/codex-exec-server.exe",
+    "codex-path/rg.exe",
+    "codex-resources/codex-command-runner.exe",
+    "codex-resources/codex-windows-sandbox-setup.exe",
+];
 const PACKAGE_FILES: [&str; 3] = ["bin/codex", "bin/codex-code-mode-host", "codex-path/rg"];
 const MANIFEST_LIMIT: u64 = 8192;
 
 /// The Codex package target for this machine.
 pub fn codex_target() -> anyhow::Result<&'static str> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("windows", "aarch64") => Ok("aarch64-pc-windows-msvc"),
+        ("windows", "x86_64") => Ok("x86_64-pc-windows-msvc"),
         ("macos", "aarch64") => Ok("aarch64-apple-darwin"),
         ("macos", "x86_64") => Ok("x86_64-apple-darwin"),
         ("linux", "aarch64") => Ok("aarch64-unknown-linux-musl"),
@@ -68,18 +78,23 @@ pub fn install_codex(
     let archive_name = format!("codex-package-{target}.tar.gz");
     let release = format!("{}/rust-v{version}", base_url.trim_end_matches('/'));
     let archive = staging.dir.join("download.tar.gz");
-    process::checked(
+    let downloads = local_source(base_url)?;
+    installer_checked(
         Command::new("curl")
-            .args(["-fsSL", "-o"])
+            .args(["-q", "-fsSL", "-o"])
             .arg(&archive)
             .arg(format!("{release}/{archive_name}")),
-        "curl",
+        Some(&staging.dir),
+        &downloads,
+        true,
     )?;
-    let sums = process::checked(
+    let sums = installer_checked(
         Command::new("curl")
-            .arg("-fsSL")
+            .args(["-q", "-fsSL"])
             .arg(format!("{release}/codex-package_SHA256SUMS")),
-        "curl",
+        None,
+        &downloads,
+        true,
     )?;
     let sums = String::from_utf8_lossy(&sums.stdout);
     let sha256 = hex::encode(Sha256::digest(std::fs::read(&archive)?));
@@ -90,13 +105,15 @@ pub fn install_codex(
     check_entries(&archive)?;
     let runtime = staging.dir.join("runtime");
     std::fs::create_dir(&runtime)?;
-    process::checked(
+    installer_checked(
         Command::new("tar")
             .arg("-xzf")
             .arg(&archive)
             .arg("-C")
             .arg(&runtime),
-        "tar",
+        Some(&runtime),
+        std::slice::from_ref(&archive),
+        false,
     )?;
     check_package(&runtime, version, target)?;
     std::fs::write(
@@ -136,11 +153,14 @@ fn place(layout: &CodexLayout, runtime: &Path, version: &str) -> anyhow::Result<
 
 /// Runs `<claude> update`; the error is its last error line, else its last line.
 pub fn update_claude(claude: &Path) -> anyhow::Result<ProviderInstalled> {
-    let result = process::output(without_credentials(Command::new(claude).arg("update"))).map_err(
-        |error| match error.kind() {
-            std::io::ErrorKind::NotFound => anyhow::anyhow!("claude not found"),
-            _ => error.into(),
-        },
+    let home = platform::user_home().ok_or_else(|| anyhow::anyhow!("Missing user home"))?;
+    let local = home.join(".local");
+    private_dir(&local)?;
+    let result = installer_output(
+        Command::new(claude).arg("update"),
+        Some(&local),
+        &claude_access(claude, &local),
+        true,
     )?;
     if !result.status.success() {
         let output = format!(
@@ -152,17 +172,21 @@ pub fn update_claude(claude: &Path) -> anyhow::Result<ProviderInstalled> {
     }
     Ok(ProviderInstalled {
         provider: Provider::Claude,
-        version: claude_version(claude),
+        version: claude_version(claude, &local),
         path: Some(claude.to_owned()),
     })
 }
 
 /// Runs Anthropic's native install script with `home_dir` as the user's home folder.
 pub fn install_claude(installer_url: &str, home_dir: &Path) -> anyhow::Result<ProviderInstalled> {
-    let result = process::output(without_credentials(&mut installer_command(
-        installer_url,
-        home_dir,
-    )))?;
+    let local_dir = home_dir.join(".local");
+    private_dir(&local_dir)?;
+    let result = installer_output(
+        &installer_command(installer_url, home_dir),
+        Some(&local_dir),
+        &local_source(installer_url)?,
+        true,
+    )?;
     if !result.status.success() {
         anyhow::bail!(
             failure_line(&String::from_utf8_lossy(&result.stderr))
@@ -179,7 +203,7 @@ pub fn install_claude(installer_url: &str, home_dir: &Path) -> anyhow::Result<Pr
     };
     Ok(ProviderInstalled {
         provider: Provider::Claude,
-        version: claude_version(&claude),
+        version: claude_version(&claude, &local_dir),
         path: Some(claude),
     })
 }
@@ -215,6 +239,77 @@ pub fn is_executable(path: &Path) -> bool {
     platform::is_executable(path)
 }
 
+fn local_source(url: &str) -> anyhow::Result<Vec<PathBuf>> {
+    Ok(match url.strip_prefix("file://") {
+        Some(path) => vec![platform::canonicalize(path)?],
+        None => vec![],
+    })
+}
+
+fn claude_access(claude: &Path, local: &Path) -> Vec<PathBuf> {
+    if claude.is_absolute() && !claude.starts_with(local) {
+        claude.parent().map(Path::to_owned).into_iter().collect()
+    } else {
+        vec![]
+    }
+}
+
+fn installer_checked(
+    command: &Command,
+    writable: Option<&Path>,
+    readable: &[PathBuf],
+    network: bool,
+) -> anyhow::Result<process::Output> {
+    let result = installer_output(command, writable, readable, network)?;
+    if !result.status.success() {
+        anyhow::bail!(
+            failure_line(&String::from_utf8_lossy(&result.stderr))
+                .unwrap_or_else(|| format!("Installer exited with {}", result.status))
+        );
+    }
+    Ok(result)
+}
+
+fn installer_output(
+    command: &Command,
+    writable: Option<&Path>,
+    readable: &[PathBuf],
+    network: bool,
+) -> anyhow::Result<process::Output> {
+    let cwd = std::env::temp_dir();
+    let mut hidden: Vec<_> = platform::user_home().into_iter().collect();
+    hidden.push(protocol::home::resolve(
+        None,
+        std::env::var_os(protocol::home::HOME_ENV),
+    ));
+    let policy = sandbox::Policy {
+        writable: writable.into_iter().map(Path::to_owned).collect(),
+        readable: readable.to_owned(),
+        hidden,
+        allow_network: network,
+        ..Default::default()
+    };
+    let args = command.get_args().map(|v| v.to_owned()).collect::<Vec<_>>();
+    let wrapped = sandbox::native().wrap(Path::new(command.get_program()), &args, &cwd, &policy)?;
+    let mut child = Command::new(wrapped.program);
+    child.current_dir(cwd).args(wrapped.args);
+    for (key, value) in command.get_envs() {
+        if let Some(value) = value {
+            child.env(key, value);
+        } else {
+            child.env_remove(key);
+        }
+    }
+    for key in wrapped.env_remove {
+        child.env_remove(key);
+    }
+    let result = process::output(without_credentials(&mut child));
+    if let Some(path) = wrapped.temp_dir {
+        let _ = std::fs::remove_dir_all(path);
+    }
+    Ok(result?)
+}
+
 /// Interrupting the installer can leave the CLI binary truncated, so stdin is closed and the
 /// child is never killed.
 fn without_credentials(command: &mut Command) -> &mut Command {
@@ -224,8 +319,17 @@ fn without_credentials(command: &mut Command) -> &mut Command {
     command.stdin(Stdio::null())
 }
 
-fn claude_version(claude: &Path) -> Option<String> {
-    let result = process::output(Command::new(claude).arg("--version")).ok()?;
+fn claude_version(claude: &Path, local: &Path) -> Option<String> {
+    let result = installer_output(
+        Command::new(claude).arg("--version"),
+        None,
+        &[local.to_owned()]
+            .into_iter()
+            .chain(claude_access(claude, local))
+            .collect::<Vec<_>>(),
+        false,
+    )
+    .ok()?;
     result
         .status
         .success()
@@ -254,8 +358,18 @@ fn is_codex_version(version: &str) -> bool {
 
 /// Only relative regular files and folders that stay inside the extraction folder.
 fn check_entries(archive: &Path) -> anyhow::Result<()> {
-    let names = process::checked(Command::new("tar").arg("-tzf").arg(archive), "tar")?;
-    let listing = process::checked(Command::new("tar").arg("-tvzf").arg(archive), "tar")?;
+    let names = installer_checked(
+        Command::new("tar").arg("-tzf").arg(archive),
+        None,
+        &[archive.to_owned()],
+        false,
+    )?;
+    let listing = installer_checked(
+        Command::new("tar").arg("-tvzf").arg(archive),
+        None,
+        &[archive.to_owned()],
+        false,
+    )?;
     let names = String::from_utf8_lossy(&names.stdout).into_owned();
     let listing = String::from_utf8_lossy(&listing.stdout).into_owned();
     let names: Vec<&str> = names.lines().collect();
@@ -284,13 +398,18 @@ fn check_package(runtime: &Path, version: &str, target: &str) -> anyhow::Result<
             .and_then(|manifest| manifest.get(name))
             .and_then(serde_json::Value::as_str)
     };
+    let files: &[&str] = if target.ends_with("-pc-windows-msvc") {
+        &WINDOWS_FILES
+    } else {
+        &PACKAGE_FILES
+    };
     if field("version") != Some(version)
         || field("target") != Some(target)
-        || field("entrypoint") != Some("bin/codex")
+        || field("entrypoint") != Some(files[0])
     {
         anyhow::bail!("The downloaded Codex package does not match the expected release.");
     }
-    let complete = PACKAGE_FILES.iter().all(|file| {
+    let complete = files.iter().all(|file| {
         let path = runtime.join(file);
         is_executable(&path) && std::fs::metadata(&path).is_ok_and(|metadata| metadata.len() > 0)
     });

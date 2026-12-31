@@ -42,6 +42,7 @@ pub struct UploadAttachment {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CreateProject {
+    pub clone_url: Option<String>,
     pub command_id: CommandId,
     pub key: String,
     pub name: String,
@@ -61,18 +62,25 @@ pub struct UpdateProject {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorktreeChoice {
+    Main,
+    FromBranch(String),
     New,
     Existing(WorktreeId),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CreateThread {
+    #[serde(default)]
+    pub interaction_mode: crate::InteractionMode,
+    pub permission_mode: crate::PermissionMode,
     pub command_id: CommandId,
     pub id: ThreadId,
     pub project_id: Option<ProjectId>,
     pub worktree: WorktreeChoice,
     pub provider: Provider,
     pub model: String,
+    #[serde(default)]
+    pub model_options: crate::ModelOptions,
     pub content: String,
     pub attachment_ids: Vec<AttachmentId>,
 }
@@ -82,6 +90,8 @@ pub struct SendMessage {
     pub command_id: CommandId,
     pub content: String,
     pub model: String,
+    #[serde(default)]
+    pub model_options: crate::ModelOptions,
     pub attachment_ids: Vec<AttachmentId>,
 }
 
@@ -100,6 +110,8 @@ pub enum SnoozeDuration {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThreadAction {
+    SetInteractionMode(crate::InteractionMode),
+    SetPermissionMode(crate::PermissionMode),
     Archive,
     Unarchive,
     Snooze(SnoozeDuration),
@@ -121,6 +133,8 @@ pub struct UpdateQueued {
     pub command_id: CommandId,
     pub content: String,
     pub model: String,
+    #[serde(default)]
+    pub model_options: crate::ModelOptions,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -163,4 +177,153 @@ pub struct PairResponse {
 pub struct PairingToken {
     pub token: String,
     pub expires_at: Timestamp,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AnswerApproval {
+    pub command_id: CommandId,
+    pub decision: crate::ApprovalDecision,
+    pub feedback: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ImplementPlan {
+    pub command_id: CommandId,
+    pub turn_id: crate::TurnId,
+    pub new_thread_id: Option<ThreadId>,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SavePlan {
+    pub command_id: CommandId,
+    pub turn_id: crate::TurnId,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct ProviderApiKey {
+    pub command_id: CommandId,
+    pub api_key: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Rewind {
+    pub command_id: CommandId,
+    pub message_id: crate::MessageId,
+    pub restore_files: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CheckoutDiff {
+    pub patch: String,
+    pub truncated: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GitStatus {
+    pub branch: String,
+    pub default_branch: bool,
+    pub files: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitAction {
+    Commit { files: Vec<String>, message: String },
+    Push,
+    Pull,
+    CreatePr { title: String, body: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GitRequest {
+    pub command_id: CommandId,
+    pub action: GitAction,
+    pub branch: String,
+    pub confirm_default: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GitDraft {
+    pub files: Vec<String>,
+    pub for_pr: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SuggestedText {
+    pub title: String,
+    pub body: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Fork {
+    pub command_id: CommandId,
+    pub thread_id: ThreadId,
+    pub message_id: crate::MessageId,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ForkOrigin {
+    pub thread_id: ThreadId,
+    pub message_id: crate::MessageId,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Search {
+    pub query: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SavedDraft {
+    pub content: String,
+    pub attachments: Vec<crate::Attachment>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Notify {
+    Off,
+    System,
+    Sound,
+    Both,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Alerts {
+    pub mode: Notify,
+    pub only_needs_input: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalAction {
+    Open,
+    Input(Vec<u8>),
+    Resize { cols: u16, rows: u16 },
+    Read { offset: u64 },
+    Close,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TerminalOutput {
+    pub bytes: Vec<u8>,
+    pub offset: u64,
+    pub exited: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CanvasPage {
+    pub title: String,
+    pub url: String,
+    pub waiting: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CanvasReply {
+    pub choices: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DesktopUpdate {
+    pub version: String,
+    pub url: String,
+    pub signature: String,
 }

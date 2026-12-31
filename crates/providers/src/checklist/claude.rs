@@ -1333,3 +1333,32 @@ struct ToolResult<'a> {
     content: &'a ToolResultContent,
     is_error: bool,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::checklist::instructions::checklist_instructions;
+
+    #[test]
+    fn instruction_examples_parse_as_task_metadata_and_assignment() {
+        let instructions = checklist_instructions(protocol::Provider::Claude);
+        let examples: Vec<_> = instructions
+            .lines()
+            .filter(|line| line.starts_with('{'))
+            .map(|line| parse_metadata(&serde_json::from_str(line).unwrap()).unwrap())
+            .collect();
+        let [parent, child, choice] = examples.as_slice() else {
+            panic!("unexpected examples: {examples:?}")
+        };
+        let brief = instructions
+            .split_whitespace()
+            .find(|word| word.starts_with("[[vktr:assign=") && !word.contains("<ref>"))
+            .unwrap();
+        let assigned = assignment_ref(Some(&Value::from(brief.trim_end_matches(',')))).unwrap();
+        assert_eq!(parent.task_ref.as_ref(), Some(&assigned));
+        assert_eq!(child.parent_task_ref, Field::Set(assigned));
+        assert_eq!(choice.status, Field::Set(StatusOverride::Blocked));
+        assert_eq!(choice.reason, Field::Set("Awaiting input".into()));
+        assert_eq!(choice.blocked_on, Field::Set(()));
+    }
+}

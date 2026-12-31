@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use protocol::PairingToken;
 use protocol::cli::LaunchOutput;
-use protocol::home::{DAEMON_ENV, HOME_ENV, PID_FILE, PORT_FILE};
+use protocol::home::{DAEMON_ENV, HOME_ENV, PID_FILE, PORT_FILE, live_daemon_pid};
 
 use crate::lock::LaunchLock;
 use crate::probe::ready;
@@ -38,10 +38,7 @@ impl fmt::Display for Status {
     }
 }
 
-/// Where `vktr install` puts the daemon.
-pub fn installed(home: &Path) -> PathBuf {
-    home.join("bin").join(platform::exe_name("vekktord"))
-}
+pub use protocol::home::installed_daemon as installed;
 
 /// The daemon `launch` and `pair` run: the one `VKTR_DAEMON` names, which the desktop app sets
 /// to the daemon packaged with it, or else the installed one. With nothing installed, a daemon
@@ -78,7 +75,7 @@ pub fn launch(home: &Path, vekktord: &Path) -> anyhow::Result<LaunchOutput> {
 pub fn launch_locked(home: &Path, vekktord: &Path) -> anyhow::Result<LaunchOutput> {
     // A live daemon can be slow to answer while it is busy or restarting `serve`. Replacing it
     // would start a second runner on the same database, so it is only ever waited for.
-    if let Some(pid) = read_pid(home).filter(|pid| is_vekktord(home, *pid)) {
+    if let Some(pid) = live_daemon_pid(home, vekktord) {
         let deadline = Instant::now() + START_WAIT;
         while Instant::now() < deadline && alive(pid) {
             if let Some(port) = read_port(home)
@@ -173,7 +170,7 @@ pub fn pair(home: &Path, vekktord: &Path) -> anyhow::Result<PairingToken> {
 /// `Ok(false)` when nothing was running.
 /// Leaves the port file, which the next start reuses.
 pub fn stop(home: &Path) -> anyhow::Result<bool> {
-    let Some(pid) = read_pid(home).filter(|pid| is_vekktord(home, *pid)) else {
+    let Some(pid) = live_daemon_pid(home, &chosen(home)) else {
         remove_file(&home.join(PID_FILE))?;
         return Ok(false);
     };
@@ -190,38 +187,14 @@ pub fn stop(home: &Path) -> anyhow::Result<bool> {
 }
 
 pub fn status(home: &Path) -> Status {
-    if !chosen(home).is_file() {
+    let daemon = chosen(home);
+    if !daemon.is_file() {
         return Status::NotInstalled;
     }
-    match (read_pid(home), read_port(home)) {
-        (Some(pid), Some(port)) if is_vekktord(home, pid) => Status::Running { pid, port },
+    match (live_daemon_pid(home, &daemon), read_port(home)) {
+        (Some(pid), Some(port)) => Status::Running { pid, port },
         _ => Status::Stopped,
     }
-}
-
-/// The pid file outlives a crash, a SIGKILL or a reboot, and its pid can then belong to another
-/// process of this user, so a live pid counts as the daemon only when it runs a binary this
-/// `vktr` would start: the installed one, the one `VKTR_DAEMON` names, or the one packaged
-/// beside this `vktr`. The last two matter for the desktop app's daemon: unrecognized, it would
-/// be started a second time on the same database, and `stop` would drop its pid file.
-fn is_vekktord(home: &Path, pid: i32) -> bool {
-    if !alive(pid) {
-        return false;
-    }
-    let Some(running) = executable(pid) else {
-        return false;
-    };
-    [Some(installed(home)), Some(chosen(home)), packaged()]
-        .into_iter()
-        .flatten()
-        .filter_map(|path| platform::canonicalize(path).ok())
-        .any(|known| known == running)
-}
-
-/// `vktr install` renames a new binary over a running daemon's; Linux then still reports the old
-/// path (`platform::executable` drops the " (deleted)" suffix), so the daemon is still recognized.
-fn executable(pid: i32) -> Option<PathBuf> {
-    platform::executable(u32::try_from(pid).ok()?)
 }
 
 /// Asks `vekktord run` to stop. On Unix that is SIGTERM to its pid, after which it gives each of

@@ -17,11 +17,23 @@ pub fn client_file_path() -> PathBuf {
     protocol::home::resolve(None, std::env::var_os("VKTR_HOME")).join("client.json")
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+pub struct TerminalPreferences {
+    pub height: u16,
+    pub font: u16,
+    pub copy_on_select: bool,
+}
+
 /// The persisted part of the list. `last_sequence` is not here: the app refetches the
 /// snapshot at start.
 #[derive(Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct ClientFile {
+    pub alerts: Option<protocol::Alerts>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terminal: Option<TerminalPreferences>,
+    drafts: BTreeMap<String, protocol::SavedDraft>,
+    history: BTreeMap<Ulid, Vec<String>>,
     pub runners: Vec<RunnerConfig>,
     pub active: Option<Ulid>,
     pub last_project: BTreeMap<Ulid, ProjectId>,
@@ -70,6 +82,66 @@ impl RunnerList {
         cx.set_global(GlobalRunnerList(list));
     }
 
+    pub fn available(cx: &App) -> Option<Entity<Self>> {
+        cx.try_global::<GlobalRunnerList>().map(|g| g.0.clone())
+    }
+    pub fn terminal_preferences(&self) -> Option<TerminalPreferences> {
+        self.file.terminal
+    }
+
+    pub fn save_terminal_preferences(
+        &mut self,
+        prefs: TerminalPreferences,
+        cx: &mut Context<Self>,
+    ) {
+        if self.file.terminal != Some(prefs) {
+            self.file.terminal = Some(prefs);
+            self.save(cx);
+        }
+    }
+
+    pub fn alerts(&self) -> protocol::Alerts {
+        self.file.alerts.clone().unwrap_or(protocol::Alerts {
+            mode: protocol::Notify::Off,
+            only_needs_input: false,
+        })
+    }
+
+    pub fn set_alerts(&mut self, alerts: protocol::Alerts, cx: &mut Context<Self>) {
+        self.file.alerts = Some(alerts);
+        self.save(cx);
+        cx.notify();
+    }
+
+    pub fn draft(&self, key: &str) -> Option<protocol::SavedDraft> {
+        self.file.drafts.get(key).cloned()
+    }
+    pub fn history(&self, runner: Ulid) -> Vec<String> {
+        self.file.history.get(&runner).cloned().unwrap_or_default()
+    }
+    pub fn save_draft(
+        &mut self,
+        key: String,
+        draft: protocol::SavedDraft,
+        sent: Option<(Ulid, String)>,
+        cx: &mut Context<Self>,
+    ) {
+        if draft.content.is_empty() && draft.attachments.is_empty() {
+            self.file.drafts.remove(&key);
+        } else {
+            self.file.drafts.insert(key, draft);
+        }
+        if let Some((runner, text)) = sent {
+            let rows = self.file.history.entry(runner).or_default();
+            if rows.last() != Some(&text) {
+                rows.push(text);
+            }
+            if rows.len() > 100 {
+                rows.remove(0);
+            }
+        }
+        self.save(cx)
+    }
     pub fn global(cx: &App) -> Entity<RunnerList> {
         cx.global::<GlobalRunnerList>().0.clone()
     }
@@ -118,7 +190,7 @@ impl RunnerList {
         let forget = cx.delete_credentials(&credential_url(id));
         cx.background_spawn(async move {
             if let Err(error) = forget.await {
-                log::warn!("failed to delete session token error={error:#}");
+                log::warn!(error:? = error.downcast_ref::<std::io::Error>().map(std::io::Error::kind); "failed to delete session token");
             }
         })
         .detach();
@@ -186,7 +258,7 @@ impl RunnerList {
         let contents = match serde_json::to_vec_pretty(&self.file) {
             Ok(contents) => contents,
             Err(error) => {
-                log::error!("failed to encode client file error={error:#}");
+                log::error!(error:? = error.classify(); "failed to encode client file");
                 return;
             }
         };
@@ -198,10 +270,7 @@ impl RunnerList {
                 previous.await;
             }
             if let Err(error) = write_atomically(&path, &contents) {
-                log::error!(
-                    "failed to save client file path={} error={error:#}",
-                    path.display()
-                );
+                log::error!(error:? = error.kind(), path:% = path.display(); "failed to save client file");
             }
         }));
     }
@@ -226,10 +295,7 @@ fn read_client_file(path: &Path) -> ClientFile {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return ClientFile::default(),
         Err(error) => {
-            log::error!(
-                "failed to read client file path={} error={error:#}",
-                path.display()
-            );
+            log::error!(error:? = error.kind(), path:% = path.display(); "failed to read client file");
             return ClientFile::default();
         }
     };
@@ -237,15 +303,10 @@ fn read_client_file(path: &Path) -> ClientFile {
         // The next save would overwrite the file, so keep the user's runners next to it.
         let moved_to = free_bad_path(path);
         log::error!(
-            "failed to parse client file path={} moved_to={} error={error:#}",
-            path.display(),
-            moved_to.display()
+            error:? = error.classify(), line = error.line(), column = error.column(), path:% = path.display(), moved_to:% = moved_to.display(); "failed to parse client file"
         );
         if let Err(error) = std::fs::rename(path, &moved_to) {
-            log::error!(
-                "failed to move client file path={} error={error:#}",
-                path.display()
-            );
+            log::error!(error:? = error.kind(), path:% = path.display(); "failed to move client file");
         }
         ClientFile::default()
     })
@@ -268,9 +329,23 @@ fn write_atomically(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let temporary = path.with_extension("json.tmp");
-    std::fs::write(&temporary, contents)?;
-    std::fs::rename(&temporary, path)
+    use std::io::Write as _;
+    let temporary = path.with_extension(format!("{}.tmp", Ulid::new()));
+    let mut options = std::fs::OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&temporary)?;
+    let result = file.write_all(contents);
+    drop(file);
+    let result = result.and_then(|()| std::fs::rename(&temporary, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(temporary);
+    }
+    result
 }
 
 #[cfg(test)]
@@ -350,6 +425,30 @@ mod tests {
             assert_eq!(list.active().unwrap().read(cx).config().id, id);
             assert!(list.file.open_sections.is_empty());
             assert!(list.file.closed_checklists.is_empty());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn terminal_preferences_survive_a_reload(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("client.json");
+        let factory: ConnectorFactory = Arc::new(|_| FakeConnector::never());
+        let prefs = TerminalPreferences {
+            height: 320,
+            font: 15,
+            copy_on_select: true,
+        };
+        cx.update(|cx| {
+            RunnerList::init(path.clone(), factory.clone(), cx);
+            RunnerList::global(cx).update(cx, |list, cx| list.save_terminal_preferences(prefs, cx));
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            RunnerList::init(path, factory, cx);
+            assert_eq!(
+                RunnerList::global(cx).read(cx).terminal_preferences(),
+                Some(prefs)
+            );
         });
     }
 

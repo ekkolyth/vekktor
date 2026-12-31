@@ -1,3 +1,5 @@
+mod approval;
+pub use approval::Approval;
 mod attachment;
 mod change_row;
 mod checklist;

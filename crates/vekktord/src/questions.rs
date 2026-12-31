@@ -24,6 +24,11 @@ use crate::worktrees::stored_precision;
 pub const ANSWER_NOT_VALID: &str = "That answer is not valid.";
 pub const ANSWER_EVERY_QUESTION: &str = "Answer every question.";
 
+pub type ApprovalReply = (protocol::ApprovalDecision, Option<String>);
+type ApprovalAsk = (
+    providers::questions::ApprovalRequest,
+    oneshot::Sender<ApprovalReply>,
+);
 type Ask = (AskRequest, oneshot::Sender<AskReply>);
 
 /// Handed to the provider in `Prompt.questions`; the drive loop owns the receiving end. It never
@@ -31,14 +36,33 @@ type Ask = (AskRequest, oneshot::Sender<AskReply>);
 #[derive(Debug)]
 pub struct TurnAsker {
     sender: mpsc::UnboundedSender<Ask>,
+    approvals: mpsc::UnboundedSender<ApprovalAsk>,
 }
 
-pub fn asker() -> (TurnAsker, mpsc::UnboundedReceiver<Ask>) {
+pub fn asker() -> (
+    TurnAsker,
+    mpsc::UnboundedReceiver<Ask>,
+    mpsc::UnboundedReceiver<ApprovalAsk>,
+) {
     let (sender, receiver) = mpsc::unbounded();
-    (TurnAsker { sender }, receiver)
+    let (approvals, requests) = mpsc::unbounded();
+    (TurnAsker { sender, approvals }, receiver, requests)
 }
 
 impl AskHandler for TurnAsker {
+    fn approve(
+        &self,
+        request: providers::questions::ApprovalRequest,
+    ) -> BoxFuture<'static, ApprovalReply> {
+        let (reply, answer) = oneshot::channel();
+        let _ = self.approvals.unbounded_send((request, reply));
+        async move {
+            answer
+                .await
+                .unwrap_or((protocol::ApprovalDecision::Cancel, None))
+        }
+        .boxed()
+    }
     fn ask(&self, request: AskRequest) -> BoxFuture<'static, AskReply> {
         let sender = self.sender.clone();
         async move {

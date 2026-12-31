@@ -575,3 +575,27 @@ async fn a_project_whose_git_folder_lives_elsewhere_gets_a_checkout(
     assert!(path.join("README.md").exists());
     Ok(())
 }
+
+#[laravel::test(app = support::in_temp_home)]
+async fn new_checkout_uses_a_local_base_without_fetching(_app: Application) -> laravel::Result<()> {
+    let _workflows = workflow::fake();
+    let repo = support::git_repository().await;
+    support::fixture_git(&repo, &["remote", "remove", "origin"]).await;
+    support::fixture_git(&repo, &["branch", "feature/demo"]).await;
+    std::fs::write(repo.join("new.txt"), "after branch")?;
+    support::fixture_git(&repo, &["add", "new.txt"]).await;
+    support::fixture_git(&repo, &["commit", "-m", "later"]).await;
+    let project = project(&repo.to_string_lossy(), vec![], vec![]).await?;
+    let row =
+        db::transaction(async |_tx| worktrees::from_branch(&project, Some("feature/demo")).await)
+            .await?;
+    let path = worktrees::path_for(project.id, &row.folder);
+    assert!(
+        worktrees::ensure_checkout(&project, &row, &path)
+            .await
+            .unwrap()
+    );
+    assert!(path.join("README.md").exists());
+    assert!(!path.join("new.txt").exists());
+    Ok(())
+}

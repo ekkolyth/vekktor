@@ -7,7 +7,7 @@ use crate::{
         projection::Projection,
     },
     messages::{
-        CODEX_DIFFERENT_TURN_ID, CODEX_SUBAGENT_ATTACH_FAILED, FAILED_TO_RUN_TURN,
+        CODEX_DIFFERENT_TURN_ID, CODEX_SUBAGENT_ATTACH_FAILED, INVALID_SESSION,
         codex_request_failed,
     },
 };
@@ -46,10 +46,14 @@ pub(super) struct Output {
 /// What the first `thread/start` or `thread/resume` and `turn/start` carry.
 pub(super) struct Launch {
     pub cwd: String,
+    pub model_options: protocol::ModelOptions,
+    pub interaction_mode: protocol::InteractionMode,
+    pub permission_mode: protocol::PermissionMode,
     pub model: String,
     pub instructions: Option<String>,
     /// the Codex thread to continue; `None` starts one
     pub resume: Option<String>,
+    pub fork: Option<(String, String)>,
     pub input: Vec<UserInput>,
     pub checklist: Option<ChecklistTurn>,
 }
@@ -58,6 +62,7 @@ enum Pending {
     Initialize,
     Thread,
     TurnStart,
+    CompactStart,
     TurnInterrupt,
     /// a subagent's thread, resumed to read the turns it ran before we subscribed
     ChildResume(String),
@@ -90,6 +95,9 @@ struct Steering {
 /// notifications and sends the actions it returns. A turn can outlive its first `turn/start`,
 /// because the parent thread wakes again when its subagents finish.
 pub(super) struct CodexTurn {
+    usage: Option<protocol::TurnUsage>,
+    last_total: Option<i64>,
+    plan: String,
     launch: Launch,
     normalizer: CodexNormalizer,
     tasks: CodexTasks,
@@ -128,6 +136,9 @@ impl CodexTurn {
         let mut normalizer = CodexNormalizer::root();
         normalizer.set_usage_resets_at(usage_resets_at);
         Self {
+            usage: None,
+            last_total: None,
+            plan: String::new(),
             launch,
             normalizer,
             tasks: CodexTasks::new(),
@@ -153,6 +164,36 @@ impl CodexTurn {
         self.finished
     }
 
+    pub(super) fn steer_target(&self) -> Option<(String, String)> {
+        if self.finished
+            || self.interrupt_requested
+            || self.turn_start_pending
+            || self.terminal.is_some()
+            || self.request_failure.is_some()
+            || self
+                .wire
+                .as_ref()
+                .is_some_and(|w| !w.compacting.is_empty() || w.steering.is_some())
+        {
+            return None;
+        }
+        Some((self.thread_id.clone()?, self.turn_id.clone()?))
+    }
+
+    pub(super) fn background_children(&mut self, frame: &ServerNotification) -> Vec<ProviderEvent> {
+        let Some(root) = self.thread_id.as_deref() else {
+            return vec![];
+        };
+        if view::thread_id(frame) == Some(root) {
+            return vec![];
+        }
+        self.tasks.apply(root, frame, true, false, Timestamp::now())
+    }
+
+    pub(super) fn has_children_running(&self) -> bool {
+        self.parent_idle && self.tasks.active()
+    }
+
     pub fn thread_id(&self) -> Option<&str> {
         self.thread_id.as_deref()
     }
@@ -161,12 +202,110 @@ impl CodexTurn {
         self.normalizer.usage_resets_at()
     }
 
-    pub fn start(&mut self) -> Output {
+    fn connect_thread(&mut self, out: &mut Output) {
+        let launch = &self.launch;
+        let (cwd, model, instructions) = (
+            launch.cwd.clone(),
+            launch.model.clone(),
+            launch.instructions.clone(),
+        );
+        use codex_app_server::generated::clientrequest::{
+            ApprovalsReviewer as Reviewer, AskForApproval as Ask, SandboxMode as Sandbox,
+        };
+        use protocol::PermissionMode as Mode;
+        let (policy, reviewer, sandbox) = match launch.permission_mode {
+            Mode::Supervised => (Ask::Untrusted, Reviewer::User, Sandbox::ReadOnly),
+            Mode::AutoAcceptEdits => (Ask::OnRequest, Reviewer::User, Sandbox::WorkspaceWrite),
+            Mode::Auto => (
+                Ask::OnRequest,
+                Reviewer::AutoReview,
+                Sandbox::WorkspaceWrite,
+            ),
+            Mode::FullAccess => (
+                Ask::Granular {
+                    mcp_elicitations: true,
+                    request_permissions: false,
+                    rules: false,
+                    sandbox_approval: false,
+                    skill_approval: false,
+                },
+                Reviewer::User,
+                Sandbox::DangerFullAccess,
+            ),
+        };
+        if let Some((thread_id, last_turn_id)) = launch.fork.clone() {
+            self.request(
+                out,
+                "thread/fork",
+                Pending::Thread,
+                to_value(
+                    codex_app_server::generated::clientrequest::ThreadForkParams {
+                        thread_id,
+                        last_turn_id: Some(last_turn_id),
+                        cwd: Some(cwd),
+                        model: Some(model),
+                        approval_policy: Some(policy),
+                        approvals_reviewer: Some(reviewer),
+                        sandbox: Some(sandbox),
+                        developer_instructions: instructions,
+                        base_instructions: None,
+                        config: None,
+                        ephemeral: None,
+                        exclude_turns: Some(false),
+                        model_provider: None,
+                        service_tier: None,
+                        thread_source: None,
+                    },
+                ),
+            );
+            return;
+        }
+        match launch.resume.clone() {
+            Some(thread_id) => self.request(
+                out,
+                "thread/resume",
+                Pending::Thread,
+                to_value({
+                    let mut request =
+                        params::thread_resume(thread_id, cwd, model, instructions, None);
+                    request.approval_policy = Some(policy);
+                    request.approvals_reviewer = Some(reviewer);
+                    request.sandbox = Some(sandbox);
+                    request
+                }),
+            ),
+            None => self.request(
+                out,
+                "thread/start",
+                Pending::Thread,
+                to_value({
+                    let mut request = params::thread_start(cwd, model, instructions, None);
+                    request.approval_policy = Some(policy);
+                    request.approvals_reviewer = Some(reviewer);
+                    request.sandbox = Some(sandbox);
+                    request
+                }),
+            ),
+        }
+    }
+
+    pub(super) fn resume_connection(&mut self) -> Output {
         let mut out = Output::default();
+        self.begin_root();
+        self.connect_thread(&mut out);
+        out
+    }
+
+    fn begin_root(&mut self) {
         if let Some(wire) = &mut self.wire {
             wire.tracker.begin_root(&wire.turn_id);
             wire.reminder.reset(&wire.turn_id);
         }
+    }
+
+    pub fn start(&mut self) -> Output {
+        let mut out = Output::default();
+        self.begin_root();
         self.request(
             &mut out,
             "initialize",
@@ -193,6 +332,14 @@ impl CodexTurn {
         let mut out = Output::default();
         if self.finished {
             return out;
+        }
+        if self.launch.interaction_mode == protocol::InteractionMode::Plan
+            && let ServerNotification::Variant36 { params, .. } = frame
+            && self.thread_id.as_ref() == Some(&params.thread_id)
+            && self.turn_id.as_ref().is_none_or(|id| *id == params.turn_id)
+        {
+            self.plan.push_str(&params.delta);
+            out.events.push(ProviderEvent::Plan(self.plan.clone()));
         }
         self.route(frame, now, &mut out);
         self.subscribe(&mut out);
@@ -321,6 +468,25 @@ impl CodexTurn {
         }
     }
 
+    fn turn_params(&self, thread_id: String, input: Vec<UserInput>) -> Value {
+        let options = &self.launch.model_options;
+        let mut params = params::turn_start(thread_id, input);
+        params.effort = options.effort.as_deref().and_then(|s| s.parse().ok());
+        params.summary = options.summary.as_deref().and_then(|s| s.parse().ok());
+        params.service_tier = options.fast.map(|enabled| {
+            if enabled {
+                "fast".into()
+            } else {
+                "default".into()
+            }
+        });
+        let mut value = to_value(params);
+        if self.launch.interaction_mode == protocol::InteractionMode::Plan {
+            value["collaborationMode"] = json!({"mode":"plan","settings":{"model":self.launch.model,"reasoning_effort":options.effort,"developer_instructions":null}});
+        }
+        value
+    }
+
     fn request(&mut self, out: &mut Output, method: &'static str, pending: Pending, params: Value) {
         self.next_tag += 1;
         self.pending.insert(self.next_tag, pending);
@@ -388,7 +554,7 @@ impl CodexTurn {
                 out,
                 "turn/start",
                 Pending::TurnStart,
-                to_value(params::turn_start(thread_id, vec![params::text(prompt)])),
+                self.turn_params(thread_id, vec![params::text(prompt)]),
             );
         } else if !self.tasks.active() {
             self.terminal = Some(vec![ProviderEvent::Completed]);
@@ -454,36 +620,11 @@ impl CodexTurn {
         match pending {
             Pending::Initialize => {
                 out.actions.push(Action::Initialized);
-                let launch = &self.launch;
-                let (cwd, model, instructions) = (
-                    launch.cwd.clone(),
-                    launch.model.clone(),
-                    launch.instructions.clone(),
-                );
-                match launch.resume.clone() {
-                    Some(thread_id) => self.request(
-                        out,
-                        "thread/resume",
-                        Pending::Thread,
-                        to_value(params::thread_resume(
-                            thread_id,
-                            cwd,
-                            model,
-                            instructions,
-                            None,
-                        )),
-                    ),
-                    None => self.request(
-                        out,
-                        "thread/start",
-                        Pending::Thread,
-                        to_value(params::thread_start(cwd, model, instructions, None)),
-                    ),
-                }
+                self.connect_thread(out);
             }
             Pending::Thread => {
                 let Some(thread_id) = value["thread"]["id"].as_str().map(str::to_owned) else {
-                    self.request_failure = Some(FAILED_TO_RUN_TURN.to_owned());
+                    self.request_failure = Some(INVALID_SESSION.to_owned());
                     return;
                 };
                 out.events.extend(self.normalizer.bind_session(&thread_id));
@@ -494,6 +635,20 @@ impl CodexTurn {
                 }
                 self.turn_start_pending = true;
                 let mut input = std::mem::take(&mut self.launch.input);
+                if matches!(input.as_slice(),[UserInput::TextUserInput{text,..}] if text.trim()=="/compact")
+                {
+                    self.request(
+                        out,
+                        "thread/compact/start",
+                        Pending::CompactStart,
+                        to_value(
+                            codex_app_server::generated::clientrequest::ThreadCompactStartParams {
+                                thread_id,
+                            },
+                        ),
+                    );
+                    return;
+                }
                 if let Some(wire) = &self.wire {
                     let context = checklist_context(wire.tracker.state());
                     if !context.is_empty() {
@@ -504,7 +659,7 @@ impl CodexTurn {
                     out,
                     "turn/start",
                     Pending::TurnStart,
-                    to_value(params::turn_start(thread_id, input)),
+                    self.turn_params(thread_id, input),
                 );
             }
             Pending::TurnStart => {
@@ -533,6 +688,7 @@ impl CodexTurn {
                         wire.native_turn_accepted = true;
                     }
                     self.bind_turn(turn_id, out);
+                    out.events.push(ProviderEvent::ReplyId(turn_id.to_owned()));
                     if let Some(wire) = &mut self.wire {
                         // only the first native turn carried the context in its input
                         if first && wire.context_version == 0 {
@@ -554,7 +710,11 @@ impl CodexTurn {
                 self.continuation_starting = false;
                 self.continue_parent(out);
             }
-            Pending::TurnInterrupt | Pending::ChildResume(_) | Pending::Steer => {}
+            // compact/start returns an empty acknowledgement. The turn id arrives in turn/started.
+            Pending::CompactStart
+            | Pending::TurnInterrupt
+            | Pending::ChildResume(_)
+            | Pending::Steer => {}
         }
     }
 
@@ -635,6 +795,37 @@ impl CodexTurn {
             if self.old_turns.contains(frame_turn) || self.turn_id.as_deref() != Some(frame_turn) {
                 return;
             }
+        }
+        if let ServerNotification::Variant22 { params, .. } = frame {
+            let u = &params.token_usage;
+            let last = &u.last;
+            if self.last_total != Some(u.total.total_tokens) {
+                self.last_total = Some(u.total.total_tokens);
+                let prev = self.usage.as_ref();
+                let add = |base: Option<u64>, v: i64| {
+                    base.unwrap_or_default().checked_add(u64::try_from(v).ok()?)
+                };
+                let usage = protocol::TurnUsage {
+                    input: add(prev.and_then(|p| p.input), last.input_tokens),
+                    cached: add(prev.and_then(|p| p.cached), last.cached_input_tokens),
+                    output: add(prev.and_then(|p| p.output), last.output_tokens),
+                    reasoning: add(prev.and_then(|p| p.reasoning), last.reasoning_output_tokens),
+                    context_used: last.total_tokens.try_into().ok(),
+                    context_limit: u.model_context_window.and_then(|v| v.try_into().ok()),
+                };
+                self.usage = Some(usage.clone());
+                out.events.push(ProviderEvent::Usage(usage));
+            }
+            return;
+        }
+        if let Event::ItemCompleted(p) = view::event(frame)
+            && matches!(view::item(&p.item), Item::ContextCompaction { .. })
+        {
+            out.events
+                .push(ProviderEvent::Compacted(protocol::Compaction {
+                    before: None,
+                    after: None,
+                }));
         }
         let idle = self.awaiting_parent();
         out.events
@@ -719,7 +910,7 @@ impl CodexTurn {
             self.finished = true;
             return;
         }
-        let waiting = self.tasks.active() && (self.parent_idle || self.tasks.waiting());
+        let waiting = self.has_children_running();
         if waiting != self.waiting_announced {
             self.waiting_announced = waiting;
             out.events.push(ProviderEvent::WaitingOnTasks(waiting));
@@ -819,9 +1010,13 @@ mod tests {
         let mut turn = CodexTurn::new(
             Launch {
                 cwd: "/".into(),
+                model_options: Default::default(),
+                interaction_mode: Default::default(),
+                permission_mode: Default::default(),
                 model: "model".into(),
                 instructions: None,
                 resume: None,
+                fork: None,
                 input: Vec::new(),
                 checklist: None,
             },
@@ -835,6 +1030,55 @@ mod tests {
         let tag = requests(&out)[0].0;
         turn.response(tag, Ok(json!({"turn": {"id": "parent-turn"}})), NOW);
         turn
+    }
+
+    #[test]
+    fn fork_requests_stop_at_the_selected_native_turn() {
+        let mut launch = checklist_launch("empty");
+        launch.fork = Some(("source".into(), "boundary".into()));
+        let mut turn = CodexTurn::new(launch, None);
+        let mut out = Output::default();
+        turn.connect_thread(&mut out);
+        let (_, method, params) = requests(&out)[0];
+        assert_eq!(method, "thread/fork");
+        assert_eq!(params["threadId"], "source");
+        assert_eq!(params["lastTurnId"], "boundary");
+    }
+
+    #[test]
+    fn compact_acknowledgement_can_precede_the_native_turn() {
+        let mut turn = running_turn();
+        turn.turn_id = None;
+        turn.launch.input = vec![params::text("/compact")];
+        turn.pending.insert(80, Pending::Thread);
+        let out = turn.response(80, Ok(json!({"thread":{"id":"root"}})), NOW);
+        let (tag, method, params) = requests(&out)[0];
+        assert_eq!(method, "thread/compact/start");
+        assert_eq!(params, &json!({"threadId":"root"}));
+        turn.response(tag, Ok(json!({})), NOW);
+        turn.notification(&frame(r#"{"method":"turn/started","params":{"threadId":"root","turn":{"id":"parent-turn","status":"inProgress","items":[]}}}"#),NOW);
+        assert!(turn.steer_target().is_none());
+        let out=turn.notification(&frame(r#"{"method":"item/completed","params":{"threadId":"root","turnId":"parent-turn","item":{"type":"contextCompaction","id":"compact"},"completedAtMs":1795992600000}}"#),NOW);
+        assert!(
+            out.events
+                .iter()
+                .any(|e| matches!(e, ProviderEvent::Compacted(_)))
+        );
+        let out = turn.notification(&frame(ROOT_COMPLETED), NOW);
+        assert!(out.events.contains(&ProviderEvent::Completed));
+    }
+
+    #[test]
+    fn usage_excludes_prior_turns_and_duplicate_reports() {
+        let mut turn = running_turn();
+        let frame = frame(
+            r#"{"method":"thread/tokenUsage/updated","params":{"threadId":"root","turnId":"parent-turn","tokenUsage":{"last":{"inputTokens":100,"cachedInputTokens":10,"outputTokens":40,"reasoningOutputTokens":30,"totalTokens":140},"total":{"inputTokens":300,"cachedInputTokens":20,"outputTokens":90,"reasoningOutputTokens":40,"totalTokens":390},"modelContextWindow":200000}}}"#,
+        );
+        let out = turn.notification(&frame, NOW);
+        assert!(
+            matches!(&out.events[..],[ProviderEvent::Usage(u)] if u.input==Some(100) && u.context_used==Some(140) && u.context_limit==Some(200000))
+        );
+        assert!(turn.notification(&frame, NOW).events.is_empty());
     }
 
     #[test]
@@ -997,9 +1241,13 @@ mod tests {
     fn checklist_launch(state: &str) -> Launch {
         Launch {
             cwd: "/".into(),
+            model_options: Default::default(),
+            interaction_mode: Default::default(),
+            permission_mode: Default::default(),
             model: "model".into(),
             instructions: None,
             resume: None,
+            fork: None,
             input: Vec::new(),
             checklist: Some(ChecklistTurn {
                 turn_id: "turn-1".into(),
@@ -1010,6 +1258,20 @@ mod tests {
                 state: checklist_state(state),
             }),
         }
+    }
+
+    #[test]
+    fn a_missing_thread_id_reports_an_invalid_session() {
+        let mut turn = CodexTurn::new(checklist_launch("empty"), None);
+        let start = turn.start();
+        let init = turn.response(requests(&start)[0].0, Ok(json!({})), NOW);
+        let out = turn.response(requests(&init)[0].0, Ok(json!({"thread": {}})), NOW);
+        assert_eq!(
+            out.events.last(),
+            Some(&ProviderEvent::Failed(
+                "The agent sent an invalid session identifier.".into()
+            ))
+        );
     }
 
     /// A Checklist turn whose handshake is done up to the `turn/start` request; returns its tag.

@@ -1,5 +1,14 @@
 //! `$name` skill mentions in a prompt, shared by the composer and the providers.
 
+pub fn requires_new_turn(text: &str, skills: &[crate::Skill]) -> bool {
+    text.trim_start().starts_with('/')
+        || !match_mentions(
+            text,
+            &skills.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+        )
+        .is_empty()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Mention {
     pub start: usize,
@@ -147,4 +156,15 @@ mod tests {
         );
         assert_eq!(found[0].start, "€ ".len());
     }
+}
+
+#[test]
+fn commands_and_known_skills_wait_for_their_own_turn() {
+    let skills = [crate::Skill {
+        name: "review".into(),
+        description: None,
+    }];
+    assert!(requires_new_turn(" /compact", &skills));
+    assert!(requires_new_turn("run $review", &skills));
+    assert!(!requires_new_turn("cost $5", &skills));
 }

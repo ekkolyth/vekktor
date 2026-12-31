@@ -128,8 +128,13 @@ macro_rules! command_only_route {
     };
 }
 
+command_only_route!(StopCanvas,thread_id:ThreadId,POST,|id|format!("/threads/{}/canvas/stop",id.0));
 command_only_route!(Interrupt, thread_id: ThreadId, POST, |id| format!(
     "/threads/{}/interrupt",
+    id.0
+));
+command_only_route!(StopBackground, thread_id: ThreadId, POST, |id| format!(
+    "/threads/{}/background/stop",
     id.0
 ));
 command_only_route!(DeleteThread, thread_id: ThreadId, DELETE, |id| format!(
@@ -172,6 +177,26 @@ command_only_route!(DismissQuestion, question_id: QuestionId, POST, |id| {
 command_only_route!(ResumeQuestion, question_id: QuestionId, POST, |id| {
     format!("/questions/{}/resume", id.0)
 });
+#[derive(Serialize)]
+pub struct ProviderKey {
+    #[serde(skip)]
+    pub provider: Provider,
+    #[serde(flatten)]
+    pub body: protocol::ProviderApiKey,
+}
+
+impl Command for ProviderKey {
+    type Response = IgnoredAny;
+    const METHOD: Method = Method::POST;
+    fn path(&self) -> String {
+        format!("/providers/{}/api-key", self.provider.as_str())
+    }
+}
+
+command_only_route!(SignOut, provider: Provider, POST, |provider| format!(
+    "/providers/{}/sign-out",
+    provider.as_str()
+));
 command_only_route!(StartSignIn, provider: Provider, POST, |provider| format!(
     "/providers/{}/sign-in",
     provider.as_str()
@@ -238,6 +263,9 @@ impl CreateThreadCmd {
     ) -> Self {
         Self {
             body: CreateThread {
+                model_options: Default::default(),
+                interaction_mode: Default::default(),
+                permission_mode: Default::default(),
                 command_id: CommandId::new(),
                 id,
                 project_id,
@@ -277,6 +305,7 @@ impl SendMessage {
         Self {
             thread_id,
             body: protocol::SendMessage {
+                model_options: Default::default(),
                 command_id: CommandId::new(),
                 content,
                 model,
@@ -291,6 +320,36 @@ impl Command for SendMessage {
     const METHOD: Method = Method::POST;
     fn path(&self) -> String {
         format!("/threads/{}/messages", self.thread_id.0)
+    }
+}
+
+#[derive(Serialize)]
+pub struct ImplementPlanCmd {
+    #[serde(skip)]
+    pub thread_id: ThreadId,
+    #[serde(flatten)]
+    pub body: protocol::ImplementPlan,
+}
+impl Command for ImplementPlanCmd {
+    type Response = IgnoredAny;
+    const METHOD: Method = Method::POST;
+    fn path(&self) -> String {
+        format!("/threads/{}/implement-plan", self.thread_id.0)
+    }
+}
+
+#[derive(Serialize)]
+pub struct SavePlanCmd {
+    #[serde(skip)]
+    pub thread_id: ThreadId,
+    #[serde(flatten)]
+    pub body: protocol::SavePlan,
+}
+impl Command for SavePlanCmd {
+    type Response = IgnoredAny;
+    const METHOD: Method = Method::POST;
+    fn path(&self) -> String {
+        format!("/threads/{}/save-plan", self.thread_id.0)
     }
 }
 
@@ -335,6 +394,7 @@ impl UpdateQueuedCmd {
         Self {
             queued_id,
             body: UpdateQueued {
+                model_options: Default::default(),
                 command_id: CommandId::new(),
                 content,
                 model,
@@ -367,6 +427,7 @@ impl CreateProjectCmd {
     ) -> Self {
         Self {
             body: CreateProject {
+                clone_url: None,
                 command_id: CommandId::new(),
                 key,
                 name,
@@ -446,6 +507,39 @@ impl Command for AnswerSecretCmd {
     const METHOD: Method = Method::POST;
     fn path(&self) -> String {
         format!("/secrets/{}/answer", self.secret_id.0)
+    }
+}
+
+#[derive(Serialize)]
+pub struct AnswerApprovalCmd {
+    #[serde(skip)]
+    pub approval_id: protocol::ApprovalId,
+    #[serde(flatten)]
+    pub body: protocol::AnswerApproval,
+}
+
+impl AnswerApprovalCmd {
+    pub fn new(
+        approval_id: protocol::ApprovalId,
+        decision: protocol::ApprovalDecision,
+        feedback: Option<String>,
+    ) -> Self {
+        Self {
+            approval_id,
+            body: protocol::AnswerApproval {
+                command_id: CommandId::new(),
+                decision,
+                feedback,
+            },
+        }
+    }
+}
+
+impl Command for AnswerApprovalCmd {
+    type Response = IgnoredAny;
+    const METHOD: Method = Method::POST;
+    fn path(&self) -> String {
+        format!("/approvals/{}/answer", self.approval_id.0)
     }
 }
 
@@ -892,5 +986,198 @@ mod tests {
             format!("/pr-links/{id}")
         );
         assert_eq!(<RemovePrLink as Command>::METHOD, Method::DELETE);
+    }
+}
+
+#[derive(Serialize)]
+pub struct GetMcp;
+impl Command for GetMcp {
+    type Response = Vec<protocol::McpStatus>;
+    const METHOD: Method = Method::GET;
+    fn path(&self) -> String {
+        "/mcp-servers".into()
+    }
+}
+#[derive(Serialize)]
+pub struct ChangeMcpCmd {
+    #[serde(flatten)]
+    pub body: protocol::ChangeMcp,
+}
+impl Command for ChangeMcpCmd {
+    type Response = IgnoredAny;
+    const METHOD: Method = Method::POST;
+    fn path(&self) -> String {
+        "/mcp-servers".into()
+    }
+}
+#[derive(Serialize)]
+pub struct McpLoginCmd {
+    #[serde(skip)]
+    pub name: String,
+}
+impl Command for McpLoginCmd {
+    type Response = protocol::McpLogin;
+    const METHOD: Method = Method::POST;
+    fn path(&self) -> String {
+        format!("/mcp-servers/{}/login", self.name)
+    }
+}
+
+#[derive(Serialize)]
+pub struct GetBranches {
+    #[serde(skip)]
+    pub project: ProjectId,
+}
+impl Command for GetBranches {
+    type Response = Vec<String>;
+    const METHOD: Method = Method::GET;
+    fn path(&self) -> String {
+        format!("/projects/{}/branches", self.project.0)
+    }
+}
+
+#[derive(Serialize)]
+pub struct RewindCmd {
+    #[serde(skip)]
+    pub thread_id: ThreadId,
+    #[serde(flatten)]
+    pub body: protocol::Rewind,
+}
+impl Command for RewindCmd {
+    type Response = IgnoredAny;
+    const METHOD: Method = Method::POST;
+    fn path(&self) -> String {
+        format!("/threads/{}/rewind", self.thread_id.0)
+    }
+}
+
+#[derive(Serialize)]
+pub struct ReadDiff {
+    #[serde(skip)]
+    pub thread_id: ThreadId,
+    #[serde(skip)]
+    pub scope: &'static str,
+    #[serde(skip)]
+    pub turn_id: Option<protocol::TurnId>,
+}
+impl Command for ReadDiff {
+    type Response = protocol::CheckoutDiff;
+    const METHOD: Method = Method::GET;
+    fn path(&self) -> String {
+        let mut path = format!("/threads/{}/diff?scope={}", self.thread_id.0, self.scope);
+        if let Some(turn) = self.turn_id {
+            path.push_str(&format!("&turn_id={}", turn.0));
+        }
+        path
+    }
+}
+
+#[derive(Serialize)]
+pub struct GetGit {
+    #[serde(skip)]
+    pub thread_id: ThreadId,
+}
+impl Command for GetGit {
+    type Response = protocol::GitStatus;
+    const METHOD: Method = Method::GET;
+    fn path(&self) -> String {
+        format!("/threads/{}/git", self.thread_id.0)
+    }
+}
+
+#[derive(Serialize)]
+pub struct RunGit {
+    #[serde(skip)]
+    pub thread_id: ThreadId,
+    #[serde(flatten)]
+    pub body: protocol::GitRequest,
+}
+impl Command for RunGit {
+    type Response = IgnoredAny;
+    const METHOD: Method = Method::POST;
+    fn path(&self) -> String {
+        format!("/threads/{}/git", self.thread_id.0)
+    }
+}
+
+#[derive(Serialize)]
+pub struct DraftGit {
+    #[serde(skip)]
+    pub thread_id: ThreadId,
+    #[serde(flatten)]
+    pub body: protocol::GitDraft,
+}
+impl Command for DraftGit {
+    type Response = protocol::SuggestedText;
+    const METHOD: Method = Method::POST;
+    fn path(&self) -> String {
+        format!("/threads/{}/git/draft", self.thread_id.0)
+    }
+}
+
+#[derive(Serialize)]
+pub struct FindMessages {
+    #[serde(skip)]
+    pub thread_id: ThreadId,
+    #[serde(flatten)]
+    pub body: protocol::Search,
+}
+impl Command for FindMessages {
+    type Response = Vec<MessageId>;
+    const METHOD: Method = Method::POST;
+    fn path(&self) -> String {
+        format!("/threads/{}/find", self.thread_id.0)
+    }
+}
+#[derive(Serialize)]
+pub struct FindFiles {
+    #[serde(skip)]
+    pub thread_id: ThreadId,
+    #[serde(flatten)]
+    pub body: protocol::Search,
+}
+impl Command for FindFiles {
+    type Response = Vec<String>;
+    const METHOD: Method = Method::POST;
+    fn path(&self) -> String {
+        format!("/threads/{}/files", self.thread_id.0)
+    }
+}
+
+pub struct Terminal {
+    pub thread_id: ThreadId,
+    pub tab: u8,
+    pub action: protocol::TerminalAction,
+}
+impl Serialize for Terminal {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.action.serialize(serializer)
+    }
+}
+impl Command for Terminal {
+    type Response = protocol::TerminalOutput;
+    const METHOD: Method = Method::POST;
+    fn path(&self) -> String {
+        format!("/threads/{}/terminal/{}", self.thread_id.0, self.tab)
+    }
+}
+
+#[derive(Serialize)]
+pub struct ForkCmd(pub protocol::Fork);
+impl Command for ForkCmd {
+    type Response = IgnoredAny;
+    const METHOD: Method = Method::POST;
+    fn path(&self) -> String {
+        "/threads/fork".into()
+    }
+}
+
+#[derive(Serialize)]
+pub struct SearchMessages(pub protocol::Search);
+impl Command for SearchMessages {
+    type Response = Vec<ThreadId>;
+    const METHOD: Method = Method::POST;
+    fn path(&self) -> String {
+        "/threads/search".into()
     }
 }

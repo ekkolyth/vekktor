@@ -54,7 +54,7 @@ fn field<'a>(line: &'a str, name: &str) -> Option<&'a str> {
 
 /// The data line is the whole `StreamFrame`; the event name must match its type.
 fn decode(event: &str, data: &str) -> anyhow::Result<SseItem> {
-    if !matches!(event, "change" | "snapshot_required") {
+    if !matches!(event, "change" | "tool_progress" | "snapshot_required") {
         return Ok(SseItem::Other);
     }
     let frame: StreamFrame = serde_json::from_str(data)?;

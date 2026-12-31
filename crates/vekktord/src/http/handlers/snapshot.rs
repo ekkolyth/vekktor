@@ -7,7 +7,7 @@ use protocol::{PROTOCOL_VERSION, Snapshot};
 
 use crate::changes;
 use crate::models::{
-    Attachment, PrLink, Project, ProviderStatus, ProviderTask, Question, QuestionStatus,
+    Approval, Attachment, PrLink, Project, ProviderStatus, ProviderTask, Question, QuestionStatus,
     QueuedMessage, Secret, SecretStatus, Thread, Turn, Worktree,
 };
 
@@ -62,7 +62,7 @@ pub async fn build() -> laravel::Result<Snapshot> {
             .get()
             .await?
             .into_iter()
-            .filter(|queued| live_threads.contains(&queued.thread_id))
+            .filter(|queued| !queued.hidden && live_threads.contains(&queued.thread_id))
             .collect();
         let secrets: Vec<Secret> = Secret::query()
             .filter(Secret::status.eq(SecretStatus::Pending) & Secret::removed_at.is_null())
@@ -71,6 +71,14 @@ pub async fn build() -> laravel::Result<Snapshot> {
             .await?
             .into_iter()
             .filter(|secret| live_threads.contains(&secret.thread_id))
+            .collect();
+        let open_approvals: Vec<Approval> = Approval::query()
+            .filter(Approval::answered_at.is_null())
+            .order_by(Approval::created_at.asc())
+            .get()
+            .await?
+            .into_iter()
+            .filter(|question| live_threads.contains(&question.thread_id))
             .collect();
         let open_questions: Vec<Question> = Question::query()
             .filter(Question::status.eq(QuestionStatus::Open))
@@ -112,7 +120,17 @@ pub async fn build() -> laravel::Result<Snapshot> {
             }
         }
 
+        use crate::models::{Task, TaskStatus};
+        let background_tasks = Task::query()
+            .filter(Task::background.eq(true) & Task::status.eq(TaskStatus::Running))
+            .get()
+            .await?;
         Ok(Snapshot {
+            background_tasks: background_tasks
+                .iter()
+                .filter(|t| threads.iter().any(|r| r.id == t.thread_id))
+                .map(Into::into)
+                .collect(),
             protocol_version: PROTOCOL_VERSION,
             sequence,
             projects: projects.iter().map(Into::into).collect(),
@@ -121,6 +139,7 @@ pub async fn build() -> laravel::Result<Snapshot> {
             turns: turns.iter().map(Into::into).collect(),
             queued_messages: queued.iter().map(Into::into).collect(),
             pending_secrets: secrets.iter().map(Into::into).collect(),
+            open_approvals: open_approvals.iter().map(Into::into).collect(),
             open_questions: open_questions.iter().map(Into::into).collect(),
             pr_links: pr_links.iter().map(Into::into).collect(),
             queued_attachments: queued_attachments.iter().map(Into::into).collect(),

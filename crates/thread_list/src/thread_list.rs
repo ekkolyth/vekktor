@@ -40,6 +40,7 @@ pub fn init(_: &mut App) {}
 pub struct ThreadList {
     runner: Option<Entity<Runner>>,
     selected: Option<ThreadId>,
+    checked: HashSet<ThreadId>,
     archived_shown: usize,
     /// One per thread the store holds, so a row keeps its focus across frames.
     row_focus: HashMap<ThreadId, FocusHandle>,
@@ -65,6 +66,7 @@ impl ThreadList {
         ThreadList {
             runner: None,
             selected: None,
+            checked: HashSet::new(),
             archived_shown: ARCHIVED_THREADS_STEP,
             row_focus: HashMap::new(),
             menu_open: None,
@@ -75,6 +77,7 @@ impl ThreadList {
     }
 
     pub fn set_runner(&mut self, runner: Option<Entity<Runner>>, cx: &mut Context<Self>) {
+        self.checked.clear();
         self._store = runner.as_ref().map(|runner| {
             let store = runner.read(cx).store();
             cx.subscribe(&store, |list, _, event: &StoreEvent, cx| {
@@ -128,10 +131,42 @@ impl ThreadList {
 
     /// Chats, then one group per project; empty groups are left out.
     pub fn groups(&self, cx: &App) -> Vec<SidebarGroup<ThreadRows>> {
+        self.filtered_groups("", &HashSet::new(), cx)
+    }
+    pub fn filtered_groups(
+        &self,
+        query: &str,
+        message_hits: &HashSet<ThreadId>,
+        cx: &App,
+    ) -> Vec<SidebarGroup<ThreadRows>> {
         let Some(runner) = &self.runner else {
             return Vec::new();
         };
         let store = runner.read(cx).store().read(cx);
+        if !query.is_empty() {
+            let query = query.to_lowercase();
+            let mut matches: Vec<_> = store
+                .threads()
+                .filter(|t| {
+                    let matches = |s: &str| s.to_lowercase().contains(&query);
+                    message_hits.contains(&t.id)
+                        || matches(&t.title)
+                        || t.project_id
+                            .and_then(|id| store.project(id))
+                            .is_some_and(|p| matches(&p.name) || matches(&p.key))
+                        || t.worktree_id
+                            .and_then(|id| store.worktree(id))
+                            .is_some_and(|w| matches(&w.branch))
+                        || store.pr_links(t.id).iter().any(|pr| {
+                            matches(&pr.url) || matches(&format!("{}#{}", pr.repo, pr.number))
+                        })
+                })
+                .collect();
+            matches.sort_by_key(|t| std::cmp::Reverse(t.last_message_at));
+            return vec![
+                SidebarGroup::new("Search results").child(self.rows(runner, store, &matches, None)),
+            ];
+        }
         let sections = split(store);
         std::iter::once((SharedString::from("Chats"), sections.chats))
             .chain(
@@ -154,6 +189,20 @@ impl ThreadList {
         let runner = self.runner.as_ref()?;
         let store = runner.read(cx).store().read(cx);
         let sections = split(store);
+        let checked = sections
+            .archived
+            .iter()
+            .map(|t| t.id)
+            .filter(|id| self.checked.contains(id))
+            .collect::<Vec<_>>();
+        let bulk = (!checked.is_empty()).then(|| {
+            let runner = runner.clone();
+            Button::new("delete-checked")
+                .label(format!("Delete {} selected", checked.len()))
+                .on_click(move |_, w, cx| {
+                    thread_menu::delete_checked(runner.clone(), checked.clone(), w, cx)
+                })
+        });
         let archived_more = (sections.archived.len() > self.archived_shown).then(|| {
             let this = self.this.clone();
             ShowMore(Rc::new(move |cx| {
@@ -185,7 +234,13 @@ impl ThreadList {
                 self.section(label, open, rows)
             })
             .collect();
-        (!blocks.is_empty()).then(|| v_flex().w_full().children(blocks).into_any_element())
+        (!blocks.is_empty()).then(|| {
+            v_flex()
+                .w_full()
+                .children(blocks)
+                .children(bulk)
+                .into_any_element()
+        })
     }
 
     fn section(&self, label: &'static str, open: bool, rows: ThreadRows) -> AnyElement {
@@ -238,7 +293,12 @@ impl ThreadList {
         let turn = store.latest_turn(thread.id);
         Some(ThreadRow {
             thread: thread.clone(),
-            status: thread_status(thread, turn, pending_input(store, thread.id)),
+            status: thread_status(
+                thread,
+                turn,
+                pending_input(store, thread.id),
+                store.background_tasks(thread.id).next().is_some(),
+            ),
             branch: thread
                 .worktree_id
                 .and_then(|id| store.worktree(id))

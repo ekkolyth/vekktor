@@ -20,6 +20,7 @@ fn options(turn: &str, interrupt: &str, report: &std::path::Path, extra: &[&str]
         cwd: std::env::temp_dir(),
         model: Some("claude-sonnet-5-5".into()),
         resume: None,
+        fork: None,
         append_system_prompt: Some("thread rules".into()),
         mcp_config: None,
         hooks: vec![],
@@ -217,6 +218,7 @@ async fn can_use_tool_allow_and_deny() {
         async move {
             Ok(if input["command"] == "ls" {
                 PermissionResult::Allow {
+                    updated_permissions: None,
                     updated_input: None,
                 }
             } else {
@@ -395,4 +397,23 @@ async fn variables_the_wrap_removes_do_not_reach_the_cli() {
         reports(report.path())[0]["env"]["agentKey"],
         serde_json::Value::Null
     );
+}
+
+#[tokio::test]
+async fn stop_task_names_only_the_requested_background_job() {
+    let report = tempfile::NamedTempFile::new().unwrap();
+    let query = Query::start(options(
+        "contracts/turn.jsonl",
+        "contracts/interrupt.jsonl",
+        report.path(),
+        &[],
+    ))
+    .await
+    .unwrap();
+    query.stop_task("watch-1").await.unwrap();
+    assert_eq!(
+        reports(report.path()).last().unwrap()["request"],
+        serde_json::json!({"subtype":"stop_task","task_id":"watch-1"})
+    );
+    query.close().await;
 }

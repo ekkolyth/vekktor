@@ -35,9 +35,32 @@ macro_rules! samples {
 }
 
 samples! {
+    "desktopupdate.json" => DesktopUpdate,
+    "canvasreply.json" => CanvasReply,
+    "canvaspage.json" => CanvasPage,
+    "terminaloutput.json" => TerminalOutput,
+    "terminalaction.json" => TerminalAction,
+    "alerts.json" => Alerts,
+    "notify.json" => Notify,
+    "saveddraft.json" => SavedDraft,
+    "search.json" => Search,
+    "forkorigin.json" => ForkOrigin,
+    "fork.json" => Fork,
+    "suggestedtext.json" => SuggestedText,
+    "gitdraft.json" => GitDraft,
+    "gitrequest.json" => GitRequest,
+    "gitaction.json" => GitAction,
+    "gitstatus.json" => GitStatus,
+    "rewind.json" => Rewind,
+    "checkout-diff.json" => CheckoutDiff,
+    "mcp-change.json" => ChangeMcp,
+    "mcp-status.json" => Vec<McpStatus>,
+    "mcp-login.json" => McpLogin,
     "add-pr-link.json" => AddPrLink,
+    "answer-approval.json" => AnswerApproval,
     "answer-question.json" => AnswerQuestion,
     "answer-secret.json" => AnswerSecret,
+    "change-approval.json" => Change,
     "change-attachment.json" => Change,
     "change-checklist-agent-run.json" => Change,
     "change-checklist-task.json" => Change,
@@ -71,10 +94,14 @@ samples! {
     "pair-response.json" => PairResponse,
     "pair.json" => Pair,
     "pairing-token.json" => PairingToken,
+    "provider-api-key.json" => ProviderApiKey,
     "respond-provider-task.json" => RespondProviderTask,
-    "send-message.json" => SendMessage,
+    "implement-plan.json"=>ImplementPlan,
+"save-plan.json"=>SavePlan,
+"send-message.json" => SendMessage,
     "snapshot.json" => Snapshot,
-    "stream-frame-change.json" => StreamFrame,
+    "stream-frame-tool-progress.json"=>StreamFrame,
+"stream-frame-change.json" => StreamFrame,
     "stream-frame-snapshot-required.json" => StreamFrame,
     "update-project.json" => UpdateProject,
     "update-queued.json" => UpdateQueued,
@@ -220,7 +247,9 @@ fn recorded_streams_hold_whole_frames() {
                 StreamFrame::Change(change) => {
                     assert_eq!(event.id, Some(change.sequence.to_string()), "{file}")
                 }
-                StreamFrame::SnapshotRequired => assert_eq!(event.id, None, "{file}"),
+                StreamFrame::ToolProgress { .. } | StreamFrame::SnapshotRequired => {
+                    assert_eq!(event.id, None, "{file}")
+                }
             }
         }
     }
@@ -246,4 +275,21 @@ fn checklist_rows_are_keyed_inside_their_checklist() {
         run.entity_id,
         "01JF0000000000000000000003/01JF0000000000000000000004"
     );
+}
+
+#[test]
+fn workspace_choices_have_distinct_wire_forms() {
+    for (choice, value) in [
+        (WorktreeChoice::Main, serde_json::json!("main")),
+        (
+            WorktreeChoice::FromBranch("origin/next".into()),
+            serde_json::json!({"from_branch":"origin/next"}),
+        ),
+    ] {
+        assert_eq!(serde_json::to_value(&choice).unwrap(), value);
+        assert_eq!(
+            serde_json::from_value::<WorktreeChoice>(value).unwrap(),
+            choice
+        );
+    }
 }

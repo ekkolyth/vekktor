@@ -25,13 +25,20 @@ impl sandbox::Sandbox for Open {
 
 fn config(bearer: &str) -> SessionConfig {
     SessionConfig {
+        thread_id: "01JF0000000000000000000003".parse().unwrap(),
+        permission_revision: 0,
+        model_options: Default::default(),
+        interaction_mode: Default::default(),
+        permission_mode: Default::default(),
         cwd: "/w".into(),
         sandbox: Arc::new(Open),
         policy: sandbox::Policy::default(),
         model: "m".into(),
         resume: None,
+        fork: None,
         instructions: "i".into(),
         mcp: McpConfig {
+            servers: vec![],
             url: "http://127.0.0.1:1/api/mcp".into(),
             bearer: bearer.into(),
         },

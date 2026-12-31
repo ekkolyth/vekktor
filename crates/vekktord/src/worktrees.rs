@@ -43,6 +43,9 @@ pub fn stored_precision(timestamp: Timestamp) -> Timestamp {
 /// row reads "being removed" (`removed_at` set, `path` still set): no turn can start on it,
 /// because a send on a removed worktree goes through `restore`, which refuses that state.
 pub async fn remove(worktree: Worktree) -> laravel::Result<()> {
+    if worktree.is_main {
+        return Err(ApiError::Conflict("The main checkout cannot be removed.".into()).into());
+    }
     let id = worktree.id;
     let claimed = db::transaction_with_attempts(WRITE_ATTEMPTS, async move |_tx| {
         let mut worktree = Worktree::find_or_fail(id).await?;
@@ -184,7 +187,55 @@ pub fn unique_key(worktree_id: Ulid) -> String {
 /// Inserts a `pending` worktree and starts its setup. Run inside the caller's transaction; the
 /// workflow starts when it commits.
 pub async fn create(project: &Project) -> laravel::Result<Worktree> {
-    if project.default_branch.is_none() {
+    from_branch(project, None).await
+}
+
+pub async fn main_checkout(project: &Project) -> laravel::Result<Worktree> {
+    if let Some(row) = Worktree::query()
+        .filter(Worktree::project_id.eq(project.id) & Worktree::is_main.eq(true))
+        .first()
+        .await?
+    {
+        return Ok(row);
+    }
+    let branch = current_branch(Path::new(&project.path))
+        .await
+        .ok_or_else(|| ApiError::Invalid(REPOSITORY_NOT_READY.into()))?;
+    let now = stored_precision(laravel::now().timestamp());
+    let row = create!(Worktree {
+        id: laravel::str::ulid(),
+        project_id: project.id,
+        name: "Main checkout",
+        folder: "main",
+        branch,
+        path: Some(project.path.clone()),
+        is_main: true,
+        setup_status: SetupStatus::Ready,
+        created_at: now,
+        last_used_at: now,
+    })
+    .await?;
+    changes::record(Entity::Worktree((&row).into())).await?;
+    Ok(row)
+}
+
+pub async fn current_branch(path: &Path) -> Option<String> {
+    match git::git(path, &["symbolic-ref", "--quiet", "--short", "HEAD"]).await {
+        Ok(branch) => Some(branch),
+        Err(_) => git::git(path, &["rev-parse", "--short", "HEAD"]).await.ok(),
+    }
+}
+
+pub async fn from_branch(project: &Project, base: Option<&str>) -> laravel::Result<Worktree> {
+    if let Some(name) = base
+        && !crate::projects::branches(Path::new(&project.path))
+            .await?
+            .iter()
+            .any(|b| b == name)
+    {
+        return Err(ApiError::Invalid("Select an existing branch.".into()).into());
+    }
+    if project.default_branch.is_none() && base.is_none() {
         return Err(ApiError::Invalid(REPOSITORY_NOT_READY.to_owned()).into());
     }
     let mut attempt = 1;
@@ -200,6 +251,7 @@ pub async fn create(project: &Project) -> laravel::Result<Worktree> {
                 name: name.as_str(),
                 folder,
                 branch: name.as_str(),
+                base_branch: base.map(str::to_owned),
                 setup_status: SetupStatus::Pending,
                 created_at: now,
                 last_used_at: now,
@@ -268,9 +320,10 @@ pub async fn ensure_checkout(
     path: &Path,
 ) -> Result<bool, String> {
     let repository = Path::new(&project.path);
-    let default_branch = project
-        .default_branch
+    let default_branch = worktree
+        .base_branch
         .as_deref()
+        .or(project.default_branch.as_deref())
         .ok_or(REPOSITORY_NOT_READY)?;
     if tokio::fs::try_exists(path).await.unwrap_or(false) && !is_empty_directory(path).await {
         let top_level = git::git(path, &["rev-parse", "--show-toplevel"])
@@ -317,14 +370,24 @@ async fn create_worktree(
     let git_dir = git::common_dir(repository).await.map_err(message)?;
     let fetch_writable = [git_dir.clone()];
     let add_writable = [git_dir, path.to_path_buf()];
-    git::git_sandboxed(
-        repository,
-        &["fetch", "origin"],
-        git::NETWORK_TIMEOUT_SECONDS,
-        &fetch_writable,
-    )
-    .await
-    .map_err(message)?;
+    let origin = git::git(repository, &["remote", "get-url", "origin"])
+        .await
+        .is_ok();
+    if origin
+        && worktree
+            .base_branch
+            .as_ref()
+            .is_none_or(|b| b.starts_with("origin/"))
+    {
+        git::git_sandboxed(
+            repository,
+            &["fetch", "origin"],
+            git::NETWORK_TIMEOUT_SECONDS,
+            &fetch_writable,
+        )
+        .await
+        .map_err(message)?;
+    }
     let branch_ref = format!("refs/heads/{branch}");
     git::git(repository, &["check-ref-format", &branch_ref])
         .await
@@ -347,13 +410,25 @@ async fn create_worktree(
             .map_err(message)?;
         }
         (1, _) => {
-            let base = format!("origin/{default_branch}");
-            git::git(
-                repository,
-                &["check-ref-format", &format!("refs/remotes/{base}")],
-            )
-            .await
-            .map_err(message)?;
+            let remote = format!("refs/remotes/origin/{default_branch}");
+            let base = if let Some(name) = &worktree.base_branch {
+                if name.starts_with("origin/") {
+                    format!("refs/remotes/{name}")
+                } else {
+                    format!("refs/heads/{name}")
+                }
+            } else if origin
+                && git::git(repository, &["show-ref", "--verify", "--quiet", &remote])
+                    .await
+                    .is_ok()
+            {
+                remote
+            } else {
+                format!("refs/heads/{default_branch}")
+            };
+            git::git(repository, &["check-ref-format", &base])
+                .await
+                .map_err(message)?;
             git::git_sandboxed(
                 repository,
                 &[
@@ -469,7 +544,7 @@ pub async fn mark(
         changes::record(Entity::Worktree((&worktree).into())).await?;
         if matches!(status, SetupStatus::Ready | SetupStatus::Failed) {
             // a failed setup lets the claim fail the waiting turns with the setup message
-            crate::turns::dispatch_pending(worktree.id).await?;
+            crate::turns::dispatch_pending(worktree.id, status).await?;
         }
         Ok(worktree)
     })

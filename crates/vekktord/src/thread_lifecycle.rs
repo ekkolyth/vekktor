@@ -40,7 +40,29 @@ pub async fn update(thread_id: ThreadId, input: UpdateThread) -> laravel::Result
     commands::once(input.command_id, async move {
         let mut thread = live_thread(thread_id.0).await?;
         match input.action {
+            ThreadAction::SetInteractionMode(mode) => {
+                update!(thread {
+                    interaction_mode: laravel::db::Json(mode)
+                })
+                .await?;
+                save(&thread).await?;
+            }
+            ThreadAction::SetPermissionMode(mode) => {
+                if thread.permission_mode.0 == mode {
+                    return Ok(());
+                }
+                let revision = thread.permission_revision + 1;
+                update!(thread {
+                    permission_revision: revision,
+                    permission_mode: laravel::db::Json(mode)
+                })
+                .await?;
+                save(&thread).await?;
+            }
             ThreadAction::Archive => {
+                crate::terminal::close(thread.id).await?;
+                Box::pin(crate::archive::prepare(&thread)).await?;
+                crate::canvas::clear(&mut thread).await?;
                 update!(thread {
                     archived_at: Some(now()),
                     snoozed_until: None,
@@ -127,6 +149,28 @@ pub async fn update(thread_id: ThreadId, input: UpdateThread) -> laravel::Result
 /// Marks the thread deleted and starts its cleanup. Deleting an already deleted thread is a
 /// no-op.
 pub async fn delete(thread_id: ThreadId, command_id: CommandId) -> laravel::Result<()> {
+    delete_if_archived(thread_id, command_id, None).await
+}
+
+pub async fn purge() -> laravel::Result<()> {
+    let cutoff = now() - SignedDuration::from_hours(7 * 24);
+    for thread in Thread::query()
+        .filter(Thread::deleted_at.is_null() & !Thread::archived_at.is_null())
+        .get()
+        .await?
+    {
+        if thread.archived_at.is_some_and(|at| at <= cutoff) {
+            delete_if_archived(ThreadId(thread.id), CommandId::new(), Some(cutoff)).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn delete_if_archived(
+    thread_id: ThreadId,
+    command_id: CommandId,
+    cutoff: Option<Timestamp>,
+) -> laravel::Result<()> {
     Thread::find(thread_id.0)
         .await?
         .ok_or_else(ApiError::not_found::<Thread>)?;
@@ -134,6 +178,9 @@ pub async fn delete(thread_id: ThreadId, command_id: CommandId) -> laravel::Resu
         let mut thread = Thread::find(thread_id.0)
             .await?
             .ok_or_else(ApiError::not_found::<Thread>)?;
+        if cutoff.is_some_and(|limit| thread.archived_at.is_none_or(|at| at > limit)) {
+            return Ok(());
+        }
         if thread.archived_at.is_none() {
             return Err(ApiError::Invalid(ARCHIVE_BEFORE_DELETING.to_owned()).into());
         }

@@ -30,6 +30,8 @@ pub(crate) fn render(
     let creating = is_working(store.latest_turn(thread.id))
         && worktree.is_some_and(|worktree| worktree.path.is_none());
     let menu_runner = runner.clone();
+    let git_runner = runner.clone();
+    let thread_id = thread.id;
     let menu_thread = thread.clone();
     let badges = store
         .pr_links(thread.id)
@@ -40,6 +42,41 @@ pub(crate) fn render(
         .items_center()
         .flex_wrap()
         .children(badges)
+        .when_some(
+            thread
+                .canvas
+                .as_ref()
+                .and_then(|page| runner.read(cx).canvas_url(thread_id, &page.url)),
+            |bar, url| {
+                let runner = runner.clone();
+                bar.child(
+                    Button::new("open-canvas")
+                        .ghost()
+                        .label("Open Canvas")
+                        .on_click(move |_, _, cx| cx.open_url(&url)),
+                )
+                .child(
+                    Button::new("stop-canvas")
+                        .ghost()
+                        .label("Stop Canvas")
+                        .on_click(move |_, w, cx| {
+                            send(
+                                &runner,
+                                runner_client::commands::StopCanvas::new(thread_id),
+                                w,
+                                cx,
+                            )
+                        }),
+                )
+            },
+        )
+        .when(worktree.is_some() && !offline, |bar| {
+            bar.child(Button::new("git-actions").ghost().label("Git").on_click(
+                move |_, window, cx| {
+                    crate::git_panel::open(git_runner.clone(), thread_id, window, cx)
+                },
+            ))
+        })
         .into_any_element();
     let end = h_flex()
         .gap_2()

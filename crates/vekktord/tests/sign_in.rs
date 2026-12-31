@@ -303,3 +303,19 @@ async fn an_unknown_provider_task_is_ignored_and_a_malformed_id_is_not_found(
     }
     Ok(())
 }
+
+#[laravel::test]
+async fn invalid_key_stays_out_of_tasks_and_errors(app: Application) -> laravel::Result<()> {
+    let token = support::token().await;
+    app.post("/api/providers/claude/api-key")
+        .client(&token)
+        .json(&protocol::ProviderApiKey {
+            command_id: support::command_id(),
+            api_key: "fake credential".into(),
+        })
+        .await
+        .assert_status(422)
+        .assert_json(serde_json::json!({"code":"invalid","message":"Enter a valid API key."}));
+    assert!(ProviderTask::query().first().await?.is_none());
+    Ok(())
+}
